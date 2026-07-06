@@ -6,7 +6,7 @@
   "version": "1.2",
   "author": "SentinelGD",
   "category": "processes",
-  "realtime": true,
+  "realtime": false,
   "js_modules": ["script.js"],
   "css_modules": ["style.css"],
   "refresh_interval": 3000,

@@ -7,10 +7,5 @@
   "author": "SentinelGD",
   "category": "system",
   "refresh_interval": 0,
-  "menu_items": [
-    { "label": "New note", "action": "new_note" },
-    { "label": "List notes", "action": "list_notes" },
-    { "label": "Export all", "action": "export_all" }
-  ],
   "widgets": []
 }
