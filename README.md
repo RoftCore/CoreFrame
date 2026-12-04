@@ -1,13 +1,13 @@
 # CoreFrame
 
-**Open-source modular dashboard.** Extensions in Python, Node.js and more. Grid widgets, scenes, customizable styles. A control center for systems, networks, development and daily tools.
+**A desktop control center whose extensions are real OS processes.** Grid widgets, scenes and a
+Python/Node extension system where each extension runs isolated - its own process, its own declared
+permission level - so it can reach the actual machine without being able to take the app down.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
-    <img src="https://img.shields.io/badge/python-3.13-blue" alt="Python">
-  <img src="https://img.shields.io/badge/HTML-5+-E34F26?logo=html5" alt="Html">
-  <img src="https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black" alt="Javascript">
-  <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey" alt="Platform">
+  <img src="https://img.shields.io/github/v/release/RoftCore/CoreFrame?label=release&color=blue" alt="Latest release">
+  <img src="https://img.shields.io/badge/python-3.13-blue" alt="Python">
+  <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="License">
 </p>
 
@@ -21,12 +21,27 @@
     </td>
   </tr>
 </table>
+
+**Why this and not another dashboard.** Web dashboards (Homepage, Dashy, Homarr) *draw* widgets;
+CoreFrame *runs* them. Every extension is a separate OS process talking JSON-RPC over stdio, with a
+permission level enforced inside that child:
+
+- **Isolation** - a crashed, hung or hostile extension is killed and restarted; the host stays up and the other extensions keep working.
+- **Six levels** - `basic`, `storage`, `user_files`, `network`, `system`, `admin`, with a consent modal before anything above `network`.
+- **Real OS reach** - HID devices, a real PTY, Win32 windows, processes, services: things a browser tab cannot touch.
+- **Marketplace** - a versioned catalog with install, update and rollback from the UI.
+
+Some extensions are Windows-only because they talk to Windows hardware (`razer_mouse`,
+`overlay_windows`, `win_tweaker`, `windows_autoruns`, and the PTY under `console`). The core, the
+widget engine, the marketplace and the psutil-based extensions are not, and there is a Linux build.
+
 ---
 
 ## Table of Contents
 
 - [Installation](#installation)
-  - [Release version](#release-version)
+  - [Windows](#windows)
+  - [Linux](#linux)
   - [Running from source](#running-from-source)
   - [Release files](#release-files)
   - [Updating](#updating)
@@ -39,6 +54,7 @@
 - [Usage & options](#usage--options)
   - [Extensions](#extensions)
   - [Options](#options)
+  - [Marketplace](#marketplace)
   - [Creating an extension](#creating-an-extension)
 - [License](#license)
 
@@ -46,18 +62,31 @@
 
 ## Installation
 
-### Release version
+### Windows
 
-Download the latest [CoreFrame release](https://github.com/RoftCore/CoreFrame/releases) for your system.
+1. Download **`CoreFrame-Windows.exe`** from the [latest release](https://github.com/RoftCore/CoreFrame/releases).
+2. Run it. Windows shows **"Windows protected your PC"** because the binary is not code-signed yet:
+   click **More info -> Run anyway**. Every release also ships `SHA256SUMS.txt`, so you can check
+   the file first with `Get-FileHash .\CoreFrame-Windows.exe -Algorithm SHA256`.
+3. The first launch deploys the program into `%USERPROFILE%\Documents\CoreFrame\bin\host` and opens
+   the dashboard; later launches reuse that tree (~3.6 s to ready) and nothing is written to `%TEMP%`.
+4. To update, replace the `.exe`. Extensions, scenes, consents and data live in `Documents\CoreFrame`
+   and are never touched.
 
-**Windows:** grab `CoreFrame-Windows.exe` — portable, no installation needed. Just double-click and run.
+Portable, no installer, no Python, no pip, no terminal.
 
-**Linux:** grab `CoreFrame-Linux` — make it executable (`chmod +x CoreFrame-Linux`) and run.
+### Linux
 
-**macOS:** grab `CoreFrame-macOS` — if macOS blocks it, go to System Settings → Privacy & Security → allow anyway.
+1. The window needs WebKit2GTK and PyGObject, which cannot be bundled into the binary:
+   - Debian / Ubuntu: `sudo apt install python3-gi python3-gi-cairo gir1.2-webkit2-4.1`
+   - Fedora: `sudo dnf install python3-gobject webkit2gtk4.1`
+   - Arch: `sudo pacman -S python-gobject webkit2gtk-4.1`
+2. Download **`CoreFrame-Linux`**, then `chmod +x CoreFrame-Linux && ./CoreFrame-Linux`.
+3. Linux ships as one file (no launcher stub); your data goes to `~/.local/share/CoreFrame/`.
 
-> No dependencies required. No Python, no pip, no terminal. Just download and run.
-- Marketplace: https://github.com/RoftCore/extensions-coreframe/releases
+**macOS:** no build yet. The window layer would need a WKWebView host, and nothing here promises it.
+
+- **Marketplace:** <https://coreframe-marketplace.roftcore.work/> - the registry CoreFrame reads by default, and where extensions are submitted for review.
 
 ### Running from source
 
@@ -69,11 +98,11 @@ cd CoreFrame
 python -m venv venv
 # Windows:
 venv\Scripts\activate
-# Linux / macOS:
+# Linux:
 source venv/bin/activate
 pip install -r requirements.txt
-python app.py
-# Open http://127.0.0.1:8420
+python run_coreframe.pyw
+# The window opens itself; the dashboard is also at http://127.0.0.1:8420
 ```
 
 ### Release files
@@ -87,7 +116,8 @@ python app.py
 | `static/` | Frontend (HTML, CSS, JS) |
 | `docs/` | Guides (EXTENSIONS.md, BRIDGE.md) |
 | `scaffolds/template-extension/` | Extension scaffold template |
-| `CoreFrame.spec` | PyInstaller config |
+| `CoreFrame.spec` | PyInstaller config (onedir host tree) |
+| `launcher/CoreFrameStub.cs` | Single-exe launcher: deploys the host once, then just spawns it |
 | `requirements.txt` | Python dependencies |
 
 ### Where your data lives
@@ -125,10 +155,33 @@ pip install -r requirements.txt --upgrade
 
 ```bash
 pip install pyinstaller
-pyinstaller CoreFrame.spec
-# ./dist/CoreFrame.exe  (Windows)
-# ./dist/CoreFrame      (Linux / macOS)
+pyinstaller CoreFrame.spec            # onedir host tree -> dist/host/
+pyinstaller coreframe_helper.spec     # UAC helper -> dist/coreframe_helper.exe
+python tools/build_host_zip.py        # helper into the tree, tree -> dist/host.zip
+python tools/build_stub.py            # host.zip + launcher/*.cs -> dist/CoreFrame.exe
+# ./dist/CoreFrame.exe  (Windows, single file)
 ```
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q tests
+```
+
+They run against the real application object with a throwaway data root
+(`COREFRAME_DATA_DIR`), so nothing touches `~/Documents/CoreFrame`. CI runs the
+same command on every push, before the build: the API surface, the extension
+scanner, the disabled-state file and the permission table.
+
+`dist/CoreFrame.exe` is the launcher: the first run unpacks the host into
+`Documents/CoreFrame/bin/host/`, writes `host.stamp` and `host.version`, and every
+later run only checks the stamp and starts `bin/host/CoreFrame.exe` — nothing is
+unpacked again. Replacing the exe with a newer build changes the stamp and swaps
+the whole program tree once; your extensions, data, settings and consents live in
+`Documents/CoreFrame/` and are never touched. The C# step needs nothing but
+`csc.exe` from .NET Framework 4.x, which ships with Windows. On Linux the build is
+still a onefile EXE (no launcher stub).
 
 ---
 
@@ -273,7 +326,7 @@ CoreFrame installs it in the background on first load (`pip install --prefix <DA
 
 **Option B — ship a `lib/` folder** inside the extension. On load it is copied into the shared lib and removed from the extension. Useful for vendored or offline packages.
 
-**Using them:** just `import` normally. The child process `sys.path` already includes the extension folder, the shared lib, and its `Lib/site-packages` (Windows) / `lib/python3.11/site-packages` (Linux):
+**Using them:** just `import` normally. The child process `sys.path` already includes the extension folder, the shared lib, and its `Lib/site-packages` (Windows) / `lib/python3.13/site-packages` (Linux):
 
 ```python
 import yt_dlp  # works if installed via A or B
@@ -323,6 +376,34 @@ Extensions that fail to load don't block the system. They appear in the Extensio
 | Move | Context menu → move mode → click destination |
 | F11 | Toggle fullscreen |
 
+### Marketplace
+
+CoreFrame reads one registry URL and renders the Marketplace panel from it. The default is the
+official RoftCore marketplace:
+
+```
+https://coreframe-marketplace.roftcore.work/registry.json
+```
+
+If that host does not answer (DNS not ready, certificate, or a network that cannot resolve the
+domain), CoreFrame falls back to the GitHub Pages copy at
+`https://roftcore.github.io/coreframe-marketplace/registry.json` before giving up.
+
+To point an install at a mirror or a private marketplace, add the key to
+`~/Documents/CoreFrame/coreframe.json` (or set `COREFRAME_MARKETPLACE_URL`, which wins). An
+override is used alone: the official fallback is not appended to it.
+
+```json
+{ "marketplace_url": "https://example.org/my-registry.json" }
+```
+
+A registry is a JSON file with an `extensions` array; see the
+[format](https://github.com/RoftCore/coreframe-marketplace/blob/main/docs/FORMAT.md) and the
+[browse page](https://coreframe-marketplace.roftcore.work/). The registry is cached for 120
+seconds, so a change shows up within two minutes of a push. Submissions go through an issue in the
+[marketplace repo](https://github.com/RoftCore/coreframe-marketplace/issues/new?template=submission.yml)
+and are reviewed before they are listed.
+
 ### Creating an extension
 
 Full guide at [`docs/EXTENSIONS.md`](docs/EXTENSIONS.md).
@@ -350,11 +431,16 @@ extensions/my_extension/
   "author": "Your name",
   "category": "general",
   "permissions": { "level": "basic" },
+  "js_modules": ["script.js"],
+  "css_modules": ["style.css"],
+  "script_scope": "module",
   "widgets": [
     { "id": "greeting", "type": "text", "label": "Greeting", "action": "get_greeting" }
   ]
 }
 ```
+
+**`script_scope: "module"` is the recommendation, and it is cheap to follow.** Without it, every extension shares one global scope and a helper with the same name in two extensions is a single function - whichever loads last wins, so one widget silently runs the other's code. With it, your script gets its own scope. The two things it changes: strict mode, and an inline `onclick="fn()"` in your HTML needs `window.fn = fn` (prefer `addEventListener`). Details in [Script scope](docs/EXTENSIONS.md#script-scope).
 
 **main.py:**
 ```python
