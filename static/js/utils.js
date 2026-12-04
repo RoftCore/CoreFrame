@@ -43,6 +43,56 @@ async function apiFetch(url, options = {}) {
   }
 }
 
+// Renderer leases: a suspended renderer runs no JS and stops its audio (pitfall 50).
+// An extension that is genuinely working - playing, streaming, converting - holds a
+// lease, and the host parks the window only when no lease and no audio remain.
+const CF_LEASE_TTL_MS = 600000;   // host backstop if the page never releases
+const CF_LEASE_RENEW_MS = 60000;
+const CF_LEASE_TOUCH_MS = 30000;  // re-claiming this soon is local bookkeeping, no request
+const _cfLeases = {};
+let _cfLeaseTimer = null;
+
+function _cfLeasePost(leaseId, ttlMs, reason) {
+  return apiFetch('/api/window/keepalive', {
+    method: 'POST',
+    body: JSON.stringify({ id: leaseId, ttl: Math.round(ttlMs / 1000), reason: reason || '' })
+  });
+}
+
+function cfKeepAlive(leaseId, ttlMs, reason) {
+  if (!leaseId) return;
+  const ttl = ttlMs || CF_LEASE_TTL_MS;
+  const prev = _cfLeases[leaseId];
+  if (prev) {
+    prev.reason = reason || prev.reason;
+    prev.at = Date.now();
+    if (ttl === prev.ttl) return;   // same lease, still covered by the host's deadline
+    prev.ttl = ttl;
+  } else {
+    _cfLeases[leaseId] = { ttl: ttl, reason: reason || '', at: Date.now() };
+  }
+  _cfLeasePost(leaseId, ttl, reason);
+  if (!_cfLeaseTimer) _cfLeaseTimer = setInterval(_cfLeaseRenew, CF_LEASE_RENEW_MS);
+}
+
+function cfReleaseKeepAlive(leaseId) {
+  if (!leaseId || !_cfLeases[leaseId]) return;
+  delete _cfLeases[leaseId];
+  _cfLeasePost(leaseId, 0);
+  if (!Object.keys(_cfLeases).length && _cfLeaseTimer) {
+    clearInterval(_cfLeaseTimer);
+    _cfLeaseTimer = null;
+  }
+}
+
+function _cfLeaseRenew() {
+  for (const id in _cfLeases) _cfLeasePost(id, _cfLeases[id].ttl, _cfLeases[id].reason);
+}
+
+function cfLeases() {
+  return Object.keys(_cfLeases);
+}
+
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -100,10 +150,7 @@ function getProcessIcon(name) {
   return '⚪';
 }
 
-// feather.replace() walks the whole document looking for [data-feather]. Called
-// once per card while the dashboard is built, that is O(n^2): with a thousand
-// extensions it is a thousand full-document scans. Coalescing every request made
-// in the same task into one pass keeps it O(n).
+// One feather.replace() per task: calling it per card made the boot O(n²) (pitfall 54).
 let _cfFeatherQueued = false;
 function cfFeatherReplace() {
   if (_cfFeatherQueued) return;
@@ -115,9 +162,7 @@ function cfFeatherReplace() {
   }, 0);
 }
 
-// Extension-painted images: async decode keeps the main thread clear and costs
-// nothing. loading="lazy" is deliberately NOT applied here: an extension that
-// draws an <img> into a canvas would get a late load and a blank canvas for good.
+// Decode extension images async; never lazy, or a canvas that draws one stays blank (pitfall 54).
 function cfAsyncImages(root) {
   if (!root || !root.querySelectorAll) return;
   const imgs = root.querySelectorAll('img:not([decoding])');

@@ -5,6 +5,10 @@ import logging
 import logging.handlers
 import threading
 
+# Shown in the UI (Settings menu footer). Keep in sync with version_info.txt and
+# runner_version_info.txt, which is the file version the binaries carry.
+APP_VERSION = '1.2.0'
+
 # ── Paths ──────────────────────────────────────────────────────────
 
 if getattr(sys, 'frozen', False):
@@ -22,6 +26,13 @@ if sys.platform.startswith('win'):
 else:
     DATA_DIR = os.path.join(os.path.expanduser('~'), '.local', 'share', 'CoreFrame')
 
+# COREFRAME_DATA_DIR points an install (or a test run) at another data root: the
+# tests use it to keep a throwaway tree out of the real one, and a portable copy
+# can carry its data next to the exe.
+_override_data_dir = os.environ.get('COREFRAME_DATA_DIR')
+if _override_data_dir:
+    DATA_DIR = os.path.abspath(os.path.expanduser(_override_data_dir))
+
 STATIC_DIR = os.path.join(BASE_DIR, 'static')
 EXTENSIONS_DIR = os.path.join(DATA_DIR, 'extensions')
 REGISTRY_PATH = os.path.join(DATA_DIR, 'extensions.json')
@@ -30,7 +41,31 @@ SHARED_LIB_DIR = os.path.join(DATA_DIR, 'lib')
 DATA_DATA_DIR = os.path.join(DATA_DIR, 'data')
 PROVIDERS_PATH = os.path.join(DATA_DIR, 'providers.json')
 LOG_PATH = os.path.join(DATA_DIR, 'coreframe.log')
-MARKETPLACE_URL = 'https://raw.githubusercontent.com/RoftCore/extensions-coreframe/main/registry.json'
+
+# Registry CoreFrame reads. The official one is the RoftCore marketplace; the env
+# var wins over coreframe.json so a mirror can be tested without editing data.
+# The custom domain is canonical; the Pages URL answers while DNS or the
+# certificate is not ready, and for a network that cannot resolve the domain.
+MARKETPLACE_DEFAULT_URL = 'https://coreframe-marketplace.roftcore.work/registry.json'
+MARKETPLACE_FALLBACK_URL = 'https://roftcore.github.io/coreframe-marketplace/registry.json'
+
+
+def _marketplace_url():
+    """Env override, then coreframe.json's marketplace_url, then the official registry."""
+    override = os.environ.get('COREFRAME_MARKETPLACE_URL')
+    if override and override.startswith(('http://', 'https://')):
+        return override
+    try:
+        with open(os.path.join(DATA_DIR, 'coreframe.json'), encoding='utf-8') as handle:
+            url = json.load(handle).get('marketplace_url')
+        if url and str(url).startswith(('http://', 'https://')):
+            return str(url)
+    except Exception:
+        pass
+    return MARKETPLACE_DEFAULT_URL
+
+
+MARKETPLACE_URL = _marketplace_url()
 
 # Ensure dirs exist
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -83,6 +118,26 @@ logging.basicConfig(
     ]
 )
 log = logging.getLogger('CoreFrame')
+
+# Extension wheels belong to one interpreter: a payload that changes it must warn (pitfall 66).
+_PY_TAG = '%d.%d' % sys.version_info[:2]
+_LIB_TAG_PATH = os.path.join(SHARED_LIB_DIR, '.python-version')
+try:
+    _prev_tag = ''
+    if os.path.isfile(_LIB_TAG_PATH):
+        with open(_LIB_TAG_PATH, encoding='utf-8') as _f:
+            _prev_tag = _f.read().strip()
+    if not _prev_tag:
+        with open(_LIB_TAG_PATH, 'w', encoding='utf-8') as _f:
+            _f.write(_PY_TAG)
+    elif _prev_tag != _PY_TAG:
+        log.warning("Shared lib was installed for Python %s but this build runs %s: "
+                    "extension dependencies may fail to import. Delete %s and let "
+                    "the extensions reinstall their requirements.",
+                    _prev_tag, _PY_TAG, SHARED_LIB_DIR)
+except OSError:
+    pass
+
 
 # ── Thread-safe widget state lock ─────────────────────────────────
 

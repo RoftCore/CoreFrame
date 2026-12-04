@@ -50,13 +50,21 @@ build environment. Licenses were read from each package's own metadata
 Feather is loaded from jsDelivr at runtime and is not redistributed by this
 repository; the notice is kept because the app depends on it.
 
-## What is still missing before a public binary release
+## What the bundle carries
 
-GPL-compatible or not, the license texts of the components above must travel
-with the binaries, not only with this file. BSD-3-Clause and Apache-2.0 require
-the notice to appear in binary distributions, and Apache-2.0 additionally
-requires its `NOTICE` file when one exists upstream. The wheels installed here
-ship a `LICENSE` file for only some of the packages (Werkzeug, psutil,
-`itsdangerous`, `requests`, `blinker`), so the texts have to be collected at
-build time from PyPI metadata or from the installed distributions. Until that
-step exists, a public release does not fully satisfy their terms.
+CoreFrame's own `LICENSE.md`, `NOTICE`, `AUTHORS` and this file are packed by
+`_legal_datas` in `CoreFrame.spec` / `CoreFrame-onedir.spec`, and `tools/collect_licenses.py`
+copies every bundled dependency's license text into `licenses/`, which the spec packs too.
+CI runs the collector before the build, so a new dependency cannot be forgotten.
+
+Measured on a real Windows build (2026-11-25, `pyi-archive_viewer` against
+`dist/CoreFrame.exe`): 57 files under `licenses/`, 44 packages with their text.
+`licenses/INDEX.md` is the generated list, with the package, version, declared license
+and file for each one.
+
+Three dependencies declare a license but ship no file for it, so their text is listed in
+`licenses/INDEX.md` under "No license file shipped by the wheel" and has to be fetched
+from the package source before a public release: **dnspython** (ISC), **GPUtil** (MIT) and
+**proxy-tools** (MIT). Their code is bundled today; adding three text files is the whole
+of that gap.
+

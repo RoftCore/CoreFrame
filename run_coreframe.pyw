@@ -357,15 +357,7 @@ def _invoke(fn, params):
 
 
 def _run_rpc_loop(instance, ext_id, hb_interval=10):
-    """
-    Main JSON-RPC loop. Reads requests from stdin, calls methods on the
-    extension instance, writes responses to stdout.
-
-    Dispatch is concurrent: one reader thread plus a worker pool, correlating
-    responses by id as JSON-RPC 2.0 requires. Serving calls in order froze the
-    whole child for the duration of the slowest one, so a 0.8s widget call
-    timed out behind an 8s call that had nothing to do with it.
-    """
+    """Main JSON-RPC loop: read a request from stdin, dispatch it, write the reply."""
     import sys
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -681,6 +673,31 @@ SAVED_MODE = _read_mode_early()
 
 import urllib.request  # deferred: keep pre-splash boot minimal
 
+HOST = '127.0.0.1'
+PORT = 8420
+DATA_DIR = DATA_DIR_EARLY
+CONFIG_PATH = os.path.join(DATA_DIR, 'coreframe.json')
+
+if getattr(sys, 'frozen', False):
+    STATIC_DIR = os.path.join(sys._MEIPASS, 'static')
+else:
+    STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+
+# The Flask import and the CLR/WinForms import each cost over a second and do not
+# depend on each other, so the server boots in its own thread while this one loads
+# the UI: measured 1.26 s (clr) + 1.38 s (coreframe.app) serial before.
+import coreframe.extensions.bridge  # patches Popen before anything spawns
+debug_mode = not getattr(sys, 'frozen', False)
+
+def _boot_server():
+    from app import start_server  # patches subprocess to hide consoles
+    _trace('app imported')
+    _splash_text('Loading application...')
+    start_server(host=HOST, port=PORT, debug=debug_mode)
+
+threading.Thread(target=_boot_server, daemon=True, name='flask').start()
+_trace('server thread started')
+
 # Deferred until the splash paints: initializing .NET costs ~1s of black screen.
 try:
     import clr
@@ -693,27 +710,6 @@ except Exception:
     WinFormsTimer = None
 _trace('clr imported')
 _splash_text('Starting UI...')
-
-from app import start_server  # patches subprocess to hide consoles
-_trace('app imported')
-_splash_text('Loading application...')
-
-HOST = '127.0.0.1'
-PORT = 8420
-DATA_DIR = DATA_DIR_EARLY
-CONFIG_PATH = os.path.join(DATA_DIR, 'coreframe.json')
-
-if getattr(sys, 'frozen', False):
-    STATIC_DIR = os.path.join(sys._MEIPASS, 'static')
-else:
-    STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
-
-# Boot Flask in parallel with the webview imports below; _wait_for_server needs it up.
-debug_mode = not getattr(sys, 'frozen', False)
-threading.Thread(target=start_server,
-                 kwargs={'host': HOST, 'port': PORT, 'debug': debug_mode},
-                 daemon=True, name='flask').start()
-_trace('server thread started')
 
 import webview.util
 import webview
@@ -926,8 +922,7 @@ _frameless_ok = False
 _boot_mode_applied = False
 
 def _ui(i, WinForms, fn):
-    """Run fn on the UI thread WITHOUT risking Invoke-deadlock:
-    if caller is already the UI thread, execute directly."""
+    """Run fn on the UI thread through BeginInvoke, which cannot deadlock like Invoke."""
     try:
         if i.InvokeRequired:
             i.Invoke(WinForms.MethodInvoker(fn))
@@ -957,8 +952,7 @@ def _try_dark_webview_background(i):
     return False
 
 def _on_loaded():
-    """Fires when the app page DOM is ready. NEVER do work inline: pywebview
-    may dispatch this on the UI thread — hop to a worker thread immediately."""
+    """Fires when the page DOM is ready; never do work inline, pywebview awaits it."""
     if _shown.is_set():
         return
     _shown.set()
@@ -966,11 +960,7 @@ def _on_loaded():
     threading.Thread(target=_do_reveal, daemon=True, name='reveal').start()
 
 def _apply_initial_frameless():
-    """Apply frameless + maximize at startup.  Safe to call multiple times.
-    Retries up to 2s waiting for the WinForms form to become available —
-    pywebview may not have registered it in BrowserView.instances yet.
-    Uses the EXACT same logic as _ui_set_mode (BeginInvoke, center then
-    maximize) — that path is proven to work."""
+    """Apply frameless + maximize once, after the window is shown; safe to call again."""
     i, WinForms = None, None
     for attempt in range(10):
         i, WinForms = _get_winform()
@@ -1096,11 +1086,21 @@ def _get_winform():
         _winforms_available = False
         return None, None
 
-# ---- renderer sleep: give the memory back while minimized ----
-# WebView2 only releases renderer memory when the controller is invisible and the
-# renderer is suspended. pywebview's minimize() changes WindowState and nothing else,
-# so the renderer kept every byte (pitfall 50).
-_renderer = {'state': 'awake', 'gen': 0}   # awake | pending | asleep
+# WebView2 frees the renderer only when suspended; minimize() alone does nothing (pitfall 50).
+# Suspending also stops every timer and the page's audio output, so a live extension (a lease)
+# or audio still playing keeps the window awake: only the visual work stops.
+from coreframe.host.renderer import leases, sleep_decision
+
+_renderer = {'state': 'awake', 'gen': 0, 'why': ''}   # awake | pending | live | asleep
+
+
+def _set_renderer_state(state, why=''):
+    _renderer['state'] = state
+    _renderer['why'] = why
+    try:
+        leases.set_state(state, why)
+    except Exception as e:
+        _trace(f'set renderer state: {e}')
 
 
 def _webview2(i):
@@ -1142,7 +1142,7 @@ def _renderer_asleep(i, gen):
         return
     ctl, core = _webview2(i)
     if ctl is None or core is None:
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
         return
     try:
         controller = _core_controller(ctl)
@@ -1153,7 +1153,7 @@ def _renderer_asleep(i, gen):
         task = core.TrySuspendAsync()
     except Exception as e:
         _trace(f'renderer asleep: {e}')
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
         return
     threading.Thread(target=_await_suspend, args=(task, gen), daemon=True,
                      name='wv2-suspend').start()
@@ -1170,7 +1170,11 @@ def _await_suspend(task, gen):
     if gen != _renderer['gen']:      # the window came back; awake already owns the state
         _trace(f'renderer suspend stale: {ok}')
         return
-    _renderer['state'] = 'asleep' if ok else 'awake'
+    _set_renderer_state('asleep' if ok else 'awake')
+    try:
+        leases.set_probe(suspended=ok)
+    except Exception:
+        pass
     _trace(f'renderer suspended: {ok}')
 
 
@@ -1188,37 +1192,104 @@ def _renderer_awake(i):
             controller.IsVisible = True
         else:
             ctl.Visible = True
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
+        try:
+            leases.set_probe(suspended=False)   # the probe must not report yesterday's sleep
+        except Exception:
+            pass
         if was_suspended:
             _trace('renderer awake')
     except Exception as e:
         _trace(f'renderer awake: {e}')
 
 
-def _on_minimized():
-    if _renderer['state'] != 'awake':
-        return
-    _renderer['state'] = 'pending'
-    _renderer['gen'] += 1
-    gen = _renderer['gen']
+def _audio_state(i):
+    """True/False/None (unknown). Must run on the UI thread."""
+    try:
+        ctl, core = _webview2(i)
+        return bool(core.IsDocumentPlayingAudio) if core is not None else None
+    except Exception:
+        return None
 
+
+def _suspend_state(i):
+    """IsSuspended, or None when the SDK/property is out of reach. UI thread."""
+    try:
+        ctl, core = _webview2(i)
+        return bool(core.IsSuspended) if core is not None else None
+    except Exception:
+        return None
+
+
+def _window_is_minimized(i):
+    try:
+        return str(getattr(i, 'WindowState', '')).split('.')[-1] == 'Minimized'
+    except Exception:
+        return False
+
+
+def _decide_on_sta(i, gen):
+    """Park the renderer, or keep it awake while something is live. UI thread."""
+    if gen != _renderer['gen'] or _renderer['state'] not in ('pending', 'live'):
+        return
+    audio = _audio_state(i)
+    try:
+        leases.set_probe(audio=audio, suspended=_suspend_state(i))
+    except Exception:
+        pass
+    verdict, why = sleep_decision(leases, audio)
+    if verdict == 'live':
+        was_live = _renderer['state'] == 'live'
+        _set_renderer_state('live', why)
+        if not was_live:
+            _trace(f'renderer stays awake: {why}')
+            threading.Thread(target=_live_watch, args=(gen,), daemon=True,
+                             name='wv2-live').start()
+        return
+    if not _window_is_minimized(i):   # restored while this was queued
+        _set_renderer_state('awake')
+        return
+    _set_renderer_state('pending')
+    _trace('renderer live work ended, parking')
+    _renderer_asleep(i, gen)
+
+
+def _evaluate(gen):
+    """Ask the UI thread to decide; safe to call from any thread."""
     def _run():
+        if gen != _renderer['gen']:
+            return
         i, WinForms = _get_winform()
-        if i:
-            _begin_ui(i, WinForms, lambda: _renderer_asleep(i, gen))
-        else:
-            _renderer['state'] = 'awake'
+        if not i:
+            _set_renderer_state('awake')
+            return
+        _begin_ui(i, WinForms, lambda: _decide_on_sta(i, gen))
     _post_ui(_run)
 
 
+def _live_watch(gen):
+    """Re-check while minimized: the last live thing is what lets the renderer sleep."""
+    while gen == _renderer['gen'] and _renderer['state'] == 'live':
+        time.sleep(3.0)
+        if gen != _renderer['gen'] or _renderer['state'] != 'live':
+            return
+        _evaluate(gen)
+
+
+def _on_minimized():
+    if _renderer['state'] != 'awake':
+        return
+    _renderer['gen'] += 1
+    _set_renderer_state('pending')
+    _evaluate(_renderer['gen'])
+
+
 def _on_window_back():
-    # Restoring a maximized window (the normal mode here) lands on Maximized, so the
-    # `restored` event never fires - only `maximized` does. Hook both or the controller
-    # stays hidden and the window comes back blank until something resizes it (pitfall 52).
+    # A restore from maximized fires `maximized`, not `restored`: hook both or the window returns blank (pitfall 52).
     if _renderer['state'] == 'awake':
         return
-    _renderer['gen'] += 1            # any in-flight suspend is now stale
-    _renderer['state'] = 'awake'
+    _renderer['gen'] += 1            # any in-flight suspend or live check is now stale
+    _set_renderer_state('awake')
 
     def _run():
         i, WinForms = _get_winform()
@@ -1267,8 +1338,7 @@ def _set_window_mode_impl(new_mode):
     _post_ui(_apply)
 
 def _ui_set_mode(i, WinForms, new_mode):
-    """Runs on the serialized uiq worker. All form mutations are marshaled to
-    the real UI thread via BeginInvoke (fire-and-forget, cannot deadlock)."""
+    """Apply a window mode on the serialized uiq worker, marshaling every form mutation."""
     def _mutate():
         try:
             screen = WinForms.Screen.FromHandle(i.Handle)
@@ -1422,8 +1492,7 @@ def _shutdown():
     except Exception:
         os._exit(0)
 _app_mod._shutdown_callback = _shutdown
-# /api/window/focus reaches the host through this hook: a suspended renderer
-# cannot run the JS relay, and that route is also the second-instance handshake.
+# /api/window/focus reaches the host through this hook: a suspended renderer cannot run the JS relay, and that route is also the second-instance handshake.
 _app_mod._focus_callback = lambda: _post_ui(_focus_impl)
 
 print('[BOOT] Calling webview.start...', flush=True)

@@ -57,6 +57,7 @@ extensions/mi_extension/
 | `menu_items` | array | `[]` | ❌ | Items in the side menu |
 | `js_modules` | string[] | `[]` | ❌ | JS files in `static/` |
 | `css_modules` | string[] | `[]` | ❌ | CSS files in `static/` |
+| `script_scope` | string | `"classic"` | — | How `js_modules` are injected: `"classic"` (default) is a plain `<script>` in the page's **shared global scope**, which is what published extensions expect; `"module"` gives the extension its own top-level scope, so two extensions may declare the same function name without one overwriting the other. **Recommended for every new extension** — see [Script scope](#script-scope) for the tradeoffs (strict mode, inline handlers, `window.X = X`) |
 | `widgets` | array | `[]` | ✅ | Array of widget definitions |
 | `permissions` | object | — | ❌ | Permission declaration (see [Permissions](#permissions)) |
 | `serve_data` | bool | `false` | — | Publishes the extension's **data dir** over `/ext-data/<id>/` (with Range/206, so `<audio>`/`<video>` can seek). Use it to serve local media, sessions or exports without putting them in the extension folder, which gets packaged and copied on install |
@@ -518,7 +519,7 @@ To extend core styles, use the extension selector:
 
 ## JavaScript and CSS
 
-Files in `static/` are automatically injected when the page loads.
+Files in `static/` are served from `/ext-static/<id>/` and injected when the extension's card approaches the viewport, not at page load: with a thousand extensions, loading every stylesheet up front is the most expensive thing the page does. A card keeps its skeleton until its assets land, and a scene switch prefetches the cards it is about to show, so nothing is missing on screen.
 
 ```javascript
 // static/script.js
@@ -545,6 +546,36 @@ Files in `static/` are automatically injected when the page loads.
   wait();
 })();
 ```
+
+### Script scope
+
+`js_modules` are injected as classic `<script>` tags unless you say otherwise, and **classic scripts share the page's global scope**: a top-level `function ensureCard()` declared by two extensions is *one* function, and whichever loads last replaces the other. This is not theoretical. It bit `dirsync` and `razer_mouse`, which both declared `ensureCard` and `markInteraction`, so one of them silently ran the other's code. A `let`/`const`/`class` collision is worse than a silent overwrite: the second declaration throws `SyntaxError: Identifier 'X' has already been declared` and takes that entire script down.
+
+**New extensions should set `"script_scope": "module"`.** It loads your scripts as ES modules, each with its own top-level scope:
+
+```json
+{
+  "js_modules": ["script.js"],
+  "script_scope": "module"
+}
+```
+
+What you get:
+
+- Two extensions may use the same helper name without fighting.
+- Your `let`/`const`/`class` cannot collide with anyone.
+- Nothing you declare leaks to `window`, so you cannot break another widget by accident.
+- No cost: the core never reads an extension's globals (0 references), so isolation is free.
+
+What changes:
+
+- Your code runs in **strict mode**. Assigning to an undeclared variable throws instead of creating a global.
+- An inline handler in HTML you generate (`onclick="myFn()"`) cannot see a module-scoped function. Use `addEventListener`, or expose it deliberately: `window.myFn = myFn`.
+- Anything the host or another script must reach has to be assigned explicitly: `window.myExtApi = {...}`.
+
+Keep `"classic"` only when your own HTML uses inline `on*` attributes bound to your functions and you are not going to change it. `ideas_canvas` is that case here: it declares `var IC` and renders `onclick="IC.addNode(...)"`, so under `module` it needs `window.IC = IC;` first. Extensions published before the field existed default to `classic`, so nothing breaks; the recommendation is for new work.
+
+**Name things as if there were no isolation anyway.** Prefix whatever you export or share with your extension id (`ds*`, `rz*`, `sz*`), keep helpers inside your own scope, and never assume a global you did not create exists. That is what keeps your code working if a user drops it into a `classic` page, and it makes stack traces readable.
 
 ---
 
@@ -598,6 +629,22 @@ apiFetch('/api/extension/mi_ext/create', {
   if (data && data.value) { /* success */ }
 });
 ```
+
+### cfKeepAlive(id, ttlMs, reason) / cfReleaseKeepAlive(id)
+
+A minimized window parks the WebView renderer to release its memory, and a parked renderer **runs no JS and stops its audio**. That is fine for a dashboard sitting in the taskbar and wrong for an extension that is playing, streaming or converting. Hold a lease while the work is real and release it the moment it stops:
+
+```javascript
+cfKeepAlive('mi_ext:export', 600000, 'exporting');   // 10 min backstop
+// ... work happening ...
+cfReleaseKeepAlive('mi_ext:export');
+```
+
+- The host parks the window only when **no lease is held and no audio is playing**; playing audio is detected on its own, so a media player does not need a lease to survive a minimize — it needs one to survive the gap between two tracks.
+- Re-claiming an id is cheap and idempotent (the page renews every 60 s while the lease exists); `ttlMs` is a backstop against a page that dies without releasing.
+- The visual cost of a live lease is zero — nothing is painted while the window is minimized — but the renderer's memory is not released until the lease ends. That is the trade: live work keeps its process, idle work gives it back.
+
+`GET /api/window/renderer` reports `{state, why, leases, audio, suspended}` for debugging, where `state` is `awake`, `pending`, `live` or `asleep`.
 
 ### Result Panel (Modal)
 
@@ -671,7 +718,7 @@ On first load CoreFrame installs it in the background (`pip install --prefix <DA
 | Platform | Shared lib | `pip --prefix` layout |
 |----------|-----------|----------------------|
 | Windows | `~/Documents/CoreFrame/lib/` | `lib/` + `lib/Lib/site-packages/` |
-| Linux | `~/.local/share/CoreFrame/lib/` | `lib/` + `lib/python3.11/site-packages/` |
+| Linux | `~/.local/share/CoreFrame/lib/` | `lib/` + `lib/python3.13/site-packages/` |
 
 The child process `sys.path` already includes, in order: your extension folder, the shared lib, and its `site-packages` subdir. So this just works:
 
@@ -738,10 +785,16 @@ The server polls at the same `refresh_interval` and emits via WebSocket to all c
 
 ## Publishing
 
+Before you upload, three things that cost nothing and save a support thread:
+
+- **`"script_scope": "module"`** in `extension.json`, unless you need `classic` for inline handlers (see [Script scope](#script-scope)).
+- **Unique names** for anything that leaves your scope, prefixed with your extension id. Two extensions with the same top-level helper name is a bug that shows up on someone else's machine, not yours, because it depends on load order.
+- **Test with a full dashboard**, not an empty one: install it next to the extensions your users already have and open the console. A name collision appears as one widget painting another's data, which looks like your bug.
+
 1. From the interface: **Package** button → select extension → download `.zip`
-2. Or manually: compress the extension folder
-3. Upload to GitHub or any host
-4. Add to the marketplace registry (PR in the extensions-coreframe repo)
+2. Or manually: compress the extension folder, with the folder containing `extension.json` as the only wrapper (or no wrapper at all)
+3. Upload to GitHub Releases or any host, and treat the asset as immutable: new code means a new version and a new URL
+4. Open a submission issue in the marketplace repo: <https://coreframe-marketplace.roftcore.work/> → "Submit an extension". Only the maintainer edits the registry, and every submission is reviewed first ([checklist](https://github.com/RoftCore/coreframe-marketplace/blob/main/docs/VERIFY.md))
 
 The registry entry takes an optional `versions` array, newest first. It is what feeds the version dropdown and the **Update** button in the marketplace:
 
