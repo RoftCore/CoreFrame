@@ -38,4 +38,13 @@ widget_state.json
 # Extensions (users install their own)
 extensions/*
 downloads/
-launcher/
+
+# Launcher build leftovers, but the stub source is tracked: CI compiles it.
+launcher/bin/
+launcher/obj/
+launcher/*.exe
+launcher/*.pdb
+
+# Legacy packaging kept locally: CoreFrameStub.cs + tools/build_stub.py replaced it.
+launcher/launcher.cs
+launcher/build-setup.ps1

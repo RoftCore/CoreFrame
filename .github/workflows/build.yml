@@ -21,6 +21,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      # The frozen host carries the UI and reports its own version, so the three
+      # files that carry it have to agree or the Settings label lies.
+      - name: Verify version sync
+        run: python tools/bump_version.py --check
+
       - name: Install Linux system deps
         if: runner.os == 'Linux'
         run: |
@@ -33,6 +38,20 @@ jobs:
         run: |
           pip install -r requirements.txt pyinstaller==6.17.0
 
+      # The tests run against the real app object with a throwaway DATA_DIR, so a
+      # broken route, scanner or state write fails here and not in the build.
+      - name: Install test deps
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest -q tests
+
+      # A frozen exe redistributes its dependencies; BSD-3 and Apache-2.0 require
+      # their texts to travel with it. Collected from the build env, so a new
+      # dependency cannot be forgotten.
+      - name: Collect license texts
+        run: python tools/collect_licenses.py
+
       # The --ext-runner child source is mirrored into run_coreframe.pyw because
       # it must run before coreframe/__init__.py pulls in Flask. Drift means the
       # fallback child silently diverges from the shipped runner.
@@ -44,10 +63,23 @@ jobs:
         shell: pwsh
         run: python tools/build_runner.py
 
-      - name: Build (Windows)
+      - name: Build host tree (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: pyinstaller --noconfirm --clean CoreFrame.spec
+
+      # One distributable .exe: the stub embeds host.zip and deploys it once under
+      # Documents\CoreFrame\bin\host. Onedir host + stub is what removes the ~6.5 s
+      # the old onefile EXE spent unpacking 74 MB into %TEMP% on every launch.
+      # The elevated helper is a separate spec because it must stay tiny and must
+      # sit next to the host exe (bridge._get_helper_path).
+      - name: Build single-file launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm coreframe_helper.spec
+          python tools/build_host_zip.py
+          python tools/build_stub.py
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
@@ -119,6 +151,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          # Unsigned Windows binaries are a trust problem: ship the hashes so the
+          # download can be verified before it runs (README points at this file).
+          ( cd artifacts && sha256sum \
+              CoreFrame-Windows/CoreFrame.exe \
+              CoreFrame-Linux/CoreFrame > SHA256SUMS.txt && cat SHA256SUMS.txt )
           # A failed publish has to fail the job. Re-running a tag that already
           # has its release is the only case allowed to pass silently.
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -128,5 +165,6 @@ jobs:
           gh release create "$TAG" \
             artifacts/CoreFrame-Windows/CoreFrame.exe#CoreFrame-Windows.exe \
             artifacts/CoreFrame-Linux/CoreFrame#CoreFrame-Linux \
+            artifacts/SHA256SUMS.txt#SHA256SUMS.txt \
             --title "CoreFrame $TAG" \
             --notes-file notes.md
