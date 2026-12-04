@@ -151,6 +151,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          # Unsigned Windows binaries are a trust problem: ship the hashes so the
+          # download can be verified before it runs (README points at this file).
+          ( cd artifacts && sha256sum \
+              CoreFrame-Windows/CoreFrame.exe \
+              CoreFrame-Linux/CoreFrame > SHA256SUMS.txt && cat SHA256SUMS.txt )
           # A failed publish has to fail the job. Re-running a tag that already
           # has its release is the only case allowed to pass silently.
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -160,5 +165,6 @@ jobs:
           gh release create "$TAG" \
             artifacts/CoreFrame-Windows/CoreFrame.exe#CoreFrame-Windows.exe \
             artifacts/CoreFrame-Linux/CoreFrame#CoreFrame-Linux \
+            artifacts/SHA256SUMS.txt#SHA256SUMS.txt \
             --title "CoreFrame $TAG" \
             --notes-file notes.md
