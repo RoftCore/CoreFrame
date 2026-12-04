@@ -10,6 +10,20 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.0 — The release that lets the window sleep without cutting live work
+
+**Release date:** 2026-12-04 — first release since v1.1.0. The 1.1.x line was built and documented but never tagged, so this release carries all of it (see the v1.1.6 section below: one executable, a boot that stops unpacking 74 MB into `%TEMP%`, a quieter renderer) plus the work below.
+
+### Renderer
+
+- **A minimized window no longer cuts live work.** Parking the renderer (`TrySuspendAsync`) frees its memory and, with it, stops every script timer and the page's audio output: `spotzero` went silent on minimize and its queue never advanced. The host now parks only when nothing is live - `CoreWebView2.IsDocumentPlayingAudio` is false and no extension holds a lease - and a watcher parks it within ~3 s of the last lease ending. New `POST /api/window/keepalive` plus `cfKeepAlive(id, ttlMs, reason)` / `cfReleaseKeepAlive(id)`; `GET /api/window/renderer` reports `{state, why, leases, audio, suspended}`. `spotzero` claims a lease while a track plays and while a playlist download runs.
+
+### Release
+
+- **Checksums travel with the binaries.** Every release now publishes `SHA256SUMS.txt` beside the two builds, so an unsigned Windows exe can be verified before it runs.
+- **The README stops promising macOS.** There is no macOS build; the badges and the install steps now say Windows and Linux, which is what the workflow actually produces.
+- **A tag is the only release path**, and the release body is the CHANGELOG section for that tag, so a release cannot ship with an empty description.
+
 ## v1.1.6 — One executable, a quieter renderer and a boot that stops unpacking
 
 **Release date:** 2026-11-26 — first release since 1.1.0. Four days of measured work: the launcher stopped unpacking 74 MB on every start, the renderer stopped burning a core while idle, and the pollers stopped pinning one when an extension ran long.
