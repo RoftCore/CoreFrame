@@ -10,6 +10,7 @@ from coreframe.routes.api.lifecycle import register_lifecycle_routes
 from coreframe.routes.api.permissions import register_permissions_routes
 from coreframe.routes.api.serving import register_serving_routes
 from coreframe.routes.api.status import register_status_routes
+from coreframe.routes.api.window import register_window_routes
 
 GROUPS = (
     register_status_routes,
@@ -18,6 +19,7 @@ GROUPS = (
     register_lifecycle_routes,
     register_serving_routes,
     register_debug_routes,
+    register_window_routes,
 )
 
 
