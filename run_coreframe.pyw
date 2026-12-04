@@ -1087,7 +1087,20 @@ def _get_winform():
         return None, None
 
 # WebView2 frees the renderer only when suspended; minimize() alone does nothing (pitfall 50).
-_renderer = {'state': 'awake', 'gen': 0}   # awake | pending | asleep
+# Suspending also stops every timer and the page's audio output, so a live extension (a lease)
+# or audio still playing keeps the window awake: only the visual work stops.
+from coreframe.host.renderer import leases, sleep_decision
+
+_renderer = {'state': 'awake', 'gen': 0, 'why': ''}   # awake | pending | live | asleep
+
+
+def _set_renderer_state(state, why=''):
+    _renderer['state'] = state
+    _renderer['why'] = why
+    try:
+        leases.set_state(state, why)
+    except Exception as e:
+        _trace(f'set renderer state: {e}')
 
 
 def _webview2(i):
@@ -1129,7 +1142,7 @@ def _renderer_asleep(i, gen):
         return
     ctl, core = _webview2(i)
     if ctl is None or core is None:
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
         return
     try:
         controller = _core_controller(ctl)
@@ -1140,7 +1153,7 @@ def _renderer_asleep(i, gen):
         task = core.TrySuspendAsync()
     except Exception as e:
         _trace(f'renderer asleep: {e}')
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
         return
     threading.Thread(target=_await_suspend, args=(task, gen), daemon=True,
                      name='wv2-suspend').start()
@@ -1157,7 +1170,11 @@ def _await_suspend(task, gen):
     if gen != _renderer['gen']:      # the window came back; awake already owns the state
         _trace(f'renderer suspend stale: {ok}')
         return
-    _renderer['state'] = 'asleep' if ok else 'awake'
+    _set_renderer_state('asleep' if ok else 'awake')
+    try:
+        leases.set_probe(suspended=ok)
+    except Exception:
+        pass
     _trace(f'renderer suspended: {ok}')
 
 
@@ -1175,35 +1192,104 @@ def _renderer_awake(i):
             controller.IsVisible = True
         else:
             ctl.Visible = True
-        _renderer['state'] = 'awake'
+        _set_renderer_state('awake')
+        try:
+            leases.set_probe(suspended=False)   # the probe must not report yesterday's sleep
+        except Exception:
+            pass
         if was_suspended:
             _trace('renderer awake')
     except Exception as e:
         _trace(f'renderer awake: {e}')
 
 
+def _audio_state(i):
+    """True/False/None (unknown). Must run on the UI thread."""
+    try:
+        ctl, core = _webview2(i)
+        return bool(core.IsDocumentPlayingAudio) if core is not None else None
+    except Exception:
+        return None
+
+
+def _suspend_state(i):
+    """IsSuspended, or None when the SDK/property is out of reach. UI thread."""
+    try:
+        ctl, core = _webview2(i)
+        return bool(core.IsSuspended) if core is not None else None
+    except Exception:
+        return None
+
+
+def _window_is_minimized(i):
+    try:
+        return str(getattr(i, 'WindowState', '')).split('.')[-1] == 'Minimized'
+    except Exception:
+        return False
+
+
+def _decide_on_sta(i, gen):
+    """Park the renderer, or keep it awake while something is live. UI thread."""
+    if gen != _renderer['gen'] or _renderer['state'] not in ('pending', 'live'):
+        return
+    audio = _audio_state(i)
+    try:
+        leases.set_probe(audio=audio, suspended=_suspend_state(i))
+    except Exception:
+        pass
+    verdict, why = sleep_decision(leases, audio)
+    if verdict == 'live':
+        was_live = _renderer['state'] == 'live'
+        _set_renderer_state('live', why)
+        if not was_live:
+            _trace(f'renderer stays awake: {why}')
+            threading.Thread(target=_live_watch, args=(gen,), daemon=True,
+                             name='wv2-live').start()
+        return
+    if not _window_is_minimized(i):   # restored while this was queued
+        _set_renderer_state('awake')
+        return
+    _set_renderer_state('pending')
+    _trace('renderer live work ended, parking')
+    _renderer_asleep(i, gen)
+
+
+def _evaluate(gen):
+    """Ask the UI thread to decide; safe to call from any thread."""
+    def _run():
+        if gen != _renderer['gen']:
+            return
+        i, WinForms = _get_winform()
+        if not i:
+            _set_renderer_state('awake')
+            return
+        _begin_ui(i, WinForms, lambda: _decide_on_sta(i, gen))
+    _post_ui(_run)
+
+
+def _live_watch(gen):
+    """Re-check while minimized: the last live thing is what lets the renderer sleep."""
+    while gen == _renderer['gen'] and _renderer['state'] == 'live':
+        time.sleep(3.0)
+        if gen != _renderer['gen'] or _renderer['state'] != 'live':
+            return
+        _evaluate(gen)
+
+
 def _on_minimized():
     if _renderer['state'] != 'awake':
         return
-    _renderer['state'] = 'pending'
     _renderer['gen'] += 1
-    gen = _renderer['gen']
-
-    def _run():
-        i, WinForms = _get_winform()
-        if i:
-            _begin_ui(i, WinForms, lambda: _renderer_asleep(i, gen))
-        else:
-            _renderer['state'] = 'awake'
-    _post_ui(_run)
+    _set_renderer_state('pending')
+    _evaluate(_renderer['gen'])
 
 
 def _on_window_back():
     # A restore from maximized fires `maximized`, not `restored`: hook both or the window returns blank (pitfall 52).
     if _renderer['state'] == 'awake':
         return
-    _renderer['gen'] += 1            # any in-flight suspend is now stale
-    _renderer['state'] = 'awake'
+    _renderer['gen'] += 1            # any in-flight suspend or live check is now stale
+    _set_renderer_state('awake')
 
     def _run():
         i, WinForms = _get_winform()

@@ -630,6 +630,22 @@ apiFetch('/api/extension/mi_ext/create', {
 });
 ```
 
+### cfKeepAlive(id, ttlMs, reason) / cfReleaseKeepAlive(id)
+
+A minimized window parks the WebView renderer to release its memory, and a parked renderer **runs no JS and stops its audio**. That is fine for a dashboard sitting in the taskbar and wrong for an extension that is playing, streaming or converting. Hold a lease while the work is real and release it the moment it stops:
+
+```javascript
+cfKeepAlive('mi_ext:export', 600000, 'exporting');   // 10 min backstop
+// ... work happening ...
+cfReleaseKeepAlive('mi_ext:export');
+```
+
+- The host parks the window only when **no lease is held and no audio is playing**; playing audio is detected on its own, so a media player does not need a lease to survive a minimize — it needs one to survive the gap between two tracks.
+- Re-claiming an id is cheap and idempotent (the page renews every 60 s while the lease exists); `ttlMs` is a backstop against a page that dies without releasing.
+- The visual cost of a live lease is zero — nothing is painted while the window is minimized — but the renderer's memory is not released until the lease ends. That is the trade: live work keeps its process, idle work gives it back.
+
+`GET /api/window/renderer` reports `{state, why, leases, audio, suspended}` for debugging, where `state` is `awake`, `pending`, `live` or `asleep`.
+
 ### Result Panel (Modal)
 
 The built-in overlay modal. Open it by adding the `open` class to `#result-panel` and `#overlay`.
