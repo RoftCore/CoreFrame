@@ -145,26 +145,35 @@ jobs:
           awk -v tag="$TAG" '$0 ~ "^## " tag "([ ]|$)" { on=1; next } on && /^## / { exit } on { print }' CHANGELOG.md > notes.md
           echo "notes: $(wc -l < notes.md) lines"
 
-      - name: Create release
+      # gh does not rename assets: `path#name` is silently ignored, which is how
+      # v1.1.0 ended up publishing `CoreFrame` and `CoreFrame.exe` while the
+      # README told people to download `CoreFrame-Linux` and `CoreFrame-Windows.exe`.
+      # The files have to be named right on disk before the upload.
+      - name: Stage release assets
+        shell: bash
+        run: |
+          mkdir -p out
+          cp artifacts/CoreFrame-Windows/CoreFrame.exe out/CoreFrame-Windows.exe
+          cp artifacts/CoreFrame-Linux/CoreFrame out/CoreFrame-Linux
+          ( cd out && sha256sum CoreFrame-Windows.exe CoreFrame-Linux > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Create or refresh release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          # Unsigned Windows binaries are a trust problem: ship the hashes so the
-          # download can be verified before it runs (README points at this file).
-          ( cd artifacts && sha256sum \
-              CoreFrame-Windows/CoreFrame.exe \
-              CoreFrame-Linux/CoreFrame > SHA256SUMS.txt && cat SHA256SUMS.txt )
-          # A failed publish has to fail the job. Re-running a tag that already
-          # has its release is the only case allowed to pass silently.
+          # A failed publish has to fail the job, so nothing here ends in `|| true`.
+          # Re-running a tag is a repair path, not a no-op: assets are replaced and
+          # the wrong names a previous run left behind are removed.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists"
-            exit 0
+            echo "release $TAG exists, refreshing its assets"
+            for stale in CoreFrame CoreFrame.exe; do
+              gh release delete-asset "$TAG" "$stale" --yes 2>/dev/null || true
+            done
+          else
+            gh release create "$TAG" --title "CoreFrame $TAG" --notes-file notes.md
           fi
-          gh release create "$TAG" \
-            artifacts/CoreFrame-Windows/CoreFrame.exe#CoreFrame-Windows.exe \
-            artifacts/CoreFrame-Linux/CoreFrame#CoreFrame-Linux \
-            artifacts/SHA256SUMS.txt#SHA256SUMS.txt \
-            --title "CoreFrame $TAG" \
-            --notes-file notes.md
+          gh release upload "$TAG" \
+            out/CoreFrame-Windows.exe out/CoreFrame-Linux out/SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --notes-file notes.md
