@@ -3,31 +3,55 @@
 
   var s = window.__wc;
 
+  // The dashboard can be parked mid-boot (autostart starts hidden and the host
+  // suspends the renderer), so a single dropped request used to freeze the
+  // cache's scene in place for the whole session: the first scene came back
+  // instead of the last one. One shot, then retries, and the two calls no longer
+  // kill each other: /api/scenes must run even if /api/widget-state failed.
+  var CF_STATE_TRIES = 5;
+
   s.loadState = function () {
     var backupScenes = JSON.parse(JSON.stringify(s._scenes));
     var backupActive = s._activeScene;
     var backupOrder = s._sceneOrder ? s._sceneOrder.slice() : [];
-    return apiFetch('/api/widget-state').then(function (ws) {
-      var savedOrder = ws && ws.sceneOrder;
-      return apiFetch('/api/scenes').then(function (data) {
-        if (data && !data.error && data.scenes && Object.keys(data.scenes).length) {
-            s._scenes = data.scenes;
-          var keys = Object.keys(s._scenes);
-          s._sceneOrder = (savedOrder && savedOrder.length === keys.length)
-            ? savedOrder.filter(function (k) { return s._scenes[k]; })
-            : keys;
-          s._activeScene = data.active || s._sceneOrder[0] || null;
-        }
-        // If API returned empty/wrong scenes and we have a backup, keep backup
-        if ((!data || data.error || !data.scenes || !Object.keys(data.scenes).length) && Object.keys(backupScenes).length) {
-          s._scenes = backupScenes;
-          s._activeScene = backupActive;
-          s._sceneOrder = backupOrder;
-        }
-        s.renderSceneBar();
-        s.applyHiddenState();
+    var attempt = 0;
+    function once() {
+      return apiFetch('/api/widget-state').catch(function () { return null; })
+        .then(function (ws) {
+          var savedOrder = ws && ws.sceneOrder;
+          return apiFetch('/api/scenes').catch(function () { return null; })
+            .then(function (data) {
+              if (data && !data.error && data.scenes && Object.keys(data.scenes).length) {
+                s._scenes = data.scenes;
+                var keys = Object.keys(s._scenes);
+                s._sceneOrder = (savedOrder && savedOrder.length === keys.length)
+                  ? savedOrder.filter(function (k) { return s._scenes[k]; })
+                  : keys;
+                s._activeScene = data.active || s._sceneOrder[0] || null;
+                s.renderSceneBar();
+                s.applyHiddenState();
+                return true;
+              }
+              // If API returned empty/wrong scenes and we have a backup, keep backup
+              if (Object.keys(backupScenes).length) {
+                s._scenes = backupScenes;
+                s._activeScene = backupActive;
+                s._sceneOrder = backupOrder;
+                s.renderSceneBar();
+                s.applyHiddenState();
+              }
+              return false;
+            });
+        });
+    }
+    function tryLoad() {
+      attempt++;
+      return once().then(function (ok) {
+        if (ok || attempt >= CF_STATE_TRIES) return;
+        return new Promise(function (res) { setTimeout(res, 400 * attempt); }).then(tryLoad);
       });
-    }).then(function () {
+    }
+    return tryLoad().then(function () {
       if (!s._stateLoaded) s._stateLoaded = true;
     }, function () {
       if (!s._stateLoaded) s._stateLoaded = true;
@@ -101,6 +125,20 @@
 
 // Switching scenes commits synchronously with zero network or extension calls.
   s._switchGen = 0;
+
+  // The state file used to learn the active scene only from a later layout save,
+  // so a session that never saved booted back into whatever was stored days ago.
+  // One debounced write per switch keeps "the last scene you opened" true.
+  var _activeScenePost = null;
+  function persistActiveScene(sid) {
+    try { clearTimeout(_activeScenePost); } catch (e) {}
+    _activeScenePost = setTimeout(function () {
+      _activeScenePost = null;
+      apiFetch('/api/scenes/activate', {
+        method: 'POST', body: JSON.stringify({ id: sid })
+      }).catch(function () {});
+    }, 800);
+  }
   // Widgets revealed per animation frame during staged reveal.
   s._revealPerFrame = 4;
   s.switchScene = function (sid) {
@@ -108,6 +146,7 @@
     // Save outgoing layout in memory (no POST here; the coalesced frame persists).
     try { s.saveAllLayouts(true); } catch(_){}
     s._activeScene = sid;
+    persistActiveScene(sid);
     s.renderSceneBar();
     var gen = ++s._switchGen;
     // Defer heavy layout/style to next frame for instant switch
