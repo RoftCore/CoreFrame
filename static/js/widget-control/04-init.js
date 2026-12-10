@@ -5,6 +5,24 @@
   var _knownExtensions = null;
 
   function init() {
+    // Hold the renderer awake until the dashboard has applied its state. With
+    // --autostart the window starts hidden and the host parks the renderer a few
+    // seconds in, which aborted the fetches below: the cache's scene stayed on
+    // screen and every extension that boots from a first request (dsh web) never
+    // got one until its scene was opened by hand.
+    var CF_BOOT_LEASE = 'coreframe:boot';
+    var bootLeaseHeld = (typeof cfKeepAlive === 'function');
+    if (bootLeaseHeld) cfKeepAlive(CF_BOOT_LEASE, 180000, 'booting');
+    function releaseBootLease() {
+      if (!bootLeaseHeld) return;
+      bootLeaseHeld = false;
+      if (typeof cfReleaseKeepAlive === 'function') {
+        try { cfReleaseKeepAlive(CF_BOOT_LEASE); } catch (e) {}
+      }
+    }
+    // A failure must never keep the renderer awake forever.
+    setTimeout(releaseBootLease, 20000);
+
     document.getElementById('btn-settings').addEventListener('click', function (e) {
       s.openSettingsDropdown(e);
     });
@@ -68,6 +86,8 @@
         autoAddAfterApi = false;
         autoAddExtensions();
       }
+      // The grid is final: the renderer may park again.
+      setTimeout(releaseBootLease, 1500);
     });
   }
 
