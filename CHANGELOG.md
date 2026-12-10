@@ -10,6 +10,19 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.1 — The boot stops losing the scene you were in
+
+**Release date:** 2026-12-10 — one boot bug that hid behind another.
+
+### Scenes
+
+- **The dashboard opened the first scene by order instead of the last one you used.** The boot state arrives as two chained requests (`/api/widget-state`, then `/api/scenes`); a single dropped request took the whole chain down and the dashboard silently kept the `localStorage` copy for the rest of the session. It now retries up to five times with a growing delay, and the second request no longer dies with the first.
+- **The active scene is written when it changes.** Switching scenes persisted nothing: the state file learned the active scene only from a later layout save, so a session that never saved booted into whatever was stored days before. Each switch now posts `/api/scenes/activate` once, debounced.
+
+### Renderer
+
+- **The boot holds the renderer awake until the state is applied.** With `--autostart` the window starts hidden and the host parked the renderer a few seconds in, which aborted the boot requests themselves: every extension that starts from its first request (`dsh web`) came up only when its scene was opened by hand, and the scene restore fell back to the cache. A `coreframe:boot` lease now covers the boot and is released once the grid is final, with a 20 s cap so a failure cannot keep the renderer awake for ever.
+
 ## v1.2.0 — The release that lets the window sleep without cutting live work
 
 **Release date:** 2026-12-04 — first release since v1.1.0. The 1.1.x line was built and documented but never tagged, so this release carries all of it (see the v1.1.6 section below: one executable, a boot that stops unpacking 74 MB into `%TEMP%`, a quieter renderer) plus the work below.
