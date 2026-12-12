@@ -22,7 +22,11 @@ def start_stack_dumper(data_dir):
     global boot_log_file
     try:
         os.makedirs(data_dir, exist_ok=True)
-        boot_log_file = open(os.path.join(data_dir, 'coreframe.log'), 'a', encoding='utf-8')
+        # Dedicated file on purpose. coreframe.log belongs to the rotating handler,
+        # and a second open handle there makes Windows refuse the rollover once the
+        # file passes 8 MB: logging then raises inside emit and drops every record
+        # for the rest of the session while the file stops growing (seen 12/12/2026).
+        boot_log_file = open(os.path.join(data_dir, 'crashdump.log'), 'a', encoding='utf-8')
         boot_log_file.write('\n===== %s launch =====\n' % time.strftime('%H:%M:%S'))
         boot_log_file.flush()
         faulthandler.dump_traceback_later(_BOOT_DUMP_DELAY_S, file=boot_log_file)
