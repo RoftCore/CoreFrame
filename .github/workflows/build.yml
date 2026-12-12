@@ -113,12 +113,13 @@ jobs:
             --hidden-import PIL._imagingcms \
             --hidden-import PIL._imagingft \
             --hidden-import gi \
-            --hidden-import gi.repository.GLib \
-            --hidden-import gi.repository.GObject \
-            --hidden-import gi.repository.Gio \
-            --hidden-import gi.repository.Gdk \
-            --hidden-import gi.repository.Gtk \
-            --hidden-import gi.repository.WebKit2 \
+            --exclude-module gi.repository.Gtk \
+            --exclude-module gi.repository.Gdk \
+            --exclude-module gi.repository.GLib \
+            --exclude-module gi.repository.GObject \
+            --exclude-module gi.repository.Gio \
+            --exclude-module gi.repository.WebKit2 \
+            --exclude-module gi.repository.GdkPixbuf \
             --hidden-import webview \
             --hidden-import webview.platforms.gtk \
             --exclude numpy \
