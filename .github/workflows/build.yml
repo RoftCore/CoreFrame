@@ -86,45 +86,15 @@ jobs:
         run: |
           # PyGObject is a system package: it only exists for the distro's own
           # interpreter, so the frozen GTK backend has to be built with that one.
-          # Building with setup-python's 3.13 produced a binary without `gi`,
-          # which is why the smoke job found "GTK cannot be loaded" in v1.2.2's
-          # first attempt. A venv with system site-packages keeps both.
+          # A venv with system site-packages keeps both. The spec then drops the
+          # distribution libraries (GLib, GIO, girepository, libffi) so the binary
+          # is not pinned to the builder's glibc: v1.2.8 needed GLIBC_2.43 and died
+          # on Debian 13 (2.41) and Ubuntu 24.04 (2.39).
           /usr/bin/python3 -m venv --system-site-packages .venv-linux
           . .venv-linux/bin/activate
           /usr/bin/python3 -c "import gi; print('gi', gi.__file__)"
           pip install -q -r requirements.txt pyinstaller==6.17.0
-          # PyGObject IS bundled, on purpose. A frozen interpreter (3.14 here) can
-          # never load the system's _gi built for 3.12/3.13, which is exactly how
-          # v1.2.5 shipped a .deb that died on every distro but the build machine.
-          # The typelibs (gir1.2-webkit2-4.1) stay a system dependency: they are
-          # interpreter-independent.
-          pyinstaller --noconfirm --onefile \
-            --name CoreFrame \
-            --collect-all ssl \
-            --additional-hooks-dir hooks \
-            --add-data "static:static" \
-            --add-data "extensions/fortune_cookie:extensions/fortune_cookie" \
-            --hidden-import engineio.async_drivers.threading \
-            --hidden-import eventlet \
-            --hidden-import psutil \
-            --hidden-import requests \
-            --hidden-import PIL.Image \
-            --hidden-import PIL._imaging \
-            --hidden-import PIL._imagingcms \
-            --hidden-import PIL._imagingft \
-            --hidden-import gi \
-            --exclude-module gi.repository.Gtk \
-            --exclude-module gi.repository.Gdk \
-            --exclude-module gi.repository.GLib \
-            --exclude-module gi.repository.GObject \
-            --exclude-module gi.repository.Gio \
-            --exclude-module gi.repository.WebKit2 \
-            --exclude-module gi.repository.GdkPixbuf \
-            --hidden-import webview \
-            --hidden-import webview.platforms.gtk \
-            --exclude numpy \
-            --exclude pythoncom \
-            run_coreframe.pyw
+          pyinstaller --noconfirm --clean tools/linux.spec --distpath dist --workpath build
 
       # The .deb is what a Debian/Ubuntu user actually installs: binary in
       # /opt/coreframe, a /usr/bin symlink, the desktop entry and the icon.
