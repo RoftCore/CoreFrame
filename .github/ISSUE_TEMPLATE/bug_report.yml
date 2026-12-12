@@ -1,0 +1,110 @@
+name: Bug report
+description: Something in CoreFrame does not work as described.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: this fixes a surprising number of reports.
+        `GET http://127.0.0.1:8420/api/health` returns the running version, and
+        the log lives in `Documents/CoreFrame/coreframe.log` on Windows and
+        `~/.local/share/CoreFrame/coreframe.log` on Linux.
+        If `coreframe.log` is frozen at ~8 MB with no `coreframe.log.1` next to it,
+        you are on an old build where logging died: update first.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The actual behaviour, with exact wording of any error.
+      placeholder: The dashboard opened the wrong scene and the log says...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps. If it only happens sometimes, say how often.
+      placeholder: |
+        1. Open CoreFrame
+        2. Install "Notes" from the marketplace
+        3. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CoreFrame version
+      description: From `/api/health` or Settings, not "latest".
+      placeholder: 1.2.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Ubuntu/Debian)
+        - Linux (Fedora)
+        - Linux (Arch)
+        - Linux (other)
+        - macOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it
+      options:
+        - Release executable (CoreFrame-Windows.exe)
+        - Release binary (CoreFrame-Linux)
+        - From source (python run_coreframe.pyw)
+    validations:
+      required: true
+
+  - type: input
+    id: extensions
+    attributes:
+      label: Extensions involved
+      description: IDs or names of the extensions loaded when it happened. "None" is a valid answer.
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: |
+        The last ~40 lines of `coreframe.log` around the failure, plus any
+        `[ERROR]` line. Numbers and paths are fine to keep; remove anything
+        personal.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or anything else
+      description: Drag images here. A screenshot of the broken state is worth more than a description.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmations
+      options:
+        - label: I am on the latest release and the bug still happens.
+          required: true
+        - label: This is not a security problem (those go to the private advisory flow in SECURITY.md).
+          required: true

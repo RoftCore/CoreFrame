@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/RoftCore/CoreFrame/security/advisories/new
+    about: Do not open a public issue for a vulnerability. Use the private advisory flow (see SECURITY.md).
+  - name: Extension request or question
+    url: https://github.com/RoftCore/coreframe-marketplace/issues
+    about: Extensions live in their own repository; the marketplace issues are for catalog and packaging problems with them.
+  - name: Read the docs first
+    url: https://github.com/RoftCore/CoreFrame#readme
+    about: Install steps, where your data lives, permissions and the API are documented in the README.
