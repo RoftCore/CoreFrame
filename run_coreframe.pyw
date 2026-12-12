@@ -735,6 +735,36 @@ except Exception:
 _trace('clr imported')
 _splash_text('Starting UI...')
 
+if not IS_WIN:
+    # PyGObject asserts that every symbol its typelib marks deprecated is listed
+    # in the override module's __all__. A frozen app bundles the PyGObject of the
+    # build machine but uses the GLib typelib of the machine it runs on, so a
+    # newer GLib (2.88 deprecates unix_signal_add_full) trips that assertion in
+    # webview.platforms.gtk and the window never opens. The check is a developer
+    # invariant, not a runtime one: list the name and retry once.
+    try:
+        import importlib as _importlib
+        import gi.overrides as _gio
+        _orig_load_overrides = _gio.load_overrides
+
+        def _load_overrides_tolerant(introspection_module):
+            try:
+                return _orig_load_overrides(introspection_module)
+            except AssertionError as _err:
+                if 'deprecated' not in str(_err):
+                    raise
+                _missing = str(_err).split(' ', 1)[0]
+                _ns = introspection_module.__name__.rsplit('.', 1)[-1]
+                _override = _importlib.import_module('gi.overrides.' + _ns)
+                if _missing and _missing not in _override.__all__:
+                    _override.__all__ = list(_override.__all__) + [_missing]
+                    _trace(f'gi.overrides.{_ns}: tolerated {_missing} outside __all__')
+                return _orig_load_overrides(introspection_module)
+
+        _gio.load_overrides = _load_overrides_tolerant
+    except Exception as _e:
+        _trace(f'gi.overrides patch skipped: {_e}')
+
 import webview.util
 import webview
 _trace('webview imported')
