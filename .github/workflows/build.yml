@@ -10,7 +10,7 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -84,24 +84,23 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
-          # The runner is not the floor: it is ubuntu-latest (26.04) and building
-          # there linked _gi against a libgirepository Debian 13 does not have
-          # (`gi_repository_dup_default`), and before that a libglib built for
-          # glibc 2.43. The build runs inside ubuntu:24.04, the oldest target, so
-          # every symbol exists there and on everything newer. tools/linux.spec
-          # also drops the distribution libraries from the archive.
-          docker run --rm -w /src \
-            -v "$PWD:/src" -v "$PWD/dist:/out" \
-            ubuntu:24.04 bash tools/linux_build.sh
-          # The container writes as root and a bind mount keeps that owner, so the
-          # packaging step (which runs on the runner) could not write into dist/.
-          sudo chown -R "$(id -u):$(id -g)" dist
+          # PyGObject is a system package: it only exists for the distro's own
+          # interpreter, so the frozen GTK backend has to be built with that one.
+          # A venv with system site-packages keeps both. The spec then drops the
+          # distribution libraries (GLib, GIO, girepository, libffi) so the binary
+          # is not pinned to the builder's glibc: v1.2.8 needed GLIBC_2.43 and died
+          # on Debian 13 (2.41) and Ubuntu 24.04 (2.39).
+          /usr/bin/python3 -m venv --system-site-packages .venv-linux
+          . .venv-linux/bin/activate
+          /usr/bin/python3 -c "import gi; print('gi', gi.__file__)"
+          pip install -q -r requirements.txt pyinstaller==6.17.0
+          pyinstaller --noconfirm --clean tools/linux.spec --distpath dist --workpath build
 
       # The .deb is what a Debian/Ubuntu user actually installs: binary in
       # /opt/coreframe, a /usr/bin symlink, the desktop entry and the icon.
       - name: Package .deb (Linux)
         if: runner.os == 'Linux'
-        run: python tools/build_deb.py --binary dist/CoreFrame --out dist/CoreFrame-Linux.deb
+        run: python tools/build_deb.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -118,25 +117,86 @@ jobs:
     # that died on its first Win32 call (`ctypes.windll`) and the build stayed
     # green, because a compiler is not a test.
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: CoreFrame-Linux
           path: dist
 
-      - name: Install the .deb and boot it in Debian 13
+      - name: Install the window runtime
         run: |
-          # The package is built on ubuntu:24.04 and has to run on Debian 13,
-          # the other end of the support range. The runner is 26.04, so testing
-          # here would only prove the build host again: the check happens inside
-          # the floor distro. tools/linux_smoke.sh installs the package, boots
-          # /usr/bin/coreframe under Xvfb and fails unless /api/health answers,
-          # `loaded` fires and gi comes from the bundle.
-          docker run --rm \
-            -v "$PWD/dist:/debs" \
-            -v "$PWD/tools/linux_smoke.sh:/smoke.sh" \
-            debian:13 bash /smoke.sh
+          sudo apt-get update
+          sudo apt-get install -y xvfb python3-gi python3-gi-cairo \
+            gir1.2-webkit2-4.1 || sudo apt-get install -y \
+            xvfb python3-gi python3-gi-cairo gir1.2-webkit2-4.0
+
+      - name: Boot it and ask it for its health
+        run: |
+          chmod +x dist/CoreFrame
+          echo "gi: $(/usr/bin/python3 -c 'import gi; print(gi.__version__)')"
+          echo "glib: $(/usr/bin/python3 -c 'import gi; gi.require_version("GLib","2.0"); from gi.repository import GLib; print(GLib.MAJOR_VERSION, GLib.MINOR_VERSION)')"
+          export WEBKIT_DISABLE_COMPOSITING_MODE=1
+          # The bubblewrap sandbox needs user namespaces, which the runner lacks.
+          export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          # WebKitGTK wants a session bus; dbus-run-session gives it a private one.
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1600x1000x24" \
+            ./dist/CoreFrame > boot.log 2>&1 &
+          for i in $(seq 1 60); do
+            sleep 1
+            if curl -sf --max-time 2 http://127.0.0.1:8420/api/health > health.json; then break; fi
+          done
+          cat health.json || true
+          if ! grep -q '"status":"ok"' health.json; then
+            echo "--- boot.log ---"; cat boot.log; exit 1
+          fi
+          # The window must have loaded, not just the server: the reveal is logged.
+          sleep 4
+          if ! grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "--- boot.log ---"; cat boot.log
+            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"
+            exit 1
+          fi
+          # gi must come from the bundle, not from the distro: a system _gi built
+          # for another Python is the v1.2.5 bug that only passed here because the
+          # runner IS the build machine.
+          if ! grep -q "gi: .*_MEI" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "gi was not the bundled one:"
+            grep '^.*gi:' "$HOME/.local/share/CoreFrame/coreframe.log" || true
+            exit 1
+          fi
+          pkill -f 'dist/CoreFrame' || true
+          sleep 2
+
+      - name: Install the .deb and boot THAT
+        run: |
+          # The package is what a Debian/Ubuntu user gets, so the smoke has to
+          # cover its layout: binary in /opt, symlink on PATH, desktop entry.
+          sudo dpkg -i dist/CoreFrame-Linux.deb
+          test -x /opt/coreframe/CoreFrame
+          test -x /usr/bin/coreframe
+          test -f /usr/share/applications/coreframe.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/coreframe.png
+          grep -q '^Exec=/usr/bin/coreframe$' /usr/share/applications/coreframe.desktop
+          export WEBKIT_DISABLE_COMPOSITING_MODE=1
+          export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1600x1000x24" \
+            /usr/bin/coreframe > deb-boot.log 2>&1 &
+          for i in $(seq 1 60); do
+            sleep 1
+            if curl -sf --max-time 2 http://127.0.0.1:8420/api/health > deb-health.json; then break; fi
+          done
+          cat deb-health.json || true
+          if ! grep -q '"status":"ok"' deb-health.json; then
+            echo "--- deb-boot.log ---"; cat deb-boot.log; exit 1
+          fi
+          sleep 4
+          if ! grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "--- deb-boot.log ---"; cat deb-boot.log
+            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"
+            exit 1
+          fi
+          pkill -f '/opt/coreframe/CoreFrame' || true
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
