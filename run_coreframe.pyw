@@ -756,13 +756,14 @@ if IS_WIN and not _boot.webview2_version():
     sys.exit(1)
 
 if not IS_WIN:
-    # PyGObject is a system package and cannot be frozen safely: the bundled copy
-    # is validated against whatever GLib typelib the machine has, and a newer
-    # GLib (2.88 deprecates unix_signal_add_full) trips an assertion inside
-    # gi.overrides that aborts the process. The distro's own gi always matches
-    # its own typelibs, so the frozen app puts dist-packages back on sys.path.
+    # PyGObject travels inside the binary: a frozen interpreter (say 3.14) can
+    # never load the system's _gi built for 3.12/3.13, which is how v1.2.5 shipped
+    # a .deb that only ran on the machine that built it. The dist-packages fallback
+    # stays for a bundle without gi, and the path is logged either way so support
+    # can see which one answered.
     try:
-        import gi  # noqa: F401
+        import gi as _gi_mod
+        _trace('gi: %s' % (getattr(_gi_mod, '__file__', '?')))
     except Exception:
         for _cand in ('/usr/lib/python3/dist-packages',
                       '/usr/lib/python%d.%d/dist-packages' % sys.version_info[:2]):
