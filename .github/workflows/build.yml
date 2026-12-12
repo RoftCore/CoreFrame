@@ -84,6 +84,15 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: |
+          # PyGObject is a system package: it only exists for the distro's own
+          # interpreter, so the frozen GTK backend has to be built with that one.
+          # Building with setup-python's 3.13 produced a binary without `gi`,
+          # which is why the smoke job found "GTK cannot be loaded" in v1.2.2's
+          # first attempt. A venv with system site-packages keeps both.
+          /usr/bin/python3 -m venv --system-site-packages .venv-linux
+          . .venv-linux/bin/activate
+          /usr/bin/python3 -c "import gi; print('gi', gi.__file__)"
+          pip install -q -r requirements.txt pyinstaller==6.17.0
           pyinstaller --noconfirm --onefile \
             --name CoreFrame \
             --collect-all ssl \
