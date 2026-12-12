@@ -151,6 +151,8 @@ jobs:
       - name: Boot it and ask it for its health
         run: |
           chmod +x dist/CoreFrame
+          echo "gi: $(/usr/bin/python3 -c 'import gi; print(gi.__version__)')"
+          echo "glib: $(/usr/bin/python3 -c 'import gi; gi.require_version("GLib","2.0"); from gi.repository import GLib; print(GLib.MAJOR_VERSION, GLib.MINOR_VERSION)')"
           export WEBKIT_DISABLE_COMPOSITING_MODE=1
           # The bubblewrap sandbox needs user namespaces, which the runner lacks.
           export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
