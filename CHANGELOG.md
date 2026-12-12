@@ -10,6 +10,13 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.3 — Logging stops dying at 8 MB
+
+**Release date:** 2026-12-12 — found while installing v1.2.2: the log had been silent since it passed 8 MB.
+
+- **The crash dumper shared `coreframe.log` with the rotating handler.** `start_stack_dumper` kept a second handle open on the same file for the boot dump, so when `RotatingFileHandler` tried to roll over at 8 MB Windows refused the rename, every later `emit` raised and the app logged nothing for the rest of the session — the file just stopped growing, which makes it look like the app is idle rather than blind. The boot dump now goes to its own `crashdump.log`; `coreframe.log` has one owner again and the rollover works.
+- **Symptom to recognise:** `coreframe.log` frozen at ~8 MB with no `coreframe.log.1`, while `stacksnap*.log` keep updating.
+
 ## v1.2.2 — Linux actually boots, and the local API only answers its own page
 
 **Release date:** 2026-12-12 — the two things the public-readiness review found: a shipped binary that never started, and a door a web page could walk through.
