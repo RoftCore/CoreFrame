@@ -132,6 +132,25 @@ def register_auth_routes(app):
             'available': frozen
         })
 
+    # The server only ever answers a local client, and the Host header is what a
+    # DNS-rebinding page cannot fake: evil.example resolves to 127.0.0.1, the
+    # browser then treats this server as same-origin and could read /api/token
+    # and drive the API (installing an extension runs a process). A rebinding
+    # request still carries `Host: evil.example`, so it dies here.
+    LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+    def _request_host():
+        host = (request.host or '').strip().lower()
+        if host.startswith('['):                 # [::1]:8420
+            return host[1:host.find(']')] if ']' in host else host
+        return host.rsplit(':', 1)[0] if host.count(':') == 1 else host
+
+    @app.before_request
+    def check_host():
+        host = _request_host()
+        if host and host not in LOCAL_HOSTS:
+            return jsonify({'error': 'Invalid Host'}), 403
+
     @app.before_request
     def check_token():
         if request.path.startswith('/api/') and request.path not in ('/api/token', '/api/health', '/api/debug', '/api/debug.js'):

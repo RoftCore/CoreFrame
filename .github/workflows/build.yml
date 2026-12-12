@@ -119,9 +119,52 @@ jobs:
             dist/CoreFrame.exe
             dist/CoreFrame
 
+  linux-smoke:
+    # The Linux binary is built and shipped, so something has to boot it. This
+    # job exists because nothing did: v1.0.0 to v1.2.1 published a Linux build
+    # that died on its first Win32 call (`ctypes.windll`) and the build stayed
+    # green, because a compiler is not a test.
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CoreFrame-Linux
+          path: dist
+
+      - name: Install the window runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb python3-gi python3-gi-cairo \
+            gir1.2-webkit2-4.1 || sudo apt-get install -y \
+            xvfb python3-gi python3-gi-cairo gir1.2-webkit2-4.0
+
+      - name: Boot it and ask it for its health
+        run: |
+          chmod +x dist/CoreFrame
+          export WEBKIT_DISABLE_COMPOSITING_MODE=1
+          # The bubblewrap sandbox needs user namespaces, which the runner lacks.
+          export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          xvfb-run -a --server-args="-screen 0 1600x1000x24" ./dist/CoreFrame > boot.log 2>&1 &
+          for i in $(seq 1 60); do
+            sleep 1
+            if curl -sf --max-time 2 http://127.0.0.1:8420/api/health > health.json; then break; fi
+          done
+          cat health.json || true
+          if ! grep -q '"status":"ok"' health.json; then
+            echo "--- boot.log ---"; cat boot.log; exit 1
+          fi
+          # The window must have loaded, not just the server: the reveal is logged.
+          sleep 3
+          grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log" || {
+            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"; exit 1; }
+          pkill -f 'dist/CoreFrame' || true
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    # The release waits for the smoke test: publishing a Linux binary that was
+    # never booted is exactly how v1.0.0-v1.2.1 shipped a dead one.
+    needs: [build, linux-smoke]
     runs-on: ubuntu-latest
     # Without this the default GITHUB_TOKEN is read-only and `gh release create`
     # answers 403. The step used to end in `2>/dev/null || true`, so the job went
