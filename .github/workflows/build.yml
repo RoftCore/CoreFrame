@@ -156,7 +156,9 @@ jobs:
           export WEBKIT_DISABLE_COMPOSITING_MODE=1
           # The bubblewrap sandbox needs user namespaces, which the runner lacks.
           export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
-          xvfb-run -a --server-args="-screen 0 1600x1000x24" ./dist/CoreFrame > boot.log 2>&1 &
+          # WebKitGTK wants a session bus; dbus-run-session gives it a private one.
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1600x1000x24" \
+            ./dist/CoreFrame > boot.log 2>&1 &
           for i in $(seq 1 60); do
             sleep 1
             if curl -sf --max-time 2 http://127.0.0.1:8420/api/health > health.json; then break; fi
@@ -166,9 +168,12 @@ jobs:
             echo "--- boot.log ---"; cat boot.log; exit 1
           fi
           # The window must have loaded, not just the server: the reveal is logged.
-          sleep 3
-          grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log" || {
-            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"; exit 1; }
+          sleep 4
+          if ! grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "--- boot.log ---"; cat boot.log
+            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"
+            exit 1
+          fi
           pkill -f 'dist/CoreFrame' || true
 
   release:
