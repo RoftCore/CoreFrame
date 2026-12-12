@@ -85,6 +85,37 @@ def wait_for_server(host, port, timeout=20):
     return False
 
 
+def webview2_version():
+    """Installed Evergreen WebView2 runtime version, or '' when it is missing.
+
+    Windows 11 ships it; Windows 10 does not, and pywebview's failure without it
+    is a .NET exception nobody can act on. The runtime registers itself under the
+    EdgeUpdate clients key with a `pv` value: machine-wide installs land under the
+    WOW6432Node view (and HKCU for per-user ones), so both are checked.
+    """
+    if not sys.platform.startswith('win'):
+        return ''
+    try:
+        import winreg
+    except Exception:
+        return ''
+    guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    machine = r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients'
+    machine32 = r'SOFTWARE\Microsoft\EdgeUpdate\Clients'
+    paths = (machine + '\\' + guid, machine32 + '\\' + guid)
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for path in paths:
+            try:
+                with winreg.OpenKey(root, path) as key:
+                    version, _ = winreg.QueryValueEx(key, 'pv')
+                version = str(version or '').strip()
+                if version and version != '0.0.0.0':
+                    return version
+            except OSError:
+                continue
+    return ''
+
+
 def show_error(title, msg):
     try:
         import ctypes

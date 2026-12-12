@@ -735,6 +735,21 @@ except Exception:
 _trace('clr imported')
 _splash_text('Starting UI...')
 
+# Windows 10 does not ship the WebView2 runtime. Without it pywebview dies with a
+# .NET exception that says nothing to the person holding the exe, so the boot asks
+# the registry first and shows one sentence plus the download link.
+if IS_WIN and not _boot.webview2_version():
+    _trace('WebView2 runtime missing: refusing to start')
+    _destroy_splash()
+    _show_error(
+        "CoreFrame",
+        "CoreFrame needs the Microsoft Edge WebView2 Runtime.\n\n"
+        "Windows 11 includes it; Windows 10 does not. Install it once from "
+        "Microsoft:\n\n"
+        "https://go.microsoft.com/fwlink/p/?LinkId=2124703\n\n"
+        "Then start CoreFrame again.")
+    sys.exit(1)
+
 if not IS_WIN:
     # PyGObject is a system package and cannot be frozen safely: the bundled copy
     # is validated against whatever GLib typelib the machine has, and a newer
