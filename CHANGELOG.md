@@ -10,6 +10,17 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.5 — Linux gets a package and a menu entry
+
+**Release date:** 2026-12-12 — the release that lets someone who is not you install it on Linux.
+
+### Linux
+
+- **A `.deb` that behaves like software.** `sudo apt install ./CoreFrame-Linux.deb` puts the binary in `/opt/coreframe`, a `coreframe` launcher on the `PATH`, a menu entry and a 256 px icon in the hicolor theme, and pulls `python3-gi`, `python3-gi-cairo` and `gir1.2-webkit2-4.1 | 4.0` as dependencies. PyGObject stays a distribution package on purpose: a frozen copy is validated against the machine's own GLib typelibs and aborts on a newer one. The bare `CoreFrame-Linux` binary is still published for Fedora, Arch and everyone else.
+- **The smoke job installs the package and boots `/usr/bin/coreframe`**, checking the four installed paths and the `Exec=` line in the desktop entry before the window has to load. A package that installs but does not start is now a red build, not a support thread.
+- **`--minimized` no longer hides the window on Linux.** The tray that brought a hidden window back is WinForms, so on GTK the flag now behaves like a normal autostart instead of leaving an app with no way to the screen.
+- **`docs/LINUX.md`** documents the layout, dependencies, what works and what does not, and a nine-step VM checklist for testing a build on a real desktop.
+
 ## v1.2.4 — The first run explains itself
 
 **Release date:** 2026-12-12 — the two things a stranger meets before anything else: a missing runtime and an empty dashboard.
