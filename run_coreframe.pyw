@@ -8,6 +8,10 @@ import queue as _queue
 import ctypes
 from ctypes import wintypes
 import tempfile
+
+# The launcher grew up on WinForms; every Win32 call is guarded so the same file
+# can boot the GTK/WebKit2GTK window on Linux (the release ships that binary).
+IS_WIN = sys.platform.startswith('win')
 # Earliest possible boot marker: splits bootloader extraction from Python import time.
 try:
     with open(os.path.join(tempfile.gettempdir(), 'cf_boot_mark.txt'), 'w') as _bf:
@@ -618,12 +622,29 @@ def _post_ui(fn):
     """Fire-and-forget: run fn(serialized) on the UI worker thread."""
     _uiq.put(fn)
 
-kernel32 = ctypes.windll.kernel32
-kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00000080)  # HIGH_PRIORITY_CLASS
+_already_running = False
+if IS_WIN:
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00000080)  # HIGH_PRIORITY_CLASS
+    _SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, 'CoreFrame-InstanceLock-8420')
+    _already_running = bool(_SINGLE_INSTANCE_MUTEX and kernel32.GetLastError() == 183)  # ERROR_ALREADY_EXISTS
+    if _SINGLE_INSTANCE_MUTEX:
+        kernel32.CloseHandle(_SINGLE_INSTANCE_MUTEX)
+else:
+    # flock is the portable half of the mutex: the kernel drops it when the
+    # process dies, so a crash never leaves a lock that blocks the next start.
+    try:
+        import fcntl
+        _lock_path = os.path.join(tempfile.gettempdir(), 'CoreFrame-InstanceLock-8420.lock')
+        _lock_file = open(_lock_path, 'a+')
+        try:
+            fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            _already_running = True
+    except Exception:
+        _already_running = False
 
-_SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, 'CoreFrame-InstanceLock-8420')
-if _SINGLE_INSTANCE_MUTEX and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    kernel32.CloseHandle(_SINGLE_INSTANCE_MUTEX)
+if _already_running:
     try:
         _close_boot_splash()
     except Exception:
@@ -641,9 +662,12 @@ if _SINGLE_INSTANCE_MUTEX and kernel32.GetLastError() == 183:  # ERROR_ALREADY_E
 try:
     from coreframe.config import DATA_DIR as DATA_DIR_EARLY
 except Exception:
-    _buf = ctypes.create_unicode_buffer(260)
-    ctypes.windll.shell32.SHGetFolderPathW(None, 0x0005, None, 0, _buf)
-    DATA_DIR_EARLY = os.path.join(_buf.value or os.path.join(os.path.expanduser('~'), 'Documents'), 'CoreFrame')
+    if IS_WIN:
+        _buf = ctypes.create_unicode_buffer(260)
+        ctypes.windll.shell32.SHGetFolderPathW(None, 0x0005, None, 0, _buf)
+        DATA_DIR_EARLY = os.path.join(_buf.value or os.path.join(os.path.expanduser('~'), 'Documents'), 'CoreFrame')
+    else:
+        DATA_DIR_EARLY = os.path.join(os.path.expanduser('~'), '.local', 'share', 'CoreFrame')
 
 os.makedirs(DATA_DIR_EARLY, exist_ok=True)
 _start_stack_dumper()
@@ -716,8 +740,9 @@ import webview
 _trace('webview imported')
 _splash_text('Loading view...')
 
-# Patch interop_dll_path — AV may delete MEIPASS files after extraction
-if hasattr(sys, '_MEIPASS'):
+# Patch interop_dll_path — AV may delete MEIPASS files after extraction.
+# The helper only exists in the WinForms backend, so Linux must not reach for it.
+if hasattr(sys, '_MEIPASS') and hasattr(webview.util, 'interop_dll_path'):
     _orig_interop = webview.util.interop_dll_path
     def _patched_interop(dll_name):
         if dll_name in ('win-arm64', 'win-x64', 'win-x86'):
@@ -727,50 +752,53 @@ if hasattr(sys, '_MEIPASS'):
         return _orig_interop(dll_name)
     webview.util.interop_dll_path = _patched_interop
 
-# Log STA-thread init failures (kept from original boot diagnostics)
-import webview.platforms.winforms as _wf
-_orig_bform_init = _wf.BrowserView.BrowserForm.__init__
-def _patched_bform_init(self, window, cache_dir):
-    try:
-        _orig_bform_init(self, window, cache_dir)
-    except Exception:
-        log.exception('STA thread init failure (BrowserForm.__init__)')
-        raise
-_wf.BrowserView.BrowserForm.__init__ = _patched_bform_init
+# Log STA-thread init failures (kept from original boot diagnostics).
+# Everything below patches pywebview's WinForms backend: on Linux the GTK backend
+# has no BrowserForm and no interop DLLs, so the block is skipped wholesale.
+if IS_WIN:
+    import webview.platforms.winforms as _wf
+    _orig_bform_init = _wf.BrowserView.BrowserForm.__init__
+    def _patched_bform_init(self, window, cache_dir):
+        try:
+            _orig_bform_init(self, window, cache_dir)
+        except Exception:
+            log.exception('STA thread init failure (BrowserForm.__init__)')
+            raise
+    _wf.BrowserView.BrowserForm.__init__ = _patched_bform_init
 
-# Fix: pywebview's move() passes None for cx/cy, which ctypes rejects (pitfall 20).
-_orig_bv_move = _wf.BrowserView.BrowserForm.move
-_MOVE_CALLS = 0
-def _patched_bv_move(self, x, y):
-    global _MOVE_CALLS
-    _MOVE_CALLS += 1
-    try:
-        SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
-        SWP_SHOWWINDOW = 0x0040
-        scale = self._scale
-        if scale != 1:
-            x_phys = int(x * scale)
-            y_phys = int(y * scale)
-        else:
-            x_phys = int(x)
-            y_phys = int(y)
-        handle = self.Handle.ToInt32()
-        if handle == 0 or handle == -1:
-            log.warning('move() called with invalid handle=%s (call #%d, xy=%s,%s)',
-                        handle, _MOVE_CALLS, x, y)
-            return
-        ctypes.windll.user32.SetWindowPos(
-            handle, None,
-            x_phys, y_phys, 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW
-        )
-    except Exception:
-        log.exception('move() FAILED call #%d: handle=%s, xy=%s,%s, scale=%s',
-                      _MOVE_CALLS,
-                      getattr(self, 'Handle', 'N/A').ToInt32() if hasattr(getattr(self, 'Handle', None), 'ToInt32') else 'N/A',
-                      x, y, getattr(self, '_scale', 'N/A'))
-_wf.BrowserView.BrowserForm.move = _patched_bv_move
+    # Fix: pywebview's move() passes None for cx/cy, which ctypes rejects (pitfall 20).
+    _orig_bv_move = _wf.BrowserView.BrowserForm.move
+    _MOVE_CALLS = 0
+    def _patched_bv_move(self, x, y):
+        global _MOVE_CALLS
+        _MOVE_CALLS += 1
+        try:
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_SHOWWINDOW = 0x0040
+            scale = self._scale
+            if scale != 1:
+                x_phys = int(x * scale)
+                y_phys = int(y * scale)
+            else:
+                x_phys = int(x)
+                y_phys = int(y)
+            handle = self.Handle.ToInt32()
+            if handle == 0 or handle == -1:
+                log.warning('move() called with invalid handle=%s (call #%d, xy=%s,%s)',
+                            handle, _MOVE_CALLS, x, y)
+                return
+            ctypes.windll.user32.SetWindowPos(
+                handle, None,
+                x_phys, y_phys, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW
+            )
+        except Exception:
+            log.exception('move() FAILED call #%d: handle=%s, xy=%s,%s, scale=%s',
+                          _MOVE_CALLS,
+                          getattr(self, 'Handle', 'N/A').ToInt32() if hasattr(getattr(self, 'Handle', None), 'ToInt32') else 'N/A',
+                          x, y, getattr(self, '_scale', 'N/A'))
+    _wf.BrowserView.BrowserForm.move = _patched_bv_move
 
 # At login the disk thrashes: hidden mode retries, manual launches fail fast with a popup.
 _server_attempts = 3 if (AUTOSTART_FLAG or MINIMIZED_FLAG) else 1
@@ -827,6 +855,10 @@ _tray_icon = None
 
 def _setup_tray():
     global _tray_icon
+    if not IS_WIN:
+        # The tray is a WinForms NotifyIcon. Linux has no equivalent here yet;
+        # --minimized still works, it just has no indicator to click.
+        return
     if not (AUTOSTART_FLAG or MINIMIZED_FLAG):
         return
 # CRITICAL: the tray needs its own STA thread; WinForms before webview.start() breaks it.
@@ -1298,9 +1330,21 @@ def _on_window_back():
     _post_ui(_run)
 
 
-window.events.minimized += _on_minimized
-window.events.restored += _on_window_back
-window.events.maximized += _on_window_back
+def _bind_window_event(name, fn):
+    """pywebview exposes the same event names on every backend, but a backend
+    that never emits one is not worth a crash: missing events are skipped."""
+    try:
+        ev = getattr(window.events, name)
+        ev += fn
+        return True
+    except Exception as e:
+        _trace(f'window event {name} unavailable: {e}')
+        return False
+
+
+_bind_window_event('minimized', _on_minimized)
+_bind_window_event('restored', _on_window_back)
+_bind_window_event('maximized', _on_window_back)
 
 
 def set_window_mode(new_mode):
@@ -1498,7 +1542,9 @@ _app_mod._focus_callback = lambda: _post_ui(_focus_impl)
 print('[BOOT] Calling webview.start...', flush=True)
 _trace('calling webview.start')
 try:
-    webview.start(gui='edgechromium', private_mode=False)
+    # edgechromium on Windows; on Linux pywebview's GTK backend drives the
+    # WebKit2GTK window (the README's apt/dnf/pacman step installs it).
+    webview.start(gui=('edgechromium' if IS_WIN else 'gtk'), private_mode=False)
     _trace('webview.start returned')
 except Exception as e:
     _trace(f'webview.start exception: {e}')
