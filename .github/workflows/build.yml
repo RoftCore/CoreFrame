@@ -93,6 +93,9 @@ jobs:
           . .venv-linux/bin/activate
           /usr/bin/python3 -c "import gi; print('gi', gi.__file__)"
           pip install -q -r requirements.txt pyinstaller==6.17.0
+          # gi is deliberately excluded below: a frozen PyGObject is validated
+          # against the machine's own GLib typelib and aborts on a newer one, so
+          # run_coreframe.pyw puts the distro's dist-packages back on sys.path.
           pyinstaller --noconfirm --onefile \
             --name CoreFrame \
             --collect-all ssl \
@@ -107,17 +110,12 @@ jobs:
             --hidden-import PIL._imaging \
             --hidden-import PIL._imagingcms \
             --hidden-import PIL._imagingft \
-            --hidden-import gi \
-            --hidden-import gi.repository.GLib \
-            --hidden-import gi.repository.GObject \
-            --hidden-import gi.repository.Gio \
-            --hidden-import gi.repository.Gdk \
-            --hidden-import gi.repository.Gtk \
-            --hidden-import gi.repository.WebKit2 \
             --hidden-import webview \
             --hidden-import webview.platforms.gtk \
             --exclude numpy \
             --exclude pythoncom \
+            --exclude-module gi \
+            --exclude-module gi.repository \
             run_coreframe.pyw
 
       - name: Upload artifact
