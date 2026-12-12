@@ -10,6 +10,19 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.2 — Linux actually boots, and the local API only answers its own page
+
+**Release date:** 2026-12-12 — the two things the public-readiness review found: a shipped binary that never started, and a door a web page could walk through.
+
+### Linux
+
+- **The Linux binary starts now.** `run_coreframe.pyw` called `ctypes.windll.kernel32` at module level (priority + single-instance mutex), which does not exist off Windows: every Linux download died with `AttributeError` before the first line of the app. The Win32 calls are now guarded, the single-instance lock is a `flock` on Linux, the WinForms backend patches are skipped, `webview.start` picks `gtk` instead of `edgechromium`, and the boot splash no longer imports `pyi_splash` on a platform that has no splash IPC channel. Verified by building the Linux artifact and booting it under WSLg: `/api/health` answers, the window fires `loaded`, the bundled extension starts.
+- **CI boots the Linux artifact.** A new `linux-smoke` job runs the built binary under Xvfb, waits for `/api/health` and checks the log for the window reveal. Until now the build job compiled Linux and nothing ever executed it, which is why v1.0.0 to v1.2.1 shipped a Linux binary that could not start.
+
+### Security
+
+- **The local API only answers a local `Host`.** `GET /api/token` is unauthenticated by design, and nothing checked the `Host` header, so a page on `evil.example` that resolves to `127.0.0.1` (DNS rebinding) was same-origin with the server, could read the token and drive the API — and installing an extension runs a process. `before_request` now rejects any request whose `Host` is not `127.0.0.1`, `localhost` or `::1`.
+
 ## v1.2.1 — The boot stops losing the scene you were in
 
 **Release date:** 2026-12-10 — one boot bug that hid behind another.

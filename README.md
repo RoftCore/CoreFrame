@@ -33,7 +33,8 @@ permission level enforced inside that child:
 
 Some extensions are Windows-only because they talk to Windows hardware (`razer_mouse`,
 `overlay_windows`, `win_tweaker`, `windows_autoruns`, and the PTY under `console`). The core, the
-widget engine, the marketplace and the psutil-based extensions are not, and there is a Linux build.
+widget engine, the marketplace and the psutil-based extensions are not, and there is a Linux build
+that CI boots under Xvfb on every push: it is not a compile-only promise.
 
 ---
 

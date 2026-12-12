@@ -39,6 +39,11 @@ def save_config(config_path, data_dir, cfg):
 
 def splash_text(msg):
     """Push a status line to the boot splash. Silent no-op in dev mode."""
+    if not sys.platform.startswith('win'):
+        # pyi_splash exists in the frozen bundle on every platform, but only the
+        # Windows build creates the IPC channel: importing it on Linux prints a
+        # KeyError('_PYI_SPLASH_IPC') into the log for a splash that is not there.
+        return
     try:
         import pyi_splash
         pyi_splash.update_text(msg)
@@ -52,6 +57,8 @@ def close_boot_splash():
     if _splash_closed:
         return
     _splash_closed = True
+    if not sys.platform.startswith('win'):
+        return
     try:
         import pyi_splash
         pyi_splash.close()
