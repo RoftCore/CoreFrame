@@ -42,8 +42,9 @@ def control_text(version, installed_kib):
         'Architecture: amd64\n'
         'Maintainer: RoftCore <roftcore@gmail.com>\n'
         f'Installed-Size: {installed_kib}\n'
-        'Depends: python3-gi, python3-gi-cairo, '
-        'gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, libgtk-3-0, libc6 (>= 2.31)\n'
+        'Depends: libgirepository-2.0-0 | libgirepository-1.0-1, '
+        'libglib2.0-0 (>= 2.74), libgtk-3-0, '
+        'gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0\n'
         'Section: utils\n'
         'Priority: optional\n'
         'Homepage: https://github.com/RoftCore/CoreFrame\n'
@@ -52,8 +53,8 @@ def control_text(version, installed_kib):
         ' own OS process with a declared permission level, and a versioned\n'
         ' marketplace installs them from the UI.\n'
         ' .\n'
-        ' The window is WebKit2GTK through pywebview; PyGObject and the WebKit\n'
-        ' runtime come from the distribution.\n'
+        ' The window is WebKit2GTK through pywebview; PyGObject travels inside\n'
+        ' the binary and the WebKit runtime comes from the distribution.\n'
     )
 
 

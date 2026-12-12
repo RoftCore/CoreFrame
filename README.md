@@ -79,8 +79,9 @@ Portable, no installer, no Python, no pip, no terminal.
 ### Linux
 
 **Debian / Ubuntu (recommended):** download **`CoreFrame-Linux.deb`** and install it. The
-package pulls WebKit2GTK and PyGObject for you, puts the binary in `/opt/coreframe`, a
-`coreframe` launcher on your `PATH`, and the entry and icon in your application menu.
+package pulls the WebKit2GTK runtime and typelibs for you, puts the binary in
+`/opt/coreframe`, a `coreframe` launcher on your `PATH`, and the entry and icon in your
+application menu.
 
 ```bash
 sudo apt install ./CoreFrame-Linux.deb   # apt resolves the dependencies
@@ -89,11 +90,11 @@ coreframe                                # or launch it from the menu
 
 Your data lives in `~/.local/share/CoreFrame/` and survives updates and removal.
 
-**Any other distribution:** the window needs WebKit2GTK and PyGObject, which cannot be
-bundled into a self-contained binary (a frozen PyGObject aborts against a newer GLib):
+**Any other distribution:** the window needs the WebKit2GTK runtime and its typelibs
+(the PyGObject binding travels inside the binary, so the system Python is irrelevant):
 
-- Fedora: `sudo dnf install python3-gobject webkit2gtk4.1`
-- Arch: `sudo pacman -S python-gobject webkit2gtk-4.1`
+- Fedora: `sudo dnf install webkit2gtk4.1`
+- Arch: `sudo pacman -S webkit2gtk-4.1`
 
 Then download **`CoreFrame-Linux`**, `chmod +x CoreFrame-Linux` and run it. It is the same
 binary the `.deb` installs; it just has no menu entry.

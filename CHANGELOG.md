@@ -10,6 +10,15 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.6 — The Linux package that actually runs anywhere
+
+**Release date:** 2026-12-12 — v1.2.5's `.deb` was broken on every distribution except the build machine, and this is the fix.
+
+### Linux
+
+- **PyGObject now travels inside the binary.** The v1.2.5 build excluded `gi` and loaded the distribution's copy at runtime, but the binary embedded a Python 3.14 interpreter while Debian 13 ships `python3-gi` for 3.13 and Ubuntu 24.04 for 3.12: `_gi` could never load, so the app died on start for everyone who installed the package as the README says. Bundling `gi` removes the dependency on the system Python entirely — `_gi.cpython-314-*.so` and `libgirepository-2.0` are in the archive, and the boot logs `gi: …/_MEI…/gi/__init__.py` so the copy that answered is never a guess again. The `.deb` drops `python3-gi`/`python3-gi-cairo` and keeps only the interpreter-independent pieces: the WebKit2GTK typelibs, `libgirepository`, `libglib2.0-0 (>= 2.74)` and `libgtk-3-0`.
+- **The smoke test refuses a system `gi`.** It now greps the boot log for `gi: …_MEI…` and fails if the bundle fell back to the distribution, which is exactly the regression that made v1.2.5 look green here and die there.
+
 ## v1.2.5 — Linux gets a package and a menu entry
 
 **Release date:** 2026-12-12 — the release that lets someone who is not you install it on Linux.
