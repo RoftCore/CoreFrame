@@ -736,12 +736,24 @@ _trace('clr imported')
 _splash_text('Starting UI...')
 
 if not IS_WIN:
-    # PyGObject asserts that every symbol its typelib marks deprecated is listed
-    # in the override module's __all__. A frozen app bundles the PyGObject of the
-    # build machine but uses the GLib typelib of the machine it runs on, so a
-    # newer GLib (2.88 deprecates unix_signal_add_full) trips that assertion in
-    # webview.platforms.gtk and the window never opens. The check is a developer
-    # invariant, not a runtime one: list the name and retry once.
+    # PyGObject is a system package and cannot be frozen safely: the bundled copy
+    # is validated against whatever GLib typelib the machine has, and a newer
+    # GLib (2.88 deprecates unix_signal_add_full) trips an assertion inside
+    # gi.overrides that aborts the process. The distro's own gi always matches
+    # its own typelibs, so the frozen app puts dist-packages back on sys.path.
+    try:
+        import gi  # noqa: F401
+    except Exception:
+        for _cand in ('/usr/lib/python3/dist-packages',
+                      '/usr/lib/python%d.%d/dist-packages' % sys.version_info[:2]):
+            if os.path.isdir(_cand) and _cand not in sys.path:
+                sys.path.append(_cand)
+                _trace(f'gi: added {_cand} to sys.path')
+
+if not IS_WIN:
+    # Second layer, for a distro whose PyGObject predates a deprecated symbol:
+    # list it in the override's __all__ before gi.repository loads, instead of
+    # letting the assertion kill the boot.
     try:
         import importlib as _importlib
         import gi.overrides as _gio
