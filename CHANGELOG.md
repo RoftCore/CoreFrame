@@ -10,6 +10,14 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.10 — The Linux build gets a floor it can survive
+
+**Release date:** unreleased — on `development`, no tag yet.
+
+- **The build runs inside `ubuntu:24.04`** (`tools/linux_build.sh`) instead of the runner. v1.2.9's binary bundled a `_gi` linked against a libgirepository that Debian 13 does not have (`undefined symbol: gi_repository_dup_default`, added after GLib 2.84), so the package died everywhere but the build host — the same pattern as v1.2.5 (interpreter) and v1.2.8 (glibc 2.43). Building at the oldest supported target makes every symbol exist there and on everything newer.
+- **The `.deb` depends on `libgirepository-1.0-1`, not the 2.0 line**: PyGObject 3.48 links the legacy library, and Debian 13 installs only what the package asks for. That was the last reason v1.2.9 failed after the symbol fix.
+- **Every package is booted in `debian:13`** (`tools/linux_smoke.sh`) before it can be released: install, `coreframe` under Xvfb, `/api/health`, `loaded event fired`, `gi: …/_MEI…`. The release job depends on that smoke, which now runs in the target distro rather than on the builder.
+
 ## v1.2.8 — Bundle the binding, not the toolkit
 
 **Release date:** 2026-12-12 — v1.2.6 and v1.2.7 kept the right idea (no dependence on the system Python) and the wrong scope (dragging GTK's toolkit along).
