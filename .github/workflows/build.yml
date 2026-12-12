@@ -93,9 +93,11 @@ jobs:
           . .venv-linux/bin/activate
           /usr/bin/python3 -c "import gi; print('gi', gi.__file__)"
           pip install -q -r requirements.txt pyinstaller==6.17.0
-          # gi is deliberately excluded below: a frozen PyGObject is validated
-          # against the machine's own GLib typelib and aborts on a newer one, so
-          # run_coreframe.pyw puts the distro's dist-packages back on sys.path.
+          # PyGObject IS bundled, on purpose. A frozen interpreter (3.14 here) can
+          # never load the system's _gi built for 3.12/3.13, which is exactly how
+          # v1.2.5 shipped a .deb that died on every distro but the build machine.
+          # The typelibs (gir1.2-webkit2-4.1) stay a system dependency: they are
+          # interpreter-independent.
           pyinstaller --noconfirm --onefile \
             --name CoreFrame \
             --collect-all ssl \
@@ -110,12 +112,17 @@ jobs:
             --hidden-import PIL._imaging \
             --hidden-import PIL._imagingcms \
             --hidden-import PIL._imagingft \
+            --hidden-import gi \
+            --hidden-import gi.repository.GLib \
+            --hidden-import gi.repository.GObject \
+            --hidden-import gi.repository.Gio \
+            --hidden-import gi.repository.Gdk \
+            --hidden-import gi.repository.Gtk \
+            --hidden-import gi.repository.WebKit2 \
             --hidden-import webview \
             --hidden-import webview.platforms.gtk \
             --exclude numpy \
             --exclude pythoncom \
-            --exclude-module gi \
-            --exclude-module gi.repository \
             run_coreframe.pyw
 
       # The .deb is what a Debian/Ubuntu user actually installs: binary in
@@ -177,6 +184,14 @@ jobs:
           if ! grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log"; then
             echo "--- boot.log ---"; cat boot.log
             echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"
+            exit 1
+          fi
+          # gi must come from the bundle, not from the distro: a system _gi built
+          # for another Python is the v1.2.5 bug that only passed here because the
+          # runner IS the build machine.
+          if ! grep -q "gi: .*_MEI" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "gi was not the bundled one:"
+            grep '^.*gi:' "$HOME/.local/share/CoreFrame/coreframe.log" || true
             exit 1
           fi
           pkill -f 'dist/CoreFrame' || true
