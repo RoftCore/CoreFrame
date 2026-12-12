@@ -42,7 +42,7 @@ def control_text(version, installed_kib):
         'Architecture: amd64\n'
         'Maintainer: RoftCore <roftcore@gmail.com>\n'
         f'Installed-Size: {installed_kib}\n'
-        'Depends: libgirepository-2.0-0, libglib2.0-0 (>= 2.80), libgtk-3-0, '
+        'Depends: libgirepository-1.0-1, libglib2.0-0 (>= 2.72), libgtk-3-0, '
         'gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0\n'
         'Recommends: adwaita-icon-theme, librsvg2-common\n'
         'Section: utils\n'
