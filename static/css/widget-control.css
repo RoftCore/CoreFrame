@@ -582,3 +582,55 @@ body.edit-mode .widget-overlayable {
   width: 16px;
   height: 16px;
 }
+
+/* --- Empty dashboard ---------------------------------------------------
+   A first run has no cards: without this the grid is a black rectangle and the
+   only clue is a `+` in the topbar. Absolute over the grid so it costs the
+   layout nothing and disappears the moment a card is visible. */
+.cf-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 3;
+}
+.cf-empty-card {
+  pointer-events: auto;
+  max-width: 430px;
+  margin: 0 24px;
+  padding: 26px 28px;
+  text-align: center;
+  background: var(--bg-widget);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  font-family: var(--font-sans);
+}
+.cf-empty-title {
+  color: var(--text-primary);
+  font-size: 15px;
+  margin-bottom: 8px;
+}
+.cf-empty-body {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+  margin-bottom: 16px;
+}
+.cf-empty-btn {
+  background: transparent;
+  color: var(--accent-cyan);
+  border: 1px solid var(--accent-cyan);
+  border-radius: var(--radius-md);
+  padding: 7px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--transition-fast), box-shadow var(--transition-fast);
+}
+.cf-empty-btn:hover {
+  background: rgba(0, 212, 255, 0.12);
+  box-shadow: 0 0 12px rgba(0, 212, 255, 0.25);
+}

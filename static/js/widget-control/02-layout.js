@@ -305,6 +305,9 @@
     if (spot.w !== w || spot.h !== h) {
       s.showToast('Resized to fit: ' + spot.w + 'x' + spot.h);
     }
+    // The card is on screen now: the empty panel has to go without waiting for a
+    // scene switch (installing and pressing Show used to leave it behind).
+    s.updateEmptyState();
     return true;
   };
 
@@ -319,6 +322,53 @@
         cfHide(w);
       }
     });
+    s.updateEmptyState();
+  };
+
+  //  empty dashboard
+  // A fresh install used to be a black rectangle with a `+` in the topbar and no
+  // sentence anywhere. The panel names what is missing and offers the one action
+  // that fixes it; it disappears the moment a single card is on screen.
+  s.updateEmptyState = function () {
+    var main = document.getElementById('main-content');
+    if (!main) return;
+    var cards = document.querySelectorAll('.widget-extension');
+    var visible = false;
+    for (var i = 0; i < cards.length; i++) {
+      if (!cfHidden(cards[i])) { visible = true; break; }
+    }
+    var el = document.getElementById('cf-empty');
+    if (visible) { if (el) el.remove(); return; }
+
+    var hasAny = cards.length > 0;
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cf-empty';
+      el.className = 'cf-empty';
+      main.appendChild(el);
+    }
+    var title = hasAny ? 'Everything is hidden in this scene' : 'No extensions installed yet';
+    var body = hasAny
+      ? 'Nothing is visible here. Show a hidden widget, or switch scene from the bar on the left.'
+      : 'Extensions are small apps that run as their own process: media, hardware, notes, system control. The marketplace installs them in one click.';
+    el.innerHTML =
+      '<div class="cf-empty-card">' +
+        '<div class="cf-empty-title">' + title + '</div>' +
+        '<div class="cf-empty-body">' + body + '</div>' +
+        '<button class="cf-empty-btn" id="cf-empty-action">' +
+          (hasAny ? 'Show hidden widgets' : 'Open marketplace') +
+        '</button>' +
+      '</div>';
+    var btn = document.getElementById('cf-empty-action');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        if (hasAny) {
+          if (typeof s.showHiddenPanel === 'function') s.showHiddenPanel();
+        } else if (typeof showInstallChoice === 'function') {
+          showInstallChoice();
+        }
+      });
+    }
   };
 
   //  layout
