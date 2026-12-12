@@ -690,6 +690,11 @@ _trace('--- launch ---')
 # Flags BEFORE importing heavy modules
 AUTOSTART_FLAG = '--autostart' in sys.argv or '--minimized' in sys.argv
 MINIMIZED_FLAG = '--minimized' in sys.argv
+if not IS_WIN and MINIMIZED_FLAG:
+    # The tray that brings a hidden window back is WinForms. On Linux a window
+    # that starts hidden has no way back but a second launch, so --minimized
+    # behaves like a normal autostart there.
+    MINIMIZED_FLAG = False
 
 SAVED_MODE = _read_mode_early()
 

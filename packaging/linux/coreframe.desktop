@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=CoreFrame
+GenericName=Extension dashboard
+Comment=A desktop dashboard whose extensions are real OS processes
+Exec=/usr/bin/coreframe
+Icon=coreframe
+Terminal=false
+Categories=Utility;System;
+Keywords=dashboard;extensions;desktop;control;panel;
+StartupNotify=false
+StartupWMClass=CoreFrame
