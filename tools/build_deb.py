@@ -45,6 +45,7 @@ def control_text(version, installed_kib):
         'Depends: libgirepository-2.0-0 | libgirepository-1.0-1, '
         'libglib2.0-0 (>= 2.74), libgtk-3-0, '
         'gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0\n'
+        'Recommends: adwaita-icon-theme, librsvg2-common\n'
         'Section: utils\n'
         'Priority: optional\n'
         'Homepage: https://github.com/RoftCore/CoreFrame\n'
