@@ -10,6 +10,14 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.8 — Bundle the binding, not the toolkit
+
+**Release date:** 2026-12-12 — v1.2.6 and v1.2.7 kept the right idea (no dependence on the system Python) and the wrong scope (dragging GTK's toolkit along).
+
+- **Only `gi` is bundled; GTK, WebKit and gdk-pixbuf stay the distribution's.** Collecting the `gi.repository.*` namespaces made PyInstaller bring `libgtk-3`, `libwebkit2gtk`, `libgdk_pixbuf` and a nearly empty pixbuf loader cache; inside a frozen tree GTK then cannot find a loader and aborts on its first icon. The namespaces are excluded from the bundle, `gi` loads the system typelibs at runtime exactly like a source run does, and the onefile drops from 118 MB to 35 MB.
+- **gdk-pixbuf is pointed at the system loader cache** even though PyInstaller's runtime hook had already set a bundled one that contains almost nothing.
+- **`GLib.idle_add` gets a compatibility shim.** pywebview 6.2 calls `idle_add(callback, *args)` (the signature PyGObject used for years); newer PyGObject (3.56 on GLib 2.88 distros) follows the C API and wants the priority first, so the old call raised `Must be number, not method` inside `on_load_finish`, which silently killed the JS bridge and the `loaded` event. Both shapes are accepted now; the boot logs when the shim is installed.
+
 ## v1.2.7 — The bundled PyGObject stops dragging GTK's theme with it
 
 **Release date:** 2026-12-12 — v1.2.6 fixed the interpreter mismatch and broke the icons.

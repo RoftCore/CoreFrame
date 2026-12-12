@@ -772,13 +772,33 @@ if not IS_WIN:
                 _trace(f'gi: added {_cand} to sys.path')
 
     # A frozen app has no gdk-pixbuf loader configuration of its own; without this
-    # GTK cannot draw a single themed icon and aborts on the first lookup.
-    if 'GDK_PIXBUF_MODULE_FILE' not in os.environ:
-        import glob as _glob
-        for _cache in _glob.glob('/usr/lib/*/gdk-pixbuf-2.0/*/loaders.cache'):
-            os.environ['GDK_PIXBUF_MODULE_FILE'] = _cache
-            _trace(f'gdk-pixbuf: {_cache}')
-            break
+    # GTK cannot draw a single themed icon and aborts on the first lookup. Always
+    # set it when the distribution has a cache: PyInstaller's own runtime hook
+    # points it at a bundled cache that contains almost nothing.
+    import glob as _glob
+    for _cache in _glob.glob('/usr/lib/*/gdk-pixbuf-2.0/*/loaders.cache'):
+        os.environ['GDK_PIXBUF_MODULE_FILE'] = _cache
+        _trace(f'gdk-pixbuf: {_cache}')
+        break
+
+    # pywebview 6.2 calls GLib.idle_add(callback, *args), the signature PyGObject
+    # used for years. Newer PyGObject (3.56, GLib 2.88 distros) follows the C API
+    # and wants the priority first: the old call raises "Must be number, not
+    # method" inside on_load_finish, which kills the JS bridge and the `loaded`
+    # event. Accept both shapes.
+    try:
+        from gi.repository import GLib as _GLib
+        _idle_add_orig = _GLib.idle_add
+
+        def _idle_add_compat(*args, **kwargs):
+            if args and callable(args[0]):
+                return _idle_add_orig(0, *args, **kwargs)
+            return _idle_add_orig(*args, **kwargs)
+
+        _GLib.idle_add = _idle_add_compat
+        _trace('glib.idle_add: compat shim installed')
+    except Exception as _e:
+        _trace(f'glib.idle_add shim skipped: {_e}')
 
 if not IS_WIN:
     # Second layer, for a distro whose PyGObject predates a deprecated symbol:
