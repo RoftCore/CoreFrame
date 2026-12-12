@@ -10,6 +10,13 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.7 — The bundled PyGObject stops dragging GTK's theme with it
+
+**Release date:** 2026-12-12 — v1.2.6 fixed the interpreter mismatch and broke the icons.
+
+- **The bundle no longer ships GTK's Adwaita icon theme.** PyInstaller's stock `gi.repository.Gtk` hook sweeps GLib's share directory, so bundling `gi` dragged the whole theme along. That copy shadowed the system theme in GTK's search path, and a frozen app has no gdk-pixbuf loader configuration, so the first icon lookup ended in `gtkiconhelper.c: ensure_surface_for_gicon: assertion failed` and GTK bailed out before the window existed. A local `hooks/hook-gi.repository.Gtk.py` now collects the typelib only; icons, themes and translations come from the distribution, which is where the loaders live. The `.deb` recommends `adwaita-icon-theme` and `librsvg2-common` for a minimal install.
+- **The launcher points gdk-pixbuf at the system loaders** (`GDK_PIXBUF_MODULE_FILE`) when the distribution's cache exists and the environment has not set one, so a themed icon can never abort the boot again.
+
 ## v1.2.6 — The Linux package that actually runs anywhere
 
 **Release date:** 2026-12-12 — v1.2.5's `.deb` was broken on every distribution except the build machine, and this is the fix.

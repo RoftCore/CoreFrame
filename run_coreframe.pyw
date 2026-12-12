@@ -771,6 +771,15 @@ if not IS_WIN:
                 sys.path.append(_cand)
                 _trace(f'gi: added {_cand} to sys.path')
 
+    # A frozen app has no gdk-pixbuf loader configuration of its own; without this
+    # GTK cannot draw a single themed icon and aborts on the first lookup.
+    if 'GDK_PIXBUF_MODULE_FILE' not in os.environ:
+        import glob as _glob
+        for _cache in _glob.glob('/usr/lib/*/gdk-pixbuf-2.0/*/loaders.cache'):
+            os.environ['GDK_PIXBUF_MODULE_FILE'] = _cache
+            _trace(f'gdk-pixbuf: {_cache}')
+            break
+
 if not IS_WIN:
     # Second layer, for a distro whose PyGObject predates a deprecated symbol:
     # list it in the override's __all__ before gi.repository loads, instead of
