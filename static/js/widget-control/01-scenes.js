@@ -204,6 +204,8 @@
             });
           }
         } catch (_e) {}
+        // The reveal just changed what is on screen: an empty scene may need its panel.
+        try { if (typeof s.updateEmptyState === 'function') s.updateEmptyState(); } catch (_e) {}
         // All revealed: measure first paint and report telemetry (fire-and-forget).
         try {
           requestAnimationFrame(function(){

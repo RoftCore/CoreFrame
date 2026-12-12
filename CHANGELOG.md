@@ -10,6 +10,15 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.4 — The first run explains itself
+
+**Release date:** 2026-12-12 — the two things a stranger meets before anything else: a missing runtime and an empty dashboard.
+
+### First run
+
+- **Windows 10 without the WebView2 runtime no longer dies with a .NET traceback.** The boot reads the EdgeUpdate clients key (machine-wide under the WOW6432Node view and per-user under HKCU, ignoring the `0.0.0.0` an unfinished install leaves behind) and, when the runtime is missing, closes the splash and shows one sentence plus the Microsoft bootstrapper link instead of a stack trace that means nothing to the person holding the exe.
+- **An empty dashboard is no longer a black rectangle.** With no extension card on screen the grid shows a panel that names the situation and offers the action that fixes it: *Open marketplace* when nothing is installed, *Show hidden widgets* when the scene has cards but all of them are hidden. Installing and pressing **Show** used to leave the panel behind; it now disappears the moment a card is visible.
+
 ## v1.2.3 — Logging stops dying at 8 MB
 
 **Release date:** 2026-12-12 — found while installing v1.2.2: the log had been silent since it passed 8 MB.
