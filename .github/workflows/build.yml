@@ -93,6 +93,9 @@ jobs:
           docker run --rm -w /src \
             -v "$PWD:/src" -v "$PWD/dist:/out" \
             ubuntu:24.04 bash tools/linux_build.sh
+          # The container writes as root and a bind mount keeps that owner, so the
+          # packaging step (which runs on the runner) could not write into dist/.
+          sudo chown -R "$(id -u):$(id -g)" dist
 
       # The .deb is what a Debian/Ubuntu user actually installs: binary in
       # /opt/coreframe, a /usr/bin symlink, the desktop entry and the icon.
