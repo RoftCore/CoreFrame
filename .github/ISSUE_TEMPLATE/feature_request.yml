@@ -1,0 +1,48 @@
+name: Feature request
+description: Something CoreFrame should do, or do differently.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CoreFrame is Windows + Linux, extension-first, and GPL-3.0. Requests that fit
+        "another widget in the dashboard" are usually an extension, not a core change —
+        the marketplace is the place for those (see `docs/EXTENSIONS.md`).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that is awkward or impossible today?
+      placeholder: Every time I open the dashboard I have to drag the same card back.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: The behaviour you want. Sketch the UI if it helps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have tried
+      description: Extensions, settings, workarounds. "None" is fine.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dashboard / scenes / layout
+        - Extensions / permissions / isolation
+        - Marketplace / install / update
+        - Window / tray / autostart
+        - API / extension authoring
+        - Docs
+        - Other
+    validations:
+      required: true

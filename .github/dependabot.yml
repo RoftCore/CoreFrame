@@ -1,0 +1,27 @@
+version: 2
+updates:
+  # Python runtime and dev dependencies: one PR per week, minor/patch grouped so
+  # the queue stays reviewable. Flask and pywebview are the two that matter.
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      python-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
+      python-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
+
+  # The release pipeline itself: actions/checkout, setup-python, upload-artifact.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
