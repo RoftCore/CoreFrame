@@ -17,15 +17,19 @@ The package installs:
 | `/usr/bin/coreframe` | symlink, so `coreframe` works from any terminal |
 | `/usr/share/applications/coreframe.desktop` | menu entry |
 | `/usr/share/icons/hicolor/256x256/apps/coreframe.png` | icon |
+Depends: `libgirepository-2.0-0 | libgirepository-1.0-1`, `libglib2.0-0 (>= 2.74)`,
+`libgtk-3-0`, `gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0`.
 
-Depends: `python3-gi`, `python3-gi-cairo`, `gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0`,
-`libgtk-3-0`. This is deliberate: PyGObject must come from the distribution, because a
-frozen copy is validated against the machine's own GLib typelibs and aborts on a newer
-one. The binary finds `/usr/lib/python3/dist-packages` at runtime and uses it.
+**PyGObject travels inside the binary.** v1.2.5 got this wrong and it is worth writing
+down: that package depended on the distro's `python3-gi` while the binary embedded a
+Python 3.14 interpreter, so `_gi` (built for 3.12 on Ubuntu 24.04, 3.13 on Debian 13)
+could never load and the app died on start everywhere but the build machine. Bundling
+`gi` removes the dependency on the system Python entirely: the typelibs (interpreter
+independent) still come from the distribution, and the boot logs `gi: <path>` so support
+can see whether the bundled copy answered.
 
-**Other distributions:** install the equivalents (Fedora `python3-gobject
-webkit2gtk4.1`, Arch `python-gobject webkit2gtk-4.1`) and run the bare
-`CoreFrame-Linux` binary.
+**Other distributions:** install the WebKit2GTK runtime and typelibs (Fedora
+`webkit2gtk4.1`, Arch `webkit2gtk-4.1`) and run the bare `CoreFrame-Linux` binary.
 
 **Uninstalling:** `sudo apt remove coreframe`. Your data (`~/.local/share/CoreFrame/`)
 is not touched.
