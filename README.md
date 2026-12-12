@@ -78,12 +78,27 @@ Portable, no installer, no Python, no pip, no terminal.
 
 ### Linux
 
-1. The window needs WebKit2GTK and PyGObject, which cannot be bundled into the binary:
-   - Debian / Ubuntu: `sudo apt install python3-gi python3-gi-cairo gir1.2-webkit2-4.1`
-   - Fedora: `sudo dnf install python3-gobject webkit2gtk4.1`
-   - Arch: `sudo pacman -S python-gobject webkit2gtk-4.1`
-2. Download **`CoreFrame-Linux`**, then `chmod +x CoreFrame-Linux && ./CoreFrame-Linux`.
-3. Linux ships as one file (no launcher stub); your data goes to `~/.local/share/CoreFrame/`.
+**Debian / Ubuntu (recommended):** download **`CoreFrame-Linux.deb`** and install it. The
+package pulls WebKit2GTK and PyGObject for you, puts the binary in `/opt/coreframe`, a
+`coreframe` launcher on your `PATH`, and the entry and icon in your application menu.
+
+```bash
+sudo apt install ./CoreFrame-Linux.deb   # apt resolves the dependencies
+coreframe                                # or launch it from the menu
+```
+
+Your data lives in `~/.local/share/CoreFrame/` and survives updates and removal.
+
+**Any other distribution:** the window needs WebKit2GTK and PyGObject, which cannot be
+bundled into a self-contained binary (a frozen PyGObject aborts against a newer GLib):
+
+- Fedora: `sudo dnf install python3-gobject webkit2gtk4.1`
+- Arch: `sudo pacman -S python-gobject webkit2gtk-4.1`
+
+Then download **`CoreFrame-Linux`**, `chmod +x CoreFrame-Linux` and run it. It is the same
+binary the `.deb` installs; it just has no menu entry.
+
+`docs/LINUX.md` lists what works where and how to test a build in a virtual machine.
 
 **macOS:** no build yet. The window layer would need a WKWebView host, and nothing here promises it.
 

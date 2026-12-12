@@ -118,6 +118,12 @@ jobs:
             --exclude-module gi.repository \
             run_coreframe.pyw
 
+      # The .deb is what a Debian/Ubuntu user actually installs: binary in
+      # /opt/coreframe, a /usr/bin symlink, the desktop entry and the icon.
+      - name: Package .deb (Linux)
+        if: runner.os == 'Linux'
+        run: python tools/build_deb.py
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -125,6 +131,7 @@ jobs:
           path: |
             dist/CoreFrame.exe
             dist/CoreFrame
+            dist/CoreFrame-Linux.deb
 
   linux-smoke:
     # The Linux binary is built and shipped, so something has to boot it. This
@@ -173,6 +180,37 @@ jobs:
             exit 1
           fi
           pkill -f 'dist/CoreFrame' || true
+          sleep 2
+
+      - name: Install the .deb and boot THAT
+        run: |
+          # The package is what a Debian/Ubuntu user gets, so the smoke has to
+          # cover its layout: binary in /opt, symlink on PATH, desktop entry.
+          sudo dpkg -i dist/CoreFrame-Linux.deb
+          test -x /opt/coreframe/CoreFrame
+          test -x /usr/bin/coreframe
+          test -f /usr/share/applications/coreframe.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/coreframe.png
+          grep -q '^Exec=/usr/bin/coreframe$' /usr/share/applications/coreframe.desktop
+          export WEBKIT_DISABLE_COMPOSITING_MODE=1
+          export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1600x1000x24" \
+            /usr/bin/coreframe > deb-boot.log 2>&1 &
+          for i in $(seq 1 60); do
+            sleep 1
+            if curl -sf --max-time 2 http://127.0.0.1:8420/api/health > deb-health.json; then break; fi
+          done
+          cat deb-health.json || true
+          if ! grep -q '"status":"ok"' deb-health.json; then
+            echo "--- deb-boot.log ---"; cat deb-boot.log; exit 1
+          fi
+          sleep 4
+          if ! grep -q "loaded event fired" "$HOME/.local/share/CoreFrame/coreframe.log"; then
+            echo "--- deb-boot.log ---"; cat deb-boot.log
+            echo "--- coreframe.log ---"; cat "$HOME/.local/share/CoreFrame/coreframe.log"
+            exit 1
+          fi
+          pkill -f '/opt/coreframe/CoreFrame' || true
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -212,7 +250,8 @@ jobs:
           mkdir -p out
           cp artifacts/CoreFrame-Windows/CoreFrame.exe out/CoreFrame-Windows.exe
           cp artifacts/CoreFrame-Linux/CoreFrame out/CoreFrame-Linux
-          ( cd out && sha256sum CoreFrame-Windows.exe CoreFrame-Linux > SHA256SUMS.txt && cat SHA256SUMS.txt )
+          cp artifacts/CoreFrame-Linux/CoreFrame-Linux.deb out/CoreFrame-Linux.deb
+          ( cd out && sha256sum CoreFrame-Windows.exe CoreFrame-Linux CoreFrame-Linux.deb > SHA256SUMS.txt && cat SHA256SUMS.txt )
 
       - name: Create or refresh release
         shell: bash
@@ -232,5 +271,6 @@ jobs:
             gh release create "$TAG" --title "CoreFrame $TAG" --notes-file notes.md
           fi
           gh release upload "$TAG" \
-            out/CoreFrame-Windows.exe out/CoreFrame-Linux out/SHA256SUMS.txt --clobber
+            out/CoreFrame-Windows.exe out/CoreFrame-Linux out/CoreFrame-Linux.deb \
+            out/SHA256SUMS.txt --clobber
           gh release edit "$TAG" --notes-file notes.md
