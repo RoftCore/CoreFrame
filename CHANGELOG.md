@@ -10,6 +10,18 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.12 — The window existed and was never mapped
+
+**Release date:** unreleased — on `development`, no tag yet. Found by driving a real Debian 13 desktop, not a container.
+
+- **On Linux the window is created visible.** `webview.create_window(hidden=True)` plus the reveal (`window.show()` from a worker thread) left the GTK window unmapped: the app logged `loaded event fired` and `reveal: done`, the page connected, and `xwininfo` answered `Map State: IsUnMapped` — a black rectangle on the desktop. Windows keeps the hidden boot (no white flash); Linux shows one dark frame before the page paints and the window is really there.
+- **The `GLib.idle_add` shim probes the signature instead of assuming it.** v1.2.10 called the new order `(priority, callback)` unconditionally; under the bundled PyGObject 3.48 (old order) that registers `0` as the callback and every `show_all` is swallowed. It now tries `(callback, ...)` first and falls back to `(priority, callback, ...)` only on TypeError.
+- **The smoke looks at the X server, not only at the log.** `tools/linux_smoke.sh` starts its own Xvfb, takes the .deb path as an argument and fails unless `xwininfo` reports the window as `IsViewable`; a log line was not enough to catch either bug above.
+
+## v1.2.11 — The idle_add shim learns both signatures
+
+**Release date:** unreleased — folded into v1.2.12.
+
 ## v1.2.10 — The Linux build gets a floor it can survive
 
 **Release date:** unreleased — on `development`, no tag yet.
