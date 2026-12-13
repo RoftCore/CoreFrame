@@ -785,18 +785,24 @@ if not IS_WIN:
     # used for years. Newer PyGObject (3.56, GLib 2.88 distros) follows the C API
     # and wants the priority first: the old call raises "Must be number, not
     # method" inside on_load_finish, which kills the JS bridge and the `loaded`
-    # event. Accept both shapes.
+    # event. The signature has to be probed, not assumed: calling the new order
+    # on an old PyGObject registers `0` as the callback and the window never
+    # maps (found in the Debian 13 VM 2026-12-13: the app logged `loaded` and
+    # `reveal: done` while xwininfo said IsUnMapped).
     try:
         from gi.repository import GLib as _GLib
         _idle_add_orig = _GLib.idle_add
 
         def _idle_add_compat(*args, **kwargs):
             if args and callable(args[0]):
-                return _idle_add_orig(0, *args, **kwargs)
+                try:
+                    return _idle_add_orig(*args, **kwargs)       # callback first
+                except TypeError:
+                    return _idle_add_orig(0, *args, **kwargs)    # priority first
             return _idle_add_orig(*args, **kwargs)
 
         _GLib.idle_add = _idle_add_compat
-        _trace('glib.idle_add: compat shim installed')
+        _trace('glib.idle_add: compat shim installed (probes the signature)')
     except Exception as _e:
         _trace(f'glib.idle_add shim skipped: {_e}')
 
@@ -928,8 +934,13 @@ _current_mode = mode
 
 COREFRAME_BG = '#0d0d1a'
 
-_trace(f'creating window url=.../?mode={mode} hidden=True')
+_trace(f'creating window url=.../?mode={mode} hidden={IS_WIN}')
 # NEVER frameless=True at creation: it wedges WebView2 so `loaded` never fires (pitfall 23).
+# The hidden boot exists to avoid a white flash on Windows. On GTK the reveal path
+# (window.show() -> glib.idle_add(show_all) from a worker thread) did not map the
+# window at all: the app logged `loaded` and `reveal: done` while xwininfo said
+# IsUnMapped (Debian 13 VM, 2026-12-13). A visible window from the start is the
+# honest option on Linux: one black frame before the page paints, and it is there.
 window = webview.create_window(
     'CoreFrame',
     url=f'http://{HOST}:{PORT}/?mode={mode}',
@@ -937,7 +948,7 @@ window = webview.create_window(
     fullscreen=initial_fullscreen,
     frameless=False,
     easy_drag=False,
-    hidden=True,
+    hidden=IS_WIN,
     background_color=COREFRAME_BG,
 )
 _trace('window object created')
@@ -1137,6 +1148,11 @@ def _do_reveal():
 
         _close_boot_splash()
         _trace('reveal: done')
+
+        # GTK ignores the creation-time fullscreen flag and never had a frameless
+        # path, so the saved mode is applied once the window exists.
+        if not IS_WIN and mode in ('frameless', 'fullscreen'):
+            _apply_linux_mode(mode)
 
         # Invoke (not BeginInvoke) here: we are on a worker thread, so this blocks only it.
         if initial_frameless:
@@ -1445,6 +1461,51 @@ def set_window_mode(new_mode):
     threading.Thread(target=_set_window_mode_impl, args=(new_mode,), daemon=True).start()
     return True
 
+def _apply_linux_mode(new_mode):
+    """Window modes on GTK: real decorations off, real fullscreen, real restore.
+
+    The generic fallback (restore+resize / maximize) left frameless and fullscreen
+    as "fills the screen with borders": maximize is not fullscreen and never
+    removes the title bar. The GTK window lives in pywebview's BrowserView.
+    """
+    try:
+        import webview.platforms.gtk as _gtk
+        bv = _gtk.BrowserView.instances.get(getattr(window, 'uid', None))
+        win = bv.window if bv is not None else None
+    except Exception as e:
+        _trace(f'linux mode: no gtk backend ({e})')
+        return
+    if win is None:
+        _trace('linux mode: no BrowserView for this uid')
+        return
+
+    def _do():
+        try:
+            if new_mode == 'fullscreen':
+                win.set_decorated(True)
+                win.unmaximize()
+                win.fullscreen()
+            elif new_mode == 'frameless':
+                win.unfullscreen()
+                win.set_decorated(False)
+                win.unmaximize()
+                win.maximize()
+            else:
+                win.unfullscreen()
+                win.set_decorated(True)
+                win.unmaximize()
+                win.resize(1280, 800)
+            _trace(f'linux mode applied: {new_mode}')
+        except Exception as e:
+            _trace(f'linux mode error: {e}')
+
+    try:
+        from gi.repository import GLib as _GLibMode
+        _GLibMode.idle_add(_do)
+    except Exception:
+        _do()
+
+
 def _set_window_mode_impl(new_mode):
     cfg = load_config()
     cfg['window_mode'] = new_mode
@@ -1455,6 +1516,9 @@ def _set_window_mode_impl(new_mode):
     i, WinForms = _get_winform()
     if not i:
         # No winforms (non-fallback envs): approximate with pywebview window API
+        if not IS_WIN:
+            _apply_linux_mode(new_mode)
+            return
         try:
             if new_mode == 'windowed':
                 window.restore(); window.resize(1280, 800)
