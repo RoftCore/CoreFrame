@@ -65,10 +65,13 @@ if ! grep -q "gi: .*_MEI" "$log"; then
 fi
 
 echo "--- X windows ---"
-xwininfo -root -tree | grep -A2 '"CoreFrame"' | head -8 || true
-if ! xwininfo -root -tree | grep -A2 '"CoreFrame"' | grep -q "IsViewable"; then
-    echo "the window exists but is not mapped"
+window_id=$(xwininfo -root -tree | grep '"CoreFrame"' | head -1 | awk '{print $1}')
+echo "window id: ${window_id:-none}"
+# The tree lists geometry only; Map State comes from asking for that window.
+if [ -z "$window_id" ] || ! xwininfo -id "$window_id" | grep -q "Map State: IsViewable"; then
+    echo "the window is missing or not mapped"
     xwininfo -root -tree | head -20
+    [ -n "$window_id" ] && xwininfo -id "$window_id" | grep "Map State"
     cat /tmp/boot.log
     exit 6
 fi
