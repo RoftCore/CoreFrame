@@ -10,6 +10,14 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.13 — Window modes and start-on-boot, done properly on GTK
+
+**Release date:** unreleased — on `development`, no tag yet. Verified in the Debian 13 VM with 3D on.
+
+- **Frameless and fullscreen were `maximize()`**, so both filled the screen *with* the title bar and window borders. GTK now gets the real thing: `set_decorated(False)` + maximize for frameless, `fullscreen()` for fullscreen, and restore + decorations + 1280×800 for windowed. The saved mode is applied once the window exists, because GTK ignores the creation-time fullscreen flag.
+- **Start on boot showed off after setting anything.** The Linux reader fed the whole `[Desktop Entry]` file to the path parser, which read `[Desktop` as the executable and answered `off` forever; the menu therefore never moved from OFF and looked unselectable. It now reads the `Exec=` line only. Round trip verified: `on` → `minimized` → `off`, and removing the mode deletes `~/.config/autostart/coreframe.desktop`.
+- Five tests pin the parser down (`tests/test_autostart_linux.py`), including the "Exec that does not exist" case.
+
 ## v1.2.12 — The window existed and was never mapped
 
 **Release date:** unreleased — on `development`, no tag yet. Found by driving a real Debian 13 desktop, not a container.
