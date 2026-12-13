@@ -62,7 +62,16 @@ def _get_autostart_mode():
             if not os.path.isfile(path):
                 return 'off'
             with open(path, encoding='utf-8') as f:
-                return _parse_autostart_value(f.read().replace('Exec=', '').strip())
+                content = f.read()
+            # Only the Exec line matters: feeding the whole [Desktop Entry] to the
+            # parser made it read "[Desktop" as the path and answer 'off' forever,
+            # so the menu never showed ON/MIN after setting it (Debian 13 VM).
+            exec_line = ''
+            for line in content.splitlines():
+                if line.startswith('Exec='):
+                    exec_line = line[5:].strip()
+                    break
+            return _parse_autostart_value(exec_line)
         return 'off'
     except Exception:
         return 'off'

@@ -1149,6 +1149,11 @@ def _do_reveal():
         _close_boot_splash()
         _trace('reveal: done')
 
+        # GTK ignores the creation-time fullscreen flag and never had a frameless
+        # path, so the saved mode is applied once the window exists.
+        if not IS_WIN and mode in ('frameless', 'fullscreen'):
+            _apply_linux_mode(mode)
+
         # Invoke (not BeginInvoke) here: we are on a worker thread, so this blocks only it.
         if initial_frameless:
             _apply_initial_frameless()
@@ -1456,6 +1461,51 @@ def set_window_mode(new_mode):
     threading.Thread(target=_set_window_mode_impl, args=(new_mode,), daemon=True).start()
     return True
 
+def _apply_linux_mode(new_mode):
+    """Window modes on GTK: real decorations off, real fullscreen, real restore.
+
+    The generic fallback (restore+resize / maximize) left frameless and fullscreen
+    as "fills the screen with borders": maximize is not fullscreen and never
+    removes the title bar. The GTK window lives in pywebview's BrowserView.
+    """
+    try:
+        import webview.platforms.gtk as _gtk
+        bv = _gtk.BrowserView.instances.get(getattr(window, 'uid', None))
+        win = bv.window if bv is not None else None
+    except Exception as e:
+        _trace(f'linux mode: no gtk backend ({e})')
+        return
+    if win is None:
+        _trace('linux mode: no BrowserView for this uid')
+        return
+
+    def _do():
+        try:
+            if new_mode == 'fullscreen':
+                win.set_decorated(True)
+                win.unmaximize()
+                win.fullscreen()
+            elif new_mode == 'frameless':
+                win.unfullscreen()
+                win.set_decorated(False)
+                win.unmaximize()
+                win.maximize()
+            else:
+                win.unfullscreen()
+                win.set_decorated(True)
+                win.unmaximize()
+                win.resize(1280, 800)
+            _trace(f'linux mode applied: {new_mode}')
+        except Exception as e:
+            _trace(f'linux mode error: {e}')
+
+    try:
+        from gi.repository import GLib as _GLibMode
+        _GLibMode.idle_add(_do)
+    except Exception:
+        _do()
+
+
 def _set_window_mode_impl(new_mode):
     cfg = load_config()
     cfg['window_mode'] = new_mode
@@ -1466,6 +1516,9 @@ def _set_window_mode_impl(new_mode):
     i, WinForms = _get_winform()
     if not i:
         # No winforms (non-fallback envs): approximate with pywebview window API
+        if not IS_WIN:
+            _apply_linux_mode(new_mode)
+            return
         try:
             if new_mode == 'windowed':
                 window.restore(); window.resize(1280, 800)
