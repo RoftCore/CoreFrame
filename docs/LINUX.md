@@ -75,3 +75,20 @@ user session.
    `~/.config/autostart/coreframe.desktop` exists with `--autostart`.
 8. **Close and reopen:** the scene you left opens again.
 9. **Uninstall:** `sudo apt remove coreframe`; the menu entry goes, your data stays.
+
+## Troubleshooting
+
+**The window opens but the page looks empty, or elements only appear when you hover
+over them.** WebKitGTK paints through the GPU, and inside a virtual machine with 3D
+acceleration disabled it only repaints the damaged regions: the clock tick shows up,
+the rest of the dashboard stays blank until something forces a redraw. It is not the
+app — opening the same URL in Firefox renders it correctly (verified in the Debian 13
+VM, 2026-12-13).
+
+- **VirtualBox:** Settings → Display → **Enable 3D Acceleration** (controller
+  `VMSVGA`, 128 MB of video memory), then power off and start again. Verified fix.
+- **VMware:** enable "Accelerate 3D graphics".
+- **No 3D available** (headless CI, remote desktop): launch with
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 coreframe`.
+  This was not enough in the VM above, but it is the documented workaround for older
+  drivers and it does not hurt.
