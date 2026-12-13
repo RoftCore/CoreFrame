@@ -78,8 +78,8 @@ Portable, no installer, no Python, no pip, no terminal.
 
 ### Linux
 
-**Debian / Ubuntu (recommended):** download **`CoreFrame-Linux.deb`** and install it. The
-package pulls the WebKit2GTK runtime and typelibs for you, puts the binary in
+**Debian 13+ / Ubuntu 24.04+ (recommended):** download **`CoreFrame-Linux.deb`** and install it.
+The package pulls the GTK3 and WebKit2GTK runtime it needs, puts the binary in
 `/opt/coreframe`, a `coreframe` launcher on your `PATH`, and the entry and icon in your
 application menu.
 
@@ -88,10 +88,18 @@ sudo apt install ./CoreFrame-Linux.deb   # apt resolves the dependencies
 coreframe                                # or launch it from the menu
 ```
 
-Your data lives in `~/.local/share/CoreFrame/` and survives updates and removal.
+The PyGObject binding travels inside the binary, so **the system Python version does not
+matter** (3.11, 3.12, 3.13, whatever the distro ships). The toolkit does not: GLib, GTK and
+WebKitGTK come from the distribution, so the floor is a distro with
+`libgirepository-1.0-1`, `libgtk-3-0` and `gir1.2-webkit2-4.1` — Debian 13 and Ubuntu 24.04
+or newer. Debian 12 and Ubuntu 22.04 are too old (their GLib predates what the bundled
+binding links against).
 
-**Any other distribution:** the window needs the WebKit2GTK runtime and its typelibs
-(the PyGObject binding travels inside the binary, so the system Python is irrelevant):
+Your data lives in `~/.local/share/CoreFrame/` and survives updates and removal. Start on
+boot writes `~/.config/autostart/coreframe.desktop`.
+
+**Any other distribution:** the window needs the WebKit2GTK runtime and its typelibs (the
+PyGObject binding travels inside the binary, so the system Python is irrelevant):
 
 - Fedora: `sudo dnf install webkit2gtk4.1`
 - Arch: `sudo pacman -S webkit2gtk-4.1`
@@ -99,7 +107,11 @@ Your data lives in `~/.local/share/CoreFrame/` and survives updates and removal.
 Then download **`CoreFrame-Linux`**, `chmod +x CoreFrame-Linux` and run it. It is the same
 binary the `.deb` installs; it just has no menu entry.
 
-`docs/LINUX.md` lists what works where and how to test a build in a virtual machine.
+**In a virtual machine**, enable 3D acceleration (VirtualBox: Settings → Display → *Enable 3D
+Acceleration*; VMware: *Accelerate 3D graphics*). Without it WebKitGTK only repaints the
+regions that change, which shows as a window that is blank until you hover over things.
+`docs/LINUX.md` has the troubleshooting entry, what works where, and how to test a build in a
+VM.
 
 **macOS:** no build yet. The window layer would need a WKWebView host, and nothing here promises it.
 
