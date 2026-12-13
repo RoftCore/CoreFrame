@@ -12,7 +12,7 @@
 
 ## v1.2.13 — Window modes and start-on-boot, done properly on GTK
 
-**Release date:** unreleased — on `development`, no tag yet. Verified in the Debian 13 VM with 3D on.
+**Release date:** 2026-12-13 — verified in the Debian 13 VM with 3D on.
 
 - **Frameless and fullscreen were `maximize()`**, so both filled the screen *with* the title bar and window borders. GTK now gets the real thing: `set_decorated(False)` + maximize for frameless, `fullscreen()` for fullscreen, and restore + decorations + 1280×800 for windowed. The saved mode is applied once the window exists, because GTK ignores the creation-time fullscreen flag.
 - **Start on boot showed off after setting anything.** The Linux reader fed the whole `[Desktop Entry]` file to the path parser, which read `[Desktop` as the executable and answered `off` forever; the menu therefore never moved from OFF and looked unselectable. It now reads the `Exec=` line only. Round trip verified: `on` → `minimized` → `off`, and removing the mode deletes `~/.config/autostart/coreframe.desktop`.
@@ -20,7 +20,7 @@
 
 ## v1.2.12 — The window existed and was never mapped
 
-**Release date:** unreleased — on `development`, no tag yet. Found by driving a real Debian 13 desktop, not a container.
+**Release date:** never released on its own — folded into v1.2.13. Found by driving a real Debian 13 desktop, not a container.
 
 - **On Linux the window is created visible.** `webview.create_window(hidden=True)` plus the reveal (`window.show()` from a worker thread) left the GTK window unmapped: the app logged `loaded event fired` and `reveal: done`, the page connected, and `xwininfo` answered `Map State: IsUnMapped` — a black rectangle on the desktop. Windows keeps the hidden boot (no white flash); Linux shows one dark frame before the page paints and the window is really there.
 - **The `GLib.idle_add` shim probes the signature instead of assuming it.** v1.2.10 called the new order `(priority, callback)` unconditionally; under the bundled PyGObject 3.48 (old order) that registers `0` as the callback and every `show_all` is swallowed. It now tries `(callback, ...)` first and falls back to `(priority, callback, ...)` only on TypeError.
@@ -28,11 +28,11 @@
 
 ## v1.2.11 — The idle_add shim learns both signatures
 
-**Release date:** unreleased — folded into v1.2.12.
+**Release date:** never released on its own — folded into v1.2.13.
 
 ## v1.2.10 — The Linux build gets a floor it can survive
 
-**Release date:** unreleased — on `development`, no tag yet.
+**Release date:** never released on its own — folded into v1.2.13.
 
 - **The build runs inside `ubuntu:24.04`** (`tools/linux_build.sh`) instead of the runner. v1.2.9's binary bundled a `_gi` linked against a libgirepository that Debian 13 does not have (`undefined symbol: gi_repository_dup_default`, added after GLib 2.84), so the package died everywhere but the build host — the same pattern as v1.2.5 (interpreter) and v1.2.8 (glibc 2.43). Building at the oldest supported target makes every symbol exist there and on everything newer.
 - **The `.deb` depends on `libgirepository-1.0-1`, not the 2.0 line**: PyGObject 3.48 links the legacy library, and Debian 13 installs only what the package asks for. That was the last reason v1.2.9 failed after the symbol fix.
