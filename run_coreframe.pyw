@@ -849,8 +849,19 @@ def _engine_snapshot():
         cfg = load_config()
     except Exception:
         cfg = {}
-    saved = 'servo' if cfg.get('engine') == 'servo' else 'webview2'
+    if cfg.get('engine') == 'servo':
+        saved = 'servo'
+    elif cfg.get('engine') == 'webview2':
+        saved = 'webview2'
+    else:
+        saved = _boot.default_engine()
     info = _servo.servo_info()
+    try:
+        from coreframe.host import servo_view as _servo_view
+        info['viewer'] = bool(_servo_view.find_viewer())
+    except Exception:
+        info['viewer'] = False
+    info['default'] = _boot.default_engine()
     info['engine'] = saved
     info['active'] = ACTIVE_ENGINE
     info['shell'] = SERVO_SHELL_ACTIVE

@@ -527,20 +527,31 @@
   // must already be installed (the host reports availability and the pinned URL).
   s._updateEngineHTML = function (info) {
     info = info || {};
-    var cur = info.engine || 'webview2';
-    var servo = info.servo || {};
-    var servoLabel = servo.available
-      ? ('Servo ' + (servo.version || servo.pinned_version || '') + ' (external)')
-      : ('Servo (not installed)');
+    // /api/engine is a flat object (viewer, available, version, default, ...);
+    // accept a nested `servo` too for older callers.
+    var servo = info.servo || info;
+    var def = info['default'] || 'webview2';
+    var cur = info.engine || def;
+    var hasViewer = !!servo.viewer;
+    var servoLabel;
+    if (hasViewer) {
+      servoLabel = 'Servo (visor propio)';
+    } else if (servo.available) {
+      servoLabel = 'Servo ' + (servo.version || servo.pinned_version || '') + ' (servoshell)';
+    } else {
+      servoLabel = 'Servo (no instalado)';
+    }
+    if (def === 'servo') servoLabel += ' (default)';
+    var webLabel = 'WebView2' + (def === 'webview2' ? ' (default)' : '');
     var out = '<div class="ctx-menu-item" data-action="back" style="color:var(--text-muted);font-size:10px"><i data-feather="arrow-left" width="16" height="16"></i>  Back</div>' +
       '<div class="ctx-menu-separator"></div>' +
-      '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  WebView2 (default)</div>' +
+      '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  ' + webLabel + '</div>' +
       '<div class="ctx-menu-item" data-action="engine-servo">' + (cur === 'servo' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="cpu" width="16" height="16"></i>  ' + servoLabel + '</div>';
     if (info.restart_required) {
       out += '<div class="ctx-menu-footer">Restart CoreFrame to apply</div>';
     }
-    if (!servo.available) {
-      out += '<div class="ctx-menu-item" data-action="engine-help" style="color:var(--text-muted);font-size:10px;line-height:1.35">Servo is optional: ' + (servo.pinned_url || '') + '</div>';
+    if (!hasViewer && !servo.available) {
+      out += '<div class="ctx-menu-item" data-action="engine-help" style="color:var(--text-muted);font-size:10px;line-height:1.35">Servo no disponible: ' + (servo.pinned_url || '') + '</div>';
     }
     return out;
   };
