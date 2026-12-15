@@ -658,6 +658,14 @@ cfReleaseActive('mi_ext');
 ```
 
 Omit `ttlMs` (or use the context menu's **Keep active**) for a pin that lasts until released or CoreFrame exits. The host API is `POST /api/extensions/<id>/active` with `{"ttl": 600, "reason": "..."}` or `{"pinned": true|false}`; `GET` returns `{active, pinned, expires_in, reason}` and `DELETE` releases. Leases are runtime-only: they do not survive closing CoreFrame, and closing CoreFrame parks surviving service children rather than leaving them running.
+**`cfSceneLease(extId, key, working, ttlMs, reason)`** is the easy form for extensions whose work starts and stops: it holds the lease while `working` is true, renews it at a third of `ttlMs`, combines several work sources (`key`: `audio`, `download`, `sync`...) under one extension lease, and releases it when the last one ends. Call it from the same poll loop that already reports the job state:
+
+```javascript
+cfSceneLease('spotzero', 'audio', isPlaying, 600000, 'playing');
+cfSceneLease('spotzero', 'bulk', jobRunning, 600000, 'download');
+```
+
+If the extension dies without releasing, the TTL expires on its own. A background service that must keep working no matter which scene is open (Syncthing, the DSH server) is better served by `"scene_freeze": false` in the manifest: it never parks on a scene change, and it is still parked when CoreFrame closes.
 
 ### Result Panel (Modal)
 
