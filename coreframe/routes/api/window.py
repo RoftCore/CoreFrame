@@ -16,6 +16,19 @@ def register_window_routes(app, socketio):
     def api_window_renderer():
         return jsonify(leases.snapshot())
 
+    @app.route('/api/window/metrics', methods=['POST'])
+    def api_window_metrics():
+        """The page reports its viewport: the shell measures servoshell's chrome."""
+        from coreframe.host import servo_shell
+        data = request.get_json(silent=True) or {}
+        servo_shell.PAGE_METRICS.clear()
+        servo_shell.PAGE_METRICS.update({
+            'innerHeight': data.get('innerHeight'),
+            'innerWidth': data.get('innerWidth'),
+            'dpr': data.get('dpr') or 1,
+        })
+        return jsonify({'ok': True})
+
     @app.route('/api/window/minimize', methods=['POST'])
     def api_window_minimize():
         """Minimize the window; the shim calls this when there is no pywebview."""

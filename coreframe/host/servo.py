@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -93,6 +94,57 @@ def version_of(servo_path):
 
 
 _VERSION_CACHE = {}
+
+
+def spawn(servo_path, url, mode='windowed', width=1280, height=800):
+    """Start servoshell for the shell window. Returns the Popen or None."""
+    try:
+        return subprocess.Popen(
+            launch_args(servo_path, url, mode, width, height),
+            cwd=os.path.dirname(servo_path),
+        )
+    except Exception:
+        return None
+
+
+def wait_for_window(pid, timeout=20.0):
+    """HWND of the visible servoshell window for pid, or None.
+
+    The first visible window is often an untitled helper, so the window with a
+    real title (the page title) is the one adopted; "Servo" is the initial
+    window title before the page sets its own.
+    """
+    if os.name != 'nt' or not pid:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.EnumWindows.restype = wintypes.BOOL
+    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    found = []
+
+    def cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        p = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value == int(pid):
+            n = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value and buf.value != 'Servo':
+                found.append(hwnd)
+        return True
+
+    proc = EnumProc(cb)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        found.clear()
+        user32.EnumWindows(proc, 0)
+        if found:
+            return found[0]
+        time.sleep(0.25)
+    return None
 
 
 def servo_info(servo_path=None):
