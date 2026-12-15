@@ -109,6 +109,32 @@ function cfReleaseActive(extId) {
   });
 }
 
+// Convenience for extensions: hold a scene lease while any of their work keys is
+// active and release it when the last one ends. extId: the extension id; key: a
+// name for the work source (audio, download, sync...). Safe to call from a poll
+// loop: the lease is renewed at a third of the TTL, and an extension that dies
+// without releasing simply lets the TTL expire.
+const _cfWorkLeases = {};
+function cfSceneLease(extId, key, working, ttlMs, reason) {
+  if (typeof cfKeepActive !== "function" || !extId) return;
+  const st = _cfWorkLeases[extId] || (_cfWorkLeases[extId] = { keys: {}, at: 0 });
+  const k = key || 'default';
+  if (working) st.keys[k] = true;
+  else delete st.keys[k];
+  const any = Object.keys(st.keys).length > 0;
+  const ttl = ttlMs || 120000;
+  const now = Date.now();
+  if (any) {
+    if (st.at && now - st.at < ttl / 3) return;
+    st.at = now;
+    return cfKeepActive(extId, ttl, reason || 'working');
+  }
+  if (st.at) {
+    st.at = 0;
+    return cfReleaseActive(extId);
+  }
+}
+
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
