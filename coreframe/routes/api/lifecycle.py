@@ -70,5 +70,11 @@ def register_lifecycle_routes(app, socketio):
         _exts.pop(ext_id, None)
         return jsonify({'ok': True, 'unloaded': True})
 
-    # ── Existing routes ────────────────────────────────────────────
+    @app.route('/api/extensions/<ext_id>/wake', methods=['POST'])
+    def api_extensions_wake(ext_id):
+        """Resume a frozen extension until the active scene changes again."""
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.wake(ext_id)
+        return jsonify({'ok': True})
 
+    # ── Existing routes ────────────────────────────────────────────

@@ -21,7 +21,8 @@ from coreframe.extensions.runtime import (
     _pending_scan_cache, _load_gate, LOAD_START_TIMEOUT, _ext_isolation,
 )
 from coreframe.extensions.polls import (
-    widget_visible_anywhere, poller_running, resume_hidden_polls, pollers_status,
+    widget_visible_in_active_scene, poller_running, resume_hidden_polls,
+    pollers_status,
     stop_all_polls, start_polling as _start_polling,
     supervisor_loop as _poll_supervisor_loop,
 )
@@ -209,6 +210,11 @@ def _load_extension_core(ext_id: str, ext_path: str) -> tuple[bool, str]:
 def load_extensions():
     """NON-BLOCKING: Starts async loading of all extensions."""
     log.info("load_extensions: Starting async load (EXTENSIONS_DIR=%s)", EXTENSIONS_DIR)
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.recover()
+    except Exception as exc:
+        log.debug("Scene freeze recovery skipped: %s", exc)
     _ext_isolation.start_monitor()
     # One supervisor: visibility changes reach the backend through no endpoint.
     if not any(t.name == 'poll-supervisor' for t in threading.enumerate()):

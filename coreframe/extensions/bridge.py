@@ -127,6 +127,7 @@ class SubprocessBridge:
         self._started = True
         self._start_time = time.monotonic()
         log.info("[Bridge] Started %s process for %s (pid=%d)", self.language, self.ext_id, self._proc.pid)
+        self._scene_register(self._proc.pid)
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name=f'bridge-{self.ext_id}')
         self._reader.start()
 
@@ -138,6 +139,7 @@ class SubprocessBridge:
         if self.language not in ('python', 'py'):
             self._hb_thread = threading.Thread(target=self._heartbeat_sender, daemon=True, name=f'bridge-hb-{self.ext_id}')
             self._hb_thread.start()
+        self._scene_ready()
 
     def _wait_for_ready(self, timeout=30):
         """Wait for the child's ready line, failing fast if it died meanwhile."""
@@ -252,6 +254,12 @@ class SubprocessBridge:
                 break
             try:
                 with self._lock:
+                    try:
+                        from coreframe.extensions.scene_freeze import scene_freeze
+                        if scene_freeze.is_frozen(self.ext_id):
+                            continue
+                    except Exception:
+                        pass
                     self._proc.stdin.write(_json_dumps({'method': 'heartbeat'}) + '\n')
                     self._proc.stdin.flush()
             except Exception:
@@ -293,6 +301,13 @@ class SubprocessBridge:
     def _call(self, method, params=None):
         if not self._proc or self._proc.poll() is not None:
             raise RuntimeError(f"Extension {self.ext_id} process is dead")
+
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            if scene_freeze.is_frozen(self.ext_id):
+                return {'error': 'Extension is suspended while its scene is inactive'}
+        except Exception:
+            pass
 
         # ── Permission check for bridge methods ────────────────────
         if method in _BRIDGE_ESCALATION_METHODS:
@@ -413,11 +428,31 @@ class SubprocessBridge:
         except Exception:
             pass
         # Clean up temp config file
+        if self._proc:
+            try:
+                from coreframe.extensions.scene_freeze import scene_freeze
+                scene_freeze.unregister(self.ext_id, self._proc.pid)
+            except Exception:
+                pass
         if self._config_file and os.path.exists(self._config_file):
             try:
                 os.remove(self._config_file)
             except OSError:
                 pass
+
+    def _scene_register(self, pid):
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            scene_freeze.register(self.ext_id, pid)
+        except Exception as exc:
+            log.debug("Scene freeze could not register %s: %s", self.ext_id, exc)
+
+    def _scene_ready(self):
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            scene_freeze.mark_ready(self.ext_id, self._proc.pid)
+        except Exception as exc:
+            log.debug("Scene freeze could not mark %s ready: %s", self.ext_id, exc)
 
     @staticmethod
     def reap_all_children(timeout=8.0):

@@ -15,26 +15,29 @@ from coreframe.extensions.runtime import (
 )
 
 
-def widget_visible_anywhere(ext_id):
-    """True when the widget is not hidden in at least one scene (single source of truth)."""
+def widget_visible_in_active_scene(ext_id):
+    """True when the widget is visible in the scene the operator is looking at."""
     try:
-        import json as _json
-        from coreframe.config import WIDGET_STATE_PATH
-        if not os.path.exists(WIDGET_STATE_PATH):
+        from coreframe.extensions.scene_freeze import active_visible_ids
+        visible = active_visible_ids(_load_widget_state())
+        if visible is None:
             return True
-        with open(WIDGET_STATE_PATH, encoding='utf-8') as f:
-            ws = _json.load(f)
-        for sc in ws.get('scenes', {}).values():
-            w = (sc.get('widgets') or {}).get(ext_id)
-            if w and not w.get('hidden'):
-                return True
-        return False
+        return ext_id in visible
     except Exception:
         return True
 
 
+def _load_widget_state():
+    import json as _json
+    from coreframe.config import WIDGET_STATE_PATH
+    if not os.path.exists(WIDGET_STATE_PATH):
+        return {}
+    with open(WIDGET_STATE_PATH, encoding='utf-8') as handle:
+        return _json.load(handle)
+
+
 def _exited_while_hidden(ext_id):
-    """True when this poller stopped because its widget was hidden everywhere."""
+    """True when this poller stopped because the active scene hides its widget."""
     return (_poll_exit_reason.get(ext_id) or '').startswith('hidden')
 
 
@@ -77,7 +80,7 @@ def resume_hidden_polls():
             continue
         if poller_running(ext_id):
             continue
-        if not widget_visible_anywhere(ext_id):
+        if not widget_visible_in_active_scene(ext_id):
             continue
         start_polling(ext_id, ext_data)
         resumed.append(ext_id)
@@ -92,6 +95,8 @@ def supervisor_loop():
         time.sleep(2.0)
         try:
             resume_hidden_polls()
+            from coreframe.extensions.scene_freeze import scene_freeze
+            scene_freeze.reconcile()
         except Exception as e:
             log.debug("poll supervisor: %s", e)
 
@@ -119,7 +124,7 @@ def pollers_status():
             'has_values': ext_id in latest_update,
             'seconds_since_emit': round(now - last, 1) if last else None,
             'exit_reason': _poll_exit_reason.get(ext_id),
-            'visible': widget_visible_anywhere(ext_id),
+            'visible': widget_visible_in_active_scene(ext_id),
         }
         entry.update(transport)
         out[ext_id] = entry

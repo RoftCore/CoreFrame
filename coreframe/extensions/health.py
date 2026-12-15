@@ -89,9 +89,17 @@ class ExtensionIsolation:
         if gap >= self.SUSPEND_GAP:
             self._restamp_after_suspend(gap)
             now = time.monotonic()
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            frozen = set(scene_freeze.frozen_extensions())
+        except Exception:
+            frozen = set()
         with self._lock:
             for ext_id, health in list(self.health.items()):
                 if health.status == 'dead':
+                    continue
+                if ext_id in frozen:
+                    health.last_heartbeat = now
                     continue
                 if health.status == 'healthy' and health.last_heartbeat > 0:
                     if now - health.last_heartbeat > self.MAX_HEARTBEAT_AGE:

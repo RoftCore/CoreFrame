@@ -29,6 +29,11 @@ def save_widget_state(data):
         except Exception:
             with open(WIDGET_STATE_PATH, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.reconcile(state=data)
+    except Exception:
+        pass
 
 
 def register_widget_routes(app):

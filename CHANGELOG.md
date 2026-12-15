@@ -10,6 +10,16 @@
   author. GPL keeps the 1.1 line and everything after it free, and section 5(a)
   forces a modified version to state that it was modified.
 
+## v1.2.16 — Leaving a scene suspends its extensions instead of closing them
+
+**Release date:** 2026-12-15 — Windows, verified on the built host.
+
+- **An inactive scene now parks its whole extension tree, with no reopen cost.** Every extension runner is assigned to a Windows Job Object when the bridge starts; job membership follows detached grandchildren even after their launcher exits. When an extension is ready and has no visible widget in the active scene, every process in the job - runner, shell, opencode, Syncthing, the DSH server - is suspended with `NtSuspendProcess`. The working set is released after 15 s. Returning to the scene resumes the same processes.
+- **What stays responsive.** The menu's `wake` route, `/api/scenes/activate` and any widget-state save resume synchronously before the scene draws. While parked, extension actions and bridge calls return `{error, suspended}` instead of hanging, the health monitor re-stamps and skips the extension, and realtime pollers only run for the active scene. A runner is only parked after its ready handshake; a runner that is still starting is never frozen.
+- **Persistent services are adopted, not duplicated.** `DATA_DIR/scene_freeze.json` stores pids, creation times, role and frozen flag. On startup the host resumes roots/children left parked by a crashed run and adopts surviving children into the new runner's job; roots are not adopted. `/api/quit`, `/api/restart`, SIGINT, `atexit` and `webview.start` returning all thaw before exit. A service started by a build before this feature needs its pid seeded once or a restart of that service.
+- **Measured on the built exe (2026-12-15, active scene with DSH):** all 21 extensions loaded, 18 inactive extensions / 23 pids parked (console root + shell/OpenConsole children, opencore + `opencode models`, and 16 more), CPU delta **0.00 s over 2 s**, working set after trim **0-1.6 MB** per parked process; the active DSH server stayed live. 5 new tests cover the policy, a real Windows suspend/resume round trip and detached-grandchild job capture; full suite **53 passed, 1 skipped**.
+- **Limits.** Windows only; processes outside the extension's job (including an already-running global `opencode serve --service`) are untouched. Scene freeze does not consult the renderer's `cfKeepAlive` leases; extensions whose work must continue off-scene declare `"scene_freeze": false`. A long-running off-scene task pauses with the scene, which is the point of the freeze.
+
 ## v1.2.13 — Window modes and start-on-boot, done properly on GTK
 
 **Release date:** 2026-12-13 — verified in the Debian 13 VM with 3D on.

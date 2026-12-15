@@ -84,3 +84,8 @@ def register_debug_routes(app, socketio):
             'cwd': os.getcwd(),
             'loaded_extensions': list(extensions.keys()),
         })
+
+    @app.route('/api/debug/freeze')
+    def api_debug_freeze():
+        from coreframe.extensions.scene_freeze import scene_freeze
+        return jsonify(scene_freeze.snapshot())
