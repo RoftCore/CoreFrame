@@ -46,9 +46,16 @@ What CoreFrame does about it: a **Win32 shell window** (`coreframe/host/servo_sh
   and the page fills the window. The page reports its viewport through
   `POST /api/window/metrics`; the chrome height is `clientHeight - innerHeight*dpr`,
   measured at runtime (58 px default for 0.9.0 at 100%).
-- Focus: on activation the shell attaches its input queue to servoshell's thread
-  and calls `SetFocus(child)`; the first real click inside the page gives the
-  WebView focus, after which keys/IME reach it. `WH_MOUSE_LL` notices that click.
+- Focus: on activation (deferred 150 ms so Windows' own focus assignment settles
+  first) the shell attaches its input queue to servoshell's thread and calls
+  `SetFocus(child)`; the first real click inside the page gives the WebView
+  focus, after which keys, IME, copy and paste reach it. `WH_MOUSE_LL` notices
+  that click; deactivation resets the page-focus flag so keys are swallowed
+  instead of disappearing into the hidden toolbar. On reactivation the shell
+  posts a left click at the page's inert `focusPoint` (the topbar brand, sent
+  with the viewport metrics) so the WebView regains focus without another user
+  click and without touching real controls. `GET /api/window/metrics` returns
+  the last report for diagnostics.
 - Keyboard: `WH_KEYBOARD_LL` swallows every key until the page has been clicked
   (Tab/arrows can never land in the hidden egui toolbar), then blocks the
   shortcuts servoshell would intercept (`Ctrl+T/W/N/Q/L/D`, `Ctrl+1..9`,

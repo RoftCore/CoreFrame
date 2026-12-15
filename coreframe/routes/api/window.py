@@ -16,10 +16,12 @@ def register_window_routes(app, socketio):
     def api_window_renderer():
         return jsonify(leases.snapshot())
 
-    @app.route('/api/window/metrics', methods=['POST'])
+    @app.route('/api/window/metrics', methods=['GET', 'POST'])
     def api_window_metrics():
         """The page reports its viewport: the shell measures servoshell's chrome."""
         from coreframe.host import servo_shell
+        if request.method == 'GET':
+            return jsonify(dict(servo_shell.PAGE_METRICS))
         data = request.get_json(silent=True) or {}
         servo_shell.PAGE_METRICS.clear()
         servo_shell.PAGE_METRICS.update({
