@@ -118,11 +118,14 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
   is not wired to a screen reader.
 
 ## JS bridge
-CoreFrame's page uses `window.pywebview.api` for three calls only: `focus_window`,
-`minimize_window`, `set_window_mode`. `static/js/utils.js` defines the same object
-over HTTP (`/api/window/focus`, `/api/window/minimize`, `/api/window/mode`) when
-`window.pywebview` is absent (Servo). Extensions never see the engine: they use
-`fetch`/WebSocket against the local host.
+Window operations are engine-agnostic: the page calls `cfFocusWindow()`,
+`cfMinimizeWindow()` and `cfSetWindowMode(mode)` (`static/js/utils.js`), which
+POST to `/api/window/focus`, `/api/window/minimize`, `/api/window/mode`. The host
+maps them to the native window: pywebview in WebView2/Linux mode, `ViewerWindow`
+for cfview, the Win32 shell for servoshell. The page never calls an engine's JS
+bridge; a pywebview-shaped `window.pywebview` shim backed by the same HTTP calls
+stays defined for extension UIs that probe it. Extensions never see the engine:
+they use `fetch`/WebSocket against the local host.
 
 ## One code, two engines
 
