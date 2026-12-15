@@ -75,9 +75,10 @@ What CoreFrame does about it: a **Win32 shell window** (`coreframe/host/servo_sh
 
 Long-term option A is upstream: a `--hide-chrome` / `--app` flag in servoshell
 that skips the two panels while keeping the native titlebar. `docs/servo-upstream/`
-has the proposed patch and its rationale. Until that exists, a true *windowed*
-Servo without chrome would mean maintaining our own shell on the `servo` crate
-(see its `examples/winit_minimal.rs`), which is a separate decision.
+has the proposed patch and its rationale. Until that exists, CoreFrame uses its
+own Win32 shell (above) rather than embedding the `servo` crate; maintaining a
+renderer on `servo` (see its `examples/winit_minimal.rs`) remains a separate
+decision.
 
 ## JS bridge
 
