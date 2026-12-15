@@ -220,54 +220,41 @@ function clockTick() {
 }
 
 // ── Renderer bridge for engines without pywebview (Servo) ─────────────
-// CoreFrame only ever asks pywebview for three window operations. When the
-// renderer is servoshell there is no JS bridge, so the same three calls go to
-// the host over HTTP. WebView2 defines window.pywebview itself and skips this.
+// CoreFrame never calls an engine's JS bridge for window operations: focus,
+// minimize and windowed/frameless/fullscreen always go to the host over HTTP.
+// The host maps them to the native window whatever renders the UI (pywebview on
+// WebView2/Linux, cfview or the servoshell shell for Servo).
+function cfFocusWindow() {
+  return apiFetch('/api/window/focus', { method: 'POST' }).catch(function () { return null; });
+}
+function cfMinimizeWindow() {
+  return apiFetch('/api/window/minimize', { method: 'POST' }).catch(function () { return null; });
+}
+function cfSetWindowMode(mode) {
+  return apiFetch('/api/window/mode', {
+    method: 'POST', body: JSON.stringify({ mode: mode })
+  }).then(function (res) {
+    return !!(res && res.ok && res.applied !== false);
+  }).catch(function () { return null; });
+}
+// Extensions may still probe a pywebview-shaped bridge; keep one backed by the
+// HTTP API so the same three calls work on every engine.
 if (!window.pywebview && typeof apiFetch === 'function') {
   window.pywebview = {
     api: {
-      focus_window: function () {
-        return apiFetch('/api/window/focus', { method: 'POST' }).catch(function () { return null; });
-      },
-      minimize_window: function () {
-        return apiFetch('/api/window/minimize', { method: 'POST' }).catch(function () { return null; });
-      },
+      focus_window: cfFocusWindow,
+      minimize_window: cfMinimizeWindow,
       set_window_mode: function (mode) {
-        // With the Win32 shell (window.__cfShell) the mode belongs to the host
-        // window: fullscreen/frameless/windowed go to /api/window/mode like in
-        // WebView2. The Fullscreen API trick below is only for a standalone
-        // servoshell, where the chrome hides only while the DOCUMENT is in
-        // fullscreen (servoshell 0.9.x, is_fullscreen_from_document).
-        if (window.__cfEngine === 'servo' && !window.__cfShell) {
-          var root = document.documentElement;
-          if (mode === 'windowed') {
-            if (document.fullscreenElement && document.exitFullscreen) {
-              document.exitFullscreen().catch(function () {});
-            }
-            return Promise.resolve(true);
-          }
-          if (!document.fullscreenElement && root.requestFullscreen) {
-            return root.requestFullscreen().then(function () { return true; })
-              .catch(function () { return false; });
-          }
-          return Promise.resolve(!!document.fullscreenElement);
-        }
-        return apiFetch('/api/window/mode', {
-          method: 'POST', body: JSON.stringify({ mode: mode })
-        }).then(function (res) {
-          return !!(res && res.ok && res.applied !== false);
-        }).catch(function () { return false; });
+        return cfSetWindowMode(mode).then(function (applied) { return applied === true; });
       }
     }
   };
 }
 
-// Servo: the engine is known once /api/engine answers.
-// - With the Win32 shell (info.shell) the chrome is clipped by the host window:
-//   the page only reports its viewport so the shell can measure the chrome.
-// - Without it (standalone servoshell) the only way to hide the chrome is
-//   document fullscreen, which needs a user gesture: the first pointer down
-//   anywhere in the page asks for it. WebView2 skips this block entirely.
+// Servo: the engine is known once /api/engine answers. The page reports its
+// viewport (and an inert focus point) so the legacy servoshell shell can
+// measure and clip its chrome; with cfview the report is harmless. The frontend
+// never asks for document fullscreen.
 if (window.__cfEngine === undefined) {
   apiFetch('/api/engine').then(function (info) {
     if (!info || info.active !== 'servo') return;
@@ -293,21 +280,7 @@ if (window.__cfEngine === undefined) {
         })
       }).catch(function () {});
     }
-    if (info.shell) {
-      window.__cfShell = true;
-      reportMetrics();
-      window.addEventListener('resize', function () { setTimeout(reportMetrics, 60); });
-      return;
-    }
-    function servoDuck() {
-      if (document.fullscreenElement) return;
-      var root = document.documentElement;
-      if (!root.requestFullscreen) return;
-      try {
-        var p = root.requestFullscreen();
-        if (p && p.catch) p.catch(function () {});
-      } catch (e) {}
-    }
-    document.addEventListener('pointerdown', servoDuck, true);
+    reportMetrics();
+    window.addEventListener('resize', function () { setTimeout(reportMetrics, 60); });
   }).catch(function () {});
 }

@@ -717,23 +717,18 @@
 
   s.setWindowMode = function (mode) {
     if (typeof currentWindowMode === 'undefined') { currentWindowMode = 'windowed'; }
-    if (window.pywebview) {
-      pywebview.api.set_window_mode(mode).then(function (applied) {
-        currentWindowMode = mode;
-        if (typeof updateUrlMode === 'function') updateUrlMode(mode);
-        if (!applied && mode !== 'fullscreen') {
-          s.showToast('Restart CoreFrame to apply');
-        }
-      }).catch(function (err) {
-        console.warn('set_window_mode failed:', err);
+    cfSetWindowMode(mode).then(function (applied) {
+      if (applied === null) {
         if (typeof applyWindowModeFallback !== 'undefined') applyWindowModeFallback(mode);
         currentWindowMode = mode;
         if (typeof updateUrlMode === 'function') updateUrlMode(mode);
-      });
-    } else {
-      if (typeof applyWindowModeFallback !== 'undefined') applyWindowModeFallback(mode);
+        return;
+      }
       currentWindowMode = mode;
       if (typeof updateUrlMode === 'function') updateUrlMode(mode);
-    }
+      if (!applied && mode !== 'fullscreen') {
+        s.showToast('Restart CoreFrame to apply');
+      }
+    });
   };
 })();

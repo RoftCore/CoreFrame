@@ -293,7 +293,7 @@ function initWebSocket() {
   });
 
   socket.on('focus_window', () => {
-    if (window.pywebview) pywebview.api.focus_window().catch(() => {});
+    if (typeof cfFocusWindow === 'function') cfFocusWindow();
     window.focus();
     document.body.focus();
   });

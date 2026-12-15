@@ -29,31 +29,25 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'F11') {
     e.preventDefault();
     const next = currentWindowMode === 'fullscreen' ? 'windowed' : 'fullscreen';
-    if (window.pywebview) {
-      pywebview.api.set_window_mode(next).then(function(applied) {
-        currentWindowMode = next;
-        updateUrlMode(next);
-        if (!applied && next !== 'fullscreen') showToast('Restart CoreFrame to apply');
-      }).catch(function(err) {
-        console.warn('set_window_mode pywebview failed:', err);
+    cfSetWindowMode(next).then(function(applied) {
+      if (applied === null) {
+        // No host (page opened outside CoreFrame): fall back to the browser.
         applyWindowModeFallback(next);
         currentWindowMode = next;
         updateUrlMode(next);
-      });
-    } else {
-      applyWindowModeFallback(next);
+        return;
+      }
       currentWindowMode = next;
       updateUrlMode(next);
-    }
+      if (!applied && next !== 'fullscreen') showToast('Restart CoreFrame to apply');
+    });
   }
 });
 
 // ── Minimize window ───────────────────────────────────────────────
 
 document.getElementById('btn-minimize').addEventListener('click', function () {
-  if (window.pywebview) {
-    pywebview.api.minimize_window().catch(function(err) { console.warn('minimize_window failed:', err); });
-  }
+  cfMinimizeWindow();
 });
 
 // ── Settings button (placeholder) ─────────────────────────────────
