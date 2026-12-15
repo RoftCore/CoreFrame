@@ -44,9 +44,12 @@ def viewer_candidates(env=None):
         out.append(override)
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
     meipass = getattr(sys, '_MEIPASS', '')
-    for base in (here, meipass):
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else ''
+    for base in (here, exe_dir, meipass):
         if base:
             out.append(os.path.join(base, 'cfview.exe'))
+            # PyInstaller 6 onedir layout: binaries live in _internal/.
+            out.append(os.path.join(base, '_internal', 'cfview.exe'))
             out.append(os.path.join(base, 'viewer', 'cfview.exe'))
     out.append(os.path.join(os.getcwd(), 'viewer', 'target', 'release', 'cfview.exe'))
     out.append(os.path.join(os.getcwd(), 'viewer', 'cfview.exe'))

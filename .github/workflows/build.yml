@@ -116,9 +116,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $f = 'dist/host/cfview.exe'
-          if (-not (Test-Path $f)) { throw "dist/host/cfview.exe missing: the spec did not pick the viewer up" }
-          "host bundle carries cfview.exe: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
+          # PyInstaller 6 onedir puts binaries under _internal/, datas too.
+          $f = @('dist/host/cfview.exe', 'dist/host/_internal/cfview.exe') |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $f) { throw "cfview.exe missing from dist/host (root or _internal): the spec did not pick the viewer up" }
+          "host bundle carries $f`: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
 
       # One distributable .exe: the stub embeds host.zip and deploys it once under
       # Documents\CoreFrame\bin\host. Onedir host + stub is what removes the ~6.5 s
