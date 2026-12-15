@@ -37,3 +37,9 @@ def test_chrome_height_from_page_viewport():
     assert shell.chrome_height(600, 600, 1.0) == 0
     assert shell.chrome_height(658, None) == shell.DEFAULT_CHROME
     assert shell.chrome_height(658, 600, 0) == shell.DEFAULT_CHROME
+
+
+def test_chrome_height_scaled_display():
+    # 125% scaling: the page reports CSS pixels, the window is in physical ones.
+    assert shell.chrome_height(822, 600, 1.25) == 72
+    assert shell.chrome_height(750 + 58, 600, 1.25) == 58
