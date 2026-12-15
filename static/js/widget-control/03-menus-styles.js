@@ -22,6 +22,7 @@
       '<div class="ctx-menu-item" data-action="hide"><i data-feather="trash-2" width="16" height="16"></i>  Hide widget</div>' +
       '<div class="ctx-menu-item" data-action="edit"><i data-feather="edit" width="16" height="16"></i>  Edit widget</div>' +
       '<div class="ctx-menu-item" data-action="style" id="ctx-style-btn" style="display:none"><i data-feather="layers" width="16" height="16"></i> Change Style</div>' +
+      '<div class="ctx-menu-item" data-action="active" id="ctx-active-btn" style="display:none"><i data-feather="activity" width="16" height="16"></i>  Keep active</div>' +
       '<div class="ctx-menu-separator"></div>' +
       '<div class="ctx-menu-item" data-action="show" id="ctx-show-btn" style="display:none"><i data-feather="eye" width="16" height="16"></i>  Show hidden widgets...</div>' +
       '<div class="ctx-menu-item" data-action="install" id="ctx-install-btn" style="display:none"><i data-feather="download" width="16" height="16"></i>  Install extension...</div>';
@@ -39,6 +40,23 @@
         if (btn) btn.click();
       } else if (action === 'style') {
         s.showStylePicker(target);
+      } else if (action === 'active' && target) {
+        var activeExt = target.dataset.extId;
+        var want = item.dataset.active !== '1';
+        if (typeof apiFetch === 'function') {
+          apiFetch('/api/extensions/' + encodeURIComponent(activeExt) + '/active', {
+            method: 'POST', body: JSON.stringify({ pinned: want, reason: 'keep active' })
+          }).then(function (res) {
+            if (res && res.error) {
+              if (s.showToast) s.showToast('Error: ' + res.error);
+              return;
+            }
+            if (s.showToast) {
+              s.showToast(want ? 'Kept active until CoreFrame closes'
+                               : 'Can freeze again when its scene is inactive');
+            }
+          }).catch(function () {});
+        }
       } else if (target) {
         if (action === 'hide') s.hideWidget(target);
         else if (action === 'edit') s.enterEditMode();
@@ -84,6 +102,25 @@
       headerEl.style.display = 'flex';
     }
 
+    var activeBtn = document.getElementById('ctx-active-btn');
+    if (activeBtn) {
+      activeBtn.style.display = extId ? 'flex' : 'none';
+      activeBtn.dataset.active = '0';
+      activeBtn.innerHTML = '<i data-feather="activity" width="16" height="16"></i>  Keep active';
+      if (extId && typeof apiFetch === 'function') {
+        apiFetch('/api/extensions/' + encodeURIComponent(extId) + '/active').then(function (st) {
+          if (!menu.classList.contains('visible')) return;
+          var tgt = document.querySelector('.ctx-target');
+          if (!tgt || tgt.dataset.extId !== extId) return;
+          var on = !!(st && st.active);
+          activeBtn.dataset.active = on ? '1' : '0';
+          activeBtn.innerHTML = '<i data-feather="' + (on ? 'pause-circle' : 'activity') +
+            '" width="16" height="16"></i>  ' + (on ? 'Stop keeping active' : 'Keep active');
+          if (typeof feather !== 'undefined') feather.replace();
+        }).catch(function () {});
+      }
+    }
+
     var extData = window.extensionsData && window.extensionsData[widget.dataset.extId];
     var hasStyles = false;
     if (extData && extData.widgets) {
@@ -98,7 +135,7 @@
     document.getElementById('ctx-style-btn').style.display = hasStyles ? 'flex' : 'none';
 
     menu.style.left = Math.min(e.clientX, window.innerWidth - 200) + 'px';
-    menu.style.top = Math.min(e.clientY, window.innerHeight - 160) + 'px';
+    menu.style.top = Math.min(e.clientY, window.innerHeight - 220) + 'px';
     menu.classList.add('visible');
     if (typeof feather !== 'undefined') feather.replace();
   };
@@ -109,7 +146,7 @@
     s.closeCtxMenu();
     document.querySelectorAll('.ctx-target').forEach(function (el) { return el.classList.remove('ctx-target'); });
     const menu = getOrCreateCtxMenu();
-    menu.querySelectorAll('[data-action="hide"],[data-action="edit"],[data-action="style"]').forEach(function (el) { return el.style.display = 'none'; });
+    menu.querySelectorAll('[data-action="hide"],[data-action="edit"],[data-action="style"],[data-action="active"]').forEach(function (el) { return el.style.display = 'none'; });
     menu.querySelector('.ctx-menu-separator').style.display = 'none';
     document.getElementById('ctx-show-btn').style.display = hasHidden ? 'flex' : 'none';
     document.getElementById('ctx-install-btn').style.display = hasHidden ? 'none' : 'flex';

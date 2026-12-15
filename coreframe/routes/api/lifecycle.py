@@ -77,4 +77,28 @@ def register_lifecycle_routes(app, socketio):
         scene_freeze.wake(ext_id)
         return jsonify({'ok': True})
 
+    @app.route('/api/extensions/<ext_id>/active', methods=['GET', 'POST', 'DELETE'])
+    def api_extensions_active(ext_id):
+        """Keep an extension running in other scenes; ttl leases expire, pinned lasts until CoreFrame exits."""
+        from coreframe.extensions.scene_freeze import scene_freeze
+        if request.method == 'GET':
+            return jsonify(scene_freeze.active_state(ext_id))
+        if request.method == 'DELETE':
+            state = scene_freeze.release_active(ext_id)
+            scene_freeze.reconcile()
+            return jsonify(state)
+        data = request.get_json(silent=True) or {}
+        if 'ttl' in data:
+            state = scene_freeze.claim_active(
+                ext_id, ttl=data.get('ttl'), reason=data.get('reason', ''))
+        elif 'pinned' in data or 'active' in data:
+            wanted = data.get('pinned', data.get('active'))
+            state = scene_freeze.claim_active(
+                ext_id, pinned=bool(wanted), reason=data.get('reason', ''))
+        else:
+            return jsonify({'error': 'Expected ttl, active or pinned'}), 400
+        if not state.get('active'):
+            scene_freeze.reconcile()
+        return jsonify(state)
+
     # ── Existing routes ────────────────────────────────────────────

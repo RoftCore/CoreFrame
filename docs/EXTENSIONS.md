@@ -647,6 +647,18 @@ cfReleaseKeepAlive('mi_ext:export');
 
 `GET /api/window/renderer` reports `{state, why, leases, audio, suspended}` for debugging, where `state` is `awake`, `pending`, `live` or `asleep`.
 
+### cfKeepActive(extId, ttlMs, reason) / cfReleaseActive(extId)
+
+On Windows, CoreFrame also parks the whole process tree of an extension when none of its widgets is visible in the active scene (see the `scene_freeze` manifest field). An extension that is doing real work while its scene is inactive - a running job, a stream, a tool that must finish - holds a scene lease so the tree is not parked:
+
+```javascript
+cfKeepActive('mi_ext', 600000, 'exporting');   // 10 min lease
+// ... work happening ...
+cfReleaseActive('mi_ext');
+```
+
+Omit `ttlMs` (or use the context menu's **Keep active**) for a pin that lasts until released or CoreFrame exits. The host API is `POST /api/extensions/<id>/active` with `{"ttl": 600, "reason": "..."}` or `{"pinned": true|false}`; `GET` returns `{active, pinned, expires_in, reason}` and `DELETE` releases. Leases are runtime-only: they do not survive closing CoreFrame, and closing CoreFrame parks surviving service children rather than leaving them running.
+
 ### Result Panel (Modal)
 
 The built-in overlay modal. Open it by adding the `open` class to `#result-panel` and `#overlay`.
