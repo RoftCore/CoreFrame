@@ -28,13 +28,31 @@ swapped in place.
 - Launch line: `servoshell.exe --enable-experimental-web-platform-features --window-size=1280x800 <url>`
   and `--no-native-titlebar` when the saved window mode is frameless.
 
-### Known limitation (0.9.0)
+### Known limitation (0.9.0): the browser chrome
 
-`servoshell` is a browser shell: it always shows its own tab strip and URL bar.
-`--no-native-titlebar` removes the OS titlebar but not that chrome, and there is
-no CLI flag to hide it. A dashboard window therefore looks like a browser tab.
-Options when this becomes blocking: accept it, build a slim shell around the
-`servo` crate, or patch servoshell. Do not fork Servo permanently.
+`servoshell` draws its tab strip and URL bar as egui panels, and 0.9.0 only
+skips them when the **document** is in fullscreen (`gui.rs`:
+`if !headed_window.is_fullscreen_from_document()`). There is no CLI flag or
+preference for "windowed, no chrome"; `--no-native-titlebar` only removes the
+OS titlebar. `requestFullscreen()` needs a user gesture (verified: it fails on
+load with "Fullscreen request failed").
+
+What CoreFrame does about it (short-term, verified in the real dashboard):
+
+- **Servo = app mode.** Once `/api/engine` answers `active: "servo"`, the page
+  requests fullscreen on the next pointer down anywhere. The chrome disappears
+  and the dashboard fills the monitor. Esc exits fullscreen (the chrome comes
+  back); the next click hides it again. In Servo, `fullscreen` and `frameless`
+  map to the Fullscreen API and `windowed` exits it.
+- Resizing or restyling the servoshell window after entering fullscreen with
+  Win32 does not keep the chrome hidden: the document leaves fullscreen and the
+  chrome returns (tested 15/12/2026).
+
+Long-term option A is upstream: a `--hide-chrome` / `--app` flag in servoshell
+that skips the two panels while keeping the native titlebar. `docs/servo-upstream/`
+has the proposed patch and its rationale. Until that exists, a true *windowed*
+Servo without chrome would mean maintaining our own shell on the `servo` crate
+(see its `examples/winit_minimal.rs`), which is a separate decision.
 
 ## JS bridge
 
