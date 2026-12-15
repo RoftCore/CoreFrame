@@ -6,6 +6,14 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# A new push to the same branch cancels the previous build: compiling Servo
+# takes tens of minutes, and queued superseded runs only waste runner time.
+# Tags and main are never cancelled by this group (different ref, and main
+# builds are release candidates).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     strategy:
