@@ -80,8 +80,36 @@ own Win32 shell (above) rather than embedding the `servo` crate; maintaining a
 renderer on `servo` (see its `examples/winit_minimal.rs`) remains a separate
 decision.
 
-## JS bridge
+## CoreFrame viewer (cfview)
 
+CoreFrame ships its own minimal Servo embedder, `cfview.exe` (`viewer/`, Rust,
+`servo` 0.9.0 crate + winit + `WindowRenderingContext`): one window, one
+WebView, no tabs, no URL bar, no egui. It is the path that removes the
+WebView2 dependency; with `engine=servo` the launcher tries it first:
+
+    cfview -> legacy servoshell shell (servo_shell.py) -> WebView2
+
+- `coreframe/host/servo_view.py` finds `cfview.exe` (COREFRAME_VIEWER_PATH,
+  next to the host / _MEIPASS, `viewer/target/release` in a source checkout),
+  spawns it with the dashboard URL and controls its top-level window (focus,
+  minimize, windowed/frameless/fullscreen, icon). With cfview and with the
+  shell, `/api/engine` reports `shell: true`, so the page drives the window
+  through `/api/window/mode` (F11 included) instead of the Fullscreen API.
+- Closing the viewer window exits CoreFrame; `/api/quit` closes the viewer and
+  then exits.
+- Input: mouse (move/buttons), wheel, keyboard (servoshell's winit ->
+  keyboard-types mapping in `viewer/src/keyutils.rs`), IME composition and
+  focus, all forwarded through `WebView::notify_input_event`/`set_focused`.
+- Packaging: Windows CI builds `viewer/` with Rust stable + NASM and the
+  PyInstaller spec ships `cfview.exe` next to the host (inside the single-exe
+  launcher's host.zip). Builds without the viewer fall back through the ladder.
+- Build notes live in `viewer/README.md` (NASM; AWS_LC_SYS_CMAKE_BUILDER=0 on
+  older VS toolsets; the stl_shim for the prebuilt SpiderMonkey).
+- Known limits: WGL context (no `no-wgl`/ANGLE yet); cursor icon changes are
+  not forwarded; IME composition forwarding exists but has not been exercised
+  with a real IME; accessibility (accesskit) is not wired to a screen reader.
+
+## JS bridge
 CoreFrame's page uses `window.pywebview.api` for three calls only: `focus_window`,
 `minimize_window`, `set_window_mode`. `static/js/utils.js` defines the same object
 over HTTP (`/api/window/focus`, `/api/window/minimize`, `/api/window/mode`) when

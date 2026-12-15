@@ -63,6 +63,34 @@ jobs:
         shell: pwsh
         run: python tools/build_runner.py
 
+      # CoreFrame's own Servo renderer (viewer/, cfview.exe): the no-WebView2
+      # engine. NASM is needed by aws-lc-sys; the cc builder avoids the VS
+      # generator lookup that fails on some VS installs. The target dir is
+      # cached so only viewer/ changes rebuild.
+      - name: Install Rust (Windows)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Cache viewer target (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: viewer/target
+          key: ${{ runner.os }}-cfview-${{ hashFiles('viewer/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cfview-
+      - name: Build viewer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AWS_LC_SYS_CMAKE_BUILDER: '0'
+        run: cargo build --release --manifest-path viewer/Cargo.toml
+
       - name: Build host tree (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
