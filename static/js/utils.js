@@ -233,6 +233,25 @@ if (!window.pywebview && typeof apiFetch === 'function') {
         return apiFetch('/api/window/minimize', { method: 'POST' }).catch(function () { return null; });
       },
       set_window_mode: function (mode) {
+        // Servo hides its own toolbar/tabs only while the DOCUMENT is in
+        // fullscreen (servoshell 0.9.x, is_fullscreen_from_document). A window
+        // with its browser chrome does not exist yet, so fullscreen and
+        // frameless map to the Fullscreen API; windowed leaves it, which brings
+        // the chrome back.
+        if (window.__cfEngine === 'servo') {
+          var root = document.documentElement;
+          if (mode === 'windowed') {
+            if (document.fullscreenElement && document.exitFullscreen) {
+              document.exitFullscreen().catch(function () {});
+            }
+            return Promise.resolve(true);
+          }
+          if (!document.fullscreenElement && root.requestFullscreen) {
+            return root.requestFullscreen().then(function () { return true; })
+              .catch(function () { return false; });
+          }
+          return Promise.resolve(!!document.fullscreenElement);
+        }
         return apiFetch('/api/window/mode', {
           method: 'POST', body: JSON.stringify({ mode: mode })
         }).then(function (res) {
@@ -241,4 +260,25 @@ if (!window.pywebview && typeof apiFetch === 'function') {
       }
     }
   };
+}
+
+// Servo app mode: the engine is known once /api/engine answers. The chrome only
+// disappears in document fullscreen, which needs a user gesture, so the first
+// pointer down anywhere in the page asks for it. After Esc the chrome is back
+// and the next click hides it again. WebView2 skips this block entirely.
+if (window.__cfEngine === undefined) {
+  apiFetch('/api/engine').then(function (info) {
+    if (!info || info.active !== 'servo') return;
+    window.__cfEngine = 'servo';
+    function servoDuck() {
+      if (document.fullscreenElement) return;
+      var root = document.documentElement;
+      if (!root.requestFullscreen) return;
+      try {
+        var p = root.requestFullscreen();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
+    }
+    document.addEventListener('pointerdown', servoDuck, true);
+  }).catch(function () {});
 }
