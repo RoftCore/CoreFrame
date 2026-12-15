@@ -26,6 +26,7 @@ def register_window_routes(app, socketio):
             'innerHeight': data.get('innerHeight'),
             'innerWidth': data.get('innerWidth'),
             'dpr': data.get('dpr') or 1,
+            'focusPoint': data.get('focusPoint') or {'x': 8, 'y': 8},
         })
         return jsonify({'ok': True})
 
