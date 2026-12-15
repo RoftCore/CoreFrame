@@ -877,6 +877,22 @@ def _engine_save(engine):
     return cfg['engine']
 
 
+def _servo_exit(code=0):
+    """Stop extensions before the host exits through a Servo path.
+
+    The WebView2 path reaches stop_extensions_and_park() in the finally around
+    webview.start(); cfview and the servoshell shell exit from here, so they
+    must do the same or the runner children survive as orphans (a scene-frozen
+    extension that owns a low-level input hook would then stall the mouse).
+    """
+    try:
+        import coreframe.app as _app_mod
+        _app_mod.stop_extensions_and_park()
+    except Exception as e:
+        _trace(f'servo: extension cleanup failed: {e}')
+    os._exit(code)
+
+
 def _run_viewer_ui(viewer_path):
     """Open the dashboard in CoreFrame's own Servo viewer (cfview); blocks.
 
@@ -925,7 +941,7 @@ def _run_viewer_ui(viewer_path):
                 proc.terminate()
             except Exception:
                 pass
-        os._exit(0)
+        _servo_exit(0)
 
     _app_mod._shutdown_callback = _quit
     SERVO_SHELL_ACTIVE = True   # host owns the window: page uses /api/window/mode
@@ -935,7 +951,7 @@ def _run_viewer_ui(viewer_path):
         _trace(f'servo viewer wait error: {e}')
         rc = -1
     _trace(f'servo: viewer exited rc={rc}')
-    os._exit(0)
+    _servo_exit(0)
 
 
 def _run_servo_ui(servo_path):
@@ -974,7 +990,7 @@ def _run_servo_ui(servo_path):
         _trace('servo: shell could not start; falling back to WebView2')
         return False
     _trace('servo: shell closed')
-    os._exit(0)
+    _servo_exit(0)
 
 
 if USE_SERVO:

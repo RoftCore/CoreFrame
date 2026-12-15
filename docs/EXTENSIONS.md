@@ -657,7 +657,8 @@ cfKeepActive('mi_ext', 600000, 'exporting');   // 10 min lease
 cfReleaseActive('mi_ext');
 ```
 
-Omit `ttlMs` (or use the context menu's **Keep active**) for a pin that lasts until released or CoreFrame exits. The host API is `POST /api/extensions/<id>/active` with `{"ttl": 600, "reason": "..."}` or `{"pinned": true|false}`; `GET` returns `{active, pinned, expires_in, reason}` and `DELETE` releases. Leases are runtime-only: they do not survive closing CoreFrame, and closing CoreFrame parks surviving service children rather than leaving them running.
+Omit `ttlMs` (or use the context menu's **Keep active**) for a pin that lasts until released or CoreFrame exits. The host API is `POST /api/extensions/<id>/active` with `{"ttl": 600, "reason": "..."}` or `{"pinned": true|false}`; `GET` returns `{active, pinned, expires_in, reason}` and `DELETE` releases. Leases are runtime-only: they do not survive closing CoreFrame, and closing CoreFrame parks surviving service children rather than leaving them running. 
+> **Input hooks and scene freeze (Windows):** an extension that installs a global low-level input hook (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`, e.g. `razer_mouse` for button blocking) must set `"scene_freeze": false` in its manifest. Suspending the process that owns the hook stalls every mouse or keyboard event system-wide until the process is resumed or killed; that is the OS waiting for the hook, not a CoreFrame bug. CoreFrame skips such an extension when it is opted out.
 **`cfSceneLease(extId, key, working, ttlMs, reason)`** is the easy form for extensions whose work starts and stops: it holds the lease while `working` is true, renews it at a third of `ttlMs`, combines several work sources (`key`: `audio`, `download`, `sync`...) under one extension lease, and releases it when the last one ends. Call it from the same poll loop that already reports the job state:
 
 ```javascript
