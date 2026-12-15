@@ -99,10 +99,26 @@ jobs:
           AWS_LC_SYS_CMAKE_BUILDER: '0'
         run: cargo build --release --manifest-path viewer/Cargo.toml
 
+      - name: Verify viewer binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $f = 'viewer/target/release/cfview.exe'
+          if (-not (Test-Path $f)) { throw "cfview.exe missing after cargo build: $f" }
+          "cfview.exe: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
+
       - name: Build host tree (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: pyinstaller --noconfirm --clean CoreFrame.spec
+
+      - name: Verify viewer in host bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $f = 'dist/host/cfview.exe'
+          if (-not (Test-Path $f)) { throw "dist/host/cfview.exe missing: the spec did not pick the viewer up" }
+          "host bundle carries cfview.exe: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
 
       # One distributable .exe: the stub embeds host.zip and deploys it once under
       # Documents\CoreFrame\bin\host. Onedir host + stub is what removes the ~6.5 s
