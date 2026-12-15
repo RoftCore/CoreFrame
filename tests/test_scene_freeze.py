@@ -45,6 +45,24 @@ def test_unknown_state_never_freezes():
     assert should_freeze('x', None, state('a', {'a': {'widgets': {'x': {'hidden': True}}}}), set()) is False
 
 
+def test_active_route_is_a_pin_or_a_ttl_lease(client):
+    from coreframe.extensions.scene_freeze import scene_freeze
+    ext_id = 'test_active_route'
+    try:
+        assert client.get(f'/api/extensions/{ext_id}/active').get_json()['active'] is False
+        pinned = client.post(f'/api/extensions/{ext_id}/active',
+                             json={'pinned': True, 'reason': 'tests'}).get_json()
+        assert pinned['active'] and pinned['pinned'] and pinned['reason'] == 'tests'
+        leased = client.post(f'/api/extensions/{ext_id}/active',
+                             json={'ttl': 30, 'reason': 'job'}).get_json()
+        assert leased['active'] and not leased['pinned'] and leased['expires_in'] > 0
+        released = client.post(f'/api/extensions/{ext_id}/active',
+                               json={'pinned': False}).get_json()
+        assert released['active'] is False
+    finally:
+        scene_freeze.release_active(ext_id)
+
+
 @pytest.mark.skipif(not winjob.IS_WIN, reason='Windows job objects and NtSuspendProcess')
 def test_windows_freeze_stops_work_and_resume_restarts_it(tmp_path):
     marker = tmp_path / 'ticks.bin'
@@ -85,6 +103,16 @@ def test_windows_freeze_stops_work_and_resume_restarts_it(tmp_path):
             time.sleep(0.05)
 
         manager.reconcile(state=frozen, registry=registry)
+        assert manager.is_frozen('probe')
+        manager.claim_active('probe', pinned=True)
+        assert manager.active_state('probe')['pinned'] is True
+        assert not manager.is_frozen('probe')
+        manager.release_active('probe')
+        manager.reconcile(state=frozen, registry=registry)
+        assert manager.is_frozen('probe')
+        manager.thaw_all()
+        assert not manager.is_frozen('probe')
+        assert manager.park_after_stop() >= 1
         assert manager.is_frozen('probe')
         frozen_pids = manager.snapshot()['extensions']['probe']['frozen']
         assert child.pid in frozen_pids

@@ -4,7 +4,6 @@ Windows job membership follows detached grandchildren that a plain process tree
 walk would lose after the launcher exits. The host refuses API calls while the
 tree is parked and the health monitor skips it until a scene switch resumes it.
 """
-import atexit
 import json
 import os
 import threading
@@ -70,12 +69,14 @@ class SceneFreeze:
         self._lock = threading.RLock()
         self._entries = {}
         self._warm = set()
+        self._active = {}
         self._pending = {}
         self._pending_roots = {}
         self._loaded = False
         self._recovered = False
         self._last_active = None
         self._last_written = None
+        self._exiting = False
 
     def _read_widget_state(self):
         try:
@@ -218,6 +219,65 @@ class SceneFreeze:
                 log.info("Scene freeze: %s woken (%d process(es) resumed)", ext_id, resumed)
             self._write()
 
+    def _prune_active(self, now=None):
+        now = time.monotonic() if now is None else now
+        for ext_id, info in list(self._active.items()):
+            expires = info.get('expires')
+            if expires is not None and expires <= now:
+                self._active.pop(ext_id, None)
+
+    def active_state(self, ext_id):
+        with self._lock:
+            self._prune_active()
+            info = self._active.get(ext_id)
+            if not info:
+                return {'active': False, 'pinned': False, 'expires_in': None, 'reason': ''}
+            expires = info.get('expires')
+            return {
+                'active': True,
+                'pinned': bool(info.get('pinned')),
+                'expires_in': round(expires - time.monotonic(), 1) if expires is not None else None,
+                'reason': info.get('reason', ''),
+            }
+
+    def claim_active(self, ext_id, ttl=None, reason='', pinned=False):
+        with self._lock:
+            if not ext_id:
+                return {'active': False, 'pinned': False, 'expires_in': None, 'reason': ''}
+            if ttl is not None:
+                try:
+                    ttl = float(ttl)
+                except (TypeError, ValueError):
+                    ttl = 0.0
+                if ttl > 0:
+                    self._active[ext_id] = {
+                        'expires': time.monotonic() + ttl,
+                        'reason': str(reason or '')[:120],
+                        'pinned': False,
+                    }
+                else:
+                    self._active.pop(ext_id, None)
+            elif pinned:
+                self._active[ext_id] = {
+                    'expires': None,
+                    'reason': str(reason or '')[:120],
+                    'pinned': True,
+                }
+            else:
+                self._active.pop(ext_id, None)
+            resumed = 0
+            for (eid, _), entry in list(self._entries.items()):
+                if eid == ext_id:
+                    resumed += self._thaw(entry)
+            if resumed:
+                log.info("Scene freeze: %s kept active (%d process(es) resumed)", ext_id, resumed)
+            return self.active_state(ext_id)
+
+    def release_active(self, ext_id):
+        with self._lock:
+            self._active.pop(ext_id, None)
+            return self.active_state(ext_id)
+
     def is_frozen(self, ext_id):
         with self._lock:
             return any(
@@ -268,6 +328,8 @@ class SceneFreeze:
         if not winjob.IS_WIN:
             return
         with self._lock:
+            if self._exiting:
+                return
             self._ensure_loaded()
             self.recover()
             if state is None:
@@ -282,11 +344,13 @@ class SceneFreeze:
                 except Exception:
                     registry = {}
             now = time.monotonic()
+            self._prune_active(now)
+            hold = set(self._warm) | set(self._active)
             for ext_id in sorted({entry['ext_id'] for entry in self._entries.values()}):
                 loaded = registry.get(ext_id) if isinstance(registry, dict) else None
                 config = (loaded.get('config') or {}) if loaded else None
                 # A runner is not in the registry until its ready handshake returns.
-                freeze = should_freeze(ext_id, config, state, self._warm)
+                freeze = should_freeze(ext_id, config, state, hold)
                 resumed = 0
                 added = 0
                 for (eid, _), entry in list(self._entries.items()):
@@ -321,6 +385,40 @@ class SceneFreeze:
             if resumed:
                 log.info("Scene freeze: resumed %d process(es) on shutdown", resumed)
             self._write()
+
+    def begin_exit(self):
+        with self._lock:
+            self._exiting = True
+
+    def park_after_stop(self):
+        if not winjob.IS_WIN:
+            return 0
+        with self._lock:
+            now = time.monotonic()
+            parked = 0
+            for entry in list(self._entries.values()):
+                try:
+                    pids = entry['job'].pids()
+                except Exception:
+                    pids = []
+                live = set(pids)
+                for pid in list(entry['frozen']):
+                    if pid not in live:
+                        entry['frozen'].pop(pid, None)
+                        entry['trimmed'].discard(pid)
+                for pid in pids:
+                    if not winjob.process_alive(pid):
+                        continue
+                    if pid not in entry['frozen'] and winjob.suspend_pid(pid):
+                        entry['frozen'][pid] = now
+                        parked += 1
+                    if pid not in entry['trimmed'] and winjob.trim_pid(pid):
+                        entry['trimmed'].add(pid)
+            self._prune()
+            self._write()
+            if parked:
+                log.info("Scene freeze: parked %d process(es) for shutdown", parked)
+            return parked
 
     def _write(self):
         if not winjob.IS_WIN:
@@ -375,6 +473,7 @@ class SceneFreeze:
                     'frozen': [], 'children': [], 'roots': [],
                     'warm': entry['ext_id'] in self._warm,
                     'ready': entry['ready'],
+                    'active': entry['ext_id'] in self._active,
                 })
                 item['frozen'].extend(sorted(entry['frozen']))
                 item['roots'].append(entry['root_pid'])
@@ -387,10 +486,21 @@ class SceneFreeze:
                 item['frozen'] = sorted(set(item['frozen']))
                 item['children'] = sorted(set(item['children']))
                 item['roots'] = sorted(set(item['roots']))
+            now = time.monotonic()
+            self._prune_active(now)
+            active_map = {}
+            for ext_id, info in self._active.items():
+                expires = info.get('expires')
+                active_map[ext_id] = {
+                    'pinned': bool(info.get('pinned')),
+                    'reason': info.get('reason', ''),
+                    'expires_in': round(expires - now, 1) if expires is not None else None,
+                }
             return {
                 'supported': winjob.IS_WIN,
                 'active_scene': self._last_active,
                 'warm': sorted(self._warm),
+                'active': active_map,
                 'extensions': out,
             }
 
@@ -401,12 +511,14 @@ class SceneFreeze:
                 entry['job'].close()
             self._entries.clear()
             self._warm.clear()
+            self._active.clear()
             self._pending.clear()
             self._pending_roots.clear()
             self._loaded = True
             self._recovered = True
             self._last_active = None
             self._last_written = None
+            self._exiting = False
 
 
 scene_freeze = SceneFreeze()
@@ -414,6 +526,3 @@ scene_freeze = SceneFreeze()
 
 def thaw_all():
     scene_freeze.thaw_all()
-
-
-atexit.register(thaw_all)

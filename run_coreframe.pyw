@@ -1708,7 +1708,6 @@ except Exception as e:
     raise
 finally:
     try:
-        from coreframe.extensions.scene_freeze import scene_freeze
-        scene_freeze.thaw_all()
+        _app_mod.stop_extensions_and_park()
     except Exception:
         pass

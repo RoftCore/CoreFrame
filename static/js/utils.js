@@ -93,6 +93,22 @@ function cfLeases() {
   return Object.keys(_cfLeases);
 }
 
+// Scene-freeze leases: the same idea as the renderer, but for a process tree.
+function cfKeepActive(extId, ttlMs, reason) {
+  var body = { reason: reason || '' };
+  if (ttlMs) body.ttl = Math.round(ttlMs / 1000);
+  else body.pinned = true;
+  return apiFetch('/api/extensions/' + encodeURIComponent(extId) + '/active', {
+    method: 'POST', body: JSON.stringify(body)
+  });
+}
+
+function cfReleaseActive(extId) {
+  return apiFetch('/api/extensions/' + encodeURIComponent(extId) + '/active', {
+    method: 'POST', body: JSON.stringify({ pinned: false })
+  });
+}
+
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

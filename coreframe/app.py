@@ -120,6 +120,8 @@ def _save_registry():
 # ── Restart / Quit ─────────────────────────────────────────────────
 
 _restart_lock = threading.Lock()
+_exit_lock = threading.Lock()
+_exit_parked = False
 
 
 @app.route('/api/restart', methods=['POST'])
@@ -216,27 +218,45 @@ def _do_restart():
     log.info("Restart: %d extensions loading behind the response", len(extensions))
 
 
+def stop_extensions_and_park():
+    """Stop runners, then leave surviving service children frozen for the next start."""
+    global _exit_parked
+    # /api/quit destroys the window, whose finally also reaches here; the first
+    # caller owns the parking and the second must not thaw the parked services.
+    with _exit_lock:
+        if _exit_parked:
+            return
+        _exit_parked = True
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            scene_freeze.begin_exit()
+            scene_freeze.thaw_all()
+        except Exception:
+            pass
+        for ext in list(extensions.values()):
+            inst = ext.get('instance')
+            if hasattr(inst, 'on_stop'):
+                try:
+                    inst.on_stop()
+                except Exception as e:
+                    print(f"[-] Extension cleanup error: {e}")
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            scene_freeze.park_after_stop()
+        except Exception as e:
+            log.debug("Scene freeze exit park skipped: %s", e)
+
+
 @app.route('/api/quit', methods=['POST'])
 def api_quit():
     log.info("Shutting down gracefully...")
-    try:
-        from coreframe.extensions.scene_freeze import scene_freeze
-        scene_freeze.thaw_all()
-    except Exception:
-        pass
     try:
         socketio.stop()
     except RuntimeError as e:
 # The frozen host owns the server, so socketio has nothing to stop; uncaught it 500'd.
         log.debug("socketio.stop skipped: %s", e)
     time.sleep(0.5)
-    for ext in extensions.values():
-        inst = ext.get('instance')
-        if hasattr(inst, 'on_stop'):
-            try:
-                inst.on_stop()
-            except Exception as e:
-                print(f"[-] Extension cleanup error: {e}")
+    stop_extensions_and_park()
     # The host registers a window-destroy callback; use it before signalling.
     if _shutdown_callback:
         try:
@@ -252,8 +272,7 @@ def api_quit():
 def _sigint_handler(signum, frame):
     log.info("Shutting down...")
     try:
-        from coreframe.extensions.scene_freeze import scene_freeze
-        scene_freeze.thaw_all()
+        stop_extensions_and_park()
     except Exception:
         pass
     _ext_isolation.stop_monitor()
