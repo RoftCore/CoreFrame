@@ -151,6 +151,7 @@ class ServoShell:
         self._hooks = []
         self._saved_rect = None
         self._wndproc_ref = None
+        self._focus_due = 0.0
         self._setup_protos()
 
     def _setup_protos(self):
@@ -322,7 +323,13 @@ class ServoShell:
         try:
             if msg == _WM_ACTIVATE:
                 if wparam & 0xFFFF:  # WA_ACTIVE / WA_CLICKACTIVE
-                    self._focus_child()
+                    # Deferred: SetFocus child from inside the activation message
+                    # loses the race with Windows' own focus assignment and the
+                    # WebView never hears the keyboard. Let the activation settle
+                    # first, then hand focus to the winit window.
+                    self._focus_due = time.monotonic() + 0.15
+                else:
+                    self.page_focused = False
             elif msg == _WM_SIZE:
                 self._layout()
             elif msg == _WM_TIMER:
@@ -407,7 +414,35 @@ class ServoShell:
         if self.proc is not None and self.proc.poll() is not None:
             self.close()
             return
+        if self._focus_due and time.monotonic() >= self._focus_due:
+            self._focus_due = 0.0
+            self._focus_child()
+            self._restore_page_focus()
         self._layout()
+
+    def _restore_page_focus(self):
+        """Re-focus the WebView after activation without asking for a click.
+
+        A posted left click at the page's inert focus point (the topbar brand)
+        makes winit give the WebView focus again; pointing it at a neutral spot
+        keeps the page's real controls untouched.
+        """
+        if self.page_focused or not self.child or not self._user32:
+            return
+        try:
+            if self._user32.GetForegroundWindow() not in (self.hwnd, self.child):
+                return
+            fp = PAGE_METRICS.get('focusPoint') or {}
+            fx = int(fp.get('x', 8)); fy = int(fp.get('y', 8))
+            dpr = float(PAGE_METRICS.get('dpr') or 1) or 1.0
+            x = max(0, int(fx * dpr))
+            y = max(0, int(self.chrome + fy * dpr))
+            lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+            self._user32.PostMessageW(self.child, 0x0201, 1, lp)   # WM_LBUTTONDOWN
+            self._user32.PostMessageW(self.child, 0x0202, 0, lp)   # WM_LBUTTONUP
+            self.page_focused = True
+        except Exception:
+            pass
 
     def _apply_mode(self):
         u = self._user32

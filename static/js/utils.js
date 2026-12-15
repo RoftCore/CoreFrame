@@ -273,12 +273,23 @@ if (window.__cfEngine === undefined) {
     if (!info || info.active !== 'servo') return;
     window.__cfEngine = 'servo';
     function reportMetrics() {
+      function focusPoint() {
+        try {
+          var el = document.querySelector('.topbar-brand');
+          if (el) {
+            var r = el.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          }
+        } catch (e) {}
+        return { x: 8, y: 8 };
+      }
       apiFetch('/api/window/metrics', {
         method: 'POST',
         body: JSON.stringify({
           innerHeight: window.innerHeight,
           innerWidth: window.innerWidth,
-          dpr: window.devicePixelRatio || 1
+          dpr: window.devicePixelRatio || 1,
+          focusPoint: focusPoint()
         })
       }).catch(function () {});
     }
