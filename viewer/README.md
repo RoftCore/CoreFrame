@@ -37,7 +37,7 @@ pins).
     the 14.37 toolset. `src/stl_shim.cpp` provides the handful of scalar
     `__std_*` / `_Thrd_sleep_for` helpers it references; drop the shim if the
     toolset is >= 14.40.
-- No input forwarding yet beyond wheel + resize (that is the next step).
+- Input forwarding is in: mouse click/move, wheel, keyboard, IME events and focus are forward to the WebView (src/keyutils.rs is servoshell's winit -> keyboard-types mapping, MPL-2.0). Verified on a test page: click on an input, type hola, button click, wheel scroll, and Ctrl+V pasting PEGA into the input.
 
 ## Build
 
