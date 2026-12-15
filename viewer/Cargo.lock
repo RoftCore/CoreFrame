@@ -729,9 +729,11 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "euclid",
+ "keyboard-types",
  "rustls",
  "servo",
  "servo-embedder-traits",
+ "surfman",
  "tracing",
  "url",
  "webrender_api",
