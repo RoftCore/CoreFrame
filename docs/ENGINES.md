@@ -89,6 +89,10 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
 
     cfview -> legacy servoshell shell (servo_shell.py) -> WebView2
 
+- Default engine: with no `engine` saved, Windows defaults to `servo` (the host
+  ships cfview; the ladder falls back if it is missing) and every other platform
+  defaults to `webview2`. A saved `engine` in `coreframe.json` wins. The Engine
+  menu labels `Servo (visor propio)`, `WebView2` and `(default)`.
 - `coreframe/host/servo_view.py` finds `cfview.exe` (COREFRAME_VIEWER_PATH,
   next to the host / _MEIPASS, `viewer/target/release` in a source checkout),
   spawns it with the dashboard URL and controls its top-level window (focus,

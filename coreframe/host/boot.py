@@ -23,14 +23,24 @@ def read_mode_early(config_path):
         return 'windowed'
 
 
+def default_engine():
+    """Primary renderer when no engine is saved: the Windows host ships
+    cfview (CoreFrame's own Servo viewer), so Servo is the default there;
+    elsewhere the host's webview (GTK on Linux) stays the default."""
+    return 'servo' if os.name == 'nt' else 'webview2'
+
+
 def read_engine_early(config_path):
-    """'webview2' (default) or 'servo'; read before any window library loads."""
+    """Saved engine or the platform default; read before any window library loads."""
+    value = None
     try:
         with open(config_path, encoding='utf-8-sig') as f:
-            value = json.load(f).get('engine', 'webview2')
-        return 'servo' if value == 'servo' else 'webview2'
+            value = json.load(f).get('engine')
     except Exception:
-        return 'webview2'
+        value = None
+    if value not in ('servo', 'webview2'):
+        return default_engine()
+    return value
 
 
 def load_config(config_path, saved_mode):
