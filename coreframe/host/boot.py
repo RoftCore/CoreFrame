@@ -17,15 +17,25 @@ def trace(log, msg):
 
 def read_mode_early(config_path):
     try:
-        with open(config_path, encoding='utf-8') as f:
+        with open(config_path, encoding='utf-8-sig') as f:
             return json.load(f).get('window_mode', 'windowed')
     except Exception:
         return 'windowed'
 
 
+def read_engine_early(config_path):
+    """'webview2' (default) or 'servo'; read before any window library loads."""
+    try:
+        with open(config_path, encoding='utf-8-sig') as f:
+            value = json.load(f).get('engine', 'webview2')
+        return 'servo' if value == 'servo' else 'webview2'
+    except Exception:
+        return 'webview2'
+
+
 def load_config(config_path, saved_mode):
     try:
-        with open(config_path, encoding='utf-8') as f:
+        with open(config_path, encoding='utf-8-sig') as f:
             return json.load(f)
     except Exception:
         return {'window_mode': saved_mode}

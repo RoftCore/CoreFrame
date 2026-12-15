@@ -16,6 +16,52 @@ def register_window_routes(app, socketio):
     def api_window_renderer():
         return jsonify(leases.snapshot())
 
+    @app.route('/api/window/minimize', methods=['POST'])
+    def api_window_minimize():
+        """Minimize the window; the shim calls this when there is no pywebview."""
+        try:
+            from coreframe import app as _host
+            cb = getattr(_host, '_minimize_callback', None)
+            if cb:
+                cb()
+        except Exception:
+            pass
+        return jsonify({'ok': True})
+
+    @app.route('/api/window/mode', methods=['POST'])
+    def api_window_mode():
+        """Window mode for renderers without a JS bridge; applied is a bool."""
+        data = request.get_json(silent=True) or {}
+        mode = data.get('mode')
+        if mode not in ('windowed', 'frameless', 'fullscreen'):
+            return jsonify({'error': 'Invalid mode'}), 400
+        applied = True
+        try:
+            from coreframe import app as _host
+            cb = getattr(_host, '_mode_callback', None)
+            if cb:
+                applied = bool(cb(mode))
+        except Exception:
+            applied = False
+        return jsonify({'ok': True, 'applied': applied})
+
+    @app.route('/api/engine', methods=['GET', 'POST'])
+    def api_engine():
+        """GET: selected/active engine and servo availability. POST: select one."""
+        from coreframe import app as _host
+        if request.method == 'POST':
+            data = request.get_json(silent=True) or {}
+            engine = data.get('engine')
+            if engine not in ('webview2', 'servo'):
+                return jsonify({'error': 'Invalid engine'}), 400
+            cb = getattr(_host, '_engine_set_callback', None)
+            if not cb:
+                return jsonify({'error': 'Engine switch not available'}), 503
+            cb(engine)
+        get_cb = getattr(_host, '_engine_get_callback', None)
+        info = get_cb() if get_cb else {'engine': 'webview2', 'servo': {'available': False}}
+        return jsonify(info)
+
     @app.route('/api/window/keepalive', methods=['POST', 'DELETE'])
     def api_window_keepalive():
         data = request.get_json(silent=True) or {}

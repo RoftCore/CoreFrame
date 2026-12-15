@@ -506,6 +506,7 @@
     '<div class="ctx-menu-item" data-action="extensions"><i data-feather="package" width="16" height="16"></i>  Extensions</div>' +
     '<div class="ctx-menu-separator"></div>' +
     '<div class="ctx-menu-item" data-action="window"><i data-feather="square" width="16" height="16"></i>  Window settings</div>' +
+    '<div class="ctx-menu-item" data-action="engine"><i data-feather="cpu" width="16" height="16"></i>  Engine</div>' +
     '<div class="ctx-menu-separator"></div>' +
     '<div class="ctx-menu-item" id="autostart-item" data-action="autostart"><i data-feather="clock" width="16" height="16"></i>  Loading...</div>' +
     '<div class="ctx-menu-footer" id="settings-version"></div>';
@@ -519,6 +520,43 @@
       '<div class="ctx-menu-item" data-action="frameless">' + (m === 'frameless' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  Frameless</div>' +
       '<div class="ctx-menu-item" data-action="fullscreen">' + (m === 'fullscreen' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  Fullscreen</div>'
     );
+  };
+
+  // Engine selection: one renderer per launch. The switch is persisted and the
+  // user restarts; a running window cannot be swapped. Servo is optional and
+  // must already be installed (the host reports availability and the pinned URL).
+  s._updateEngineHTML = function (info) {
+    info = info || {};
+    var cur = info.engine || 'webview2';
+    var servo = info.servo || {};
+    var servoLabel = servo.available
+      ? ('Servo ' + (servo.version || servo.pinned_version || '') + ' (external)')
+      : ('Servo (not installed)');
+    var out = '<div class="ctx-menu-item" data-action="back" style="color:var(--text-muted);font-size:10px"><i data-feather="arrow-left" width="16" height="16"></i>  Back</div>' +
+      '<div class="ctx-menu-separator"></div>' +
+      '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  WebView2 (default)</div>' +
+      '<div class="ctx-menu-item" data-action="engine-servo">' + (cur === 'servo' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="cpu" width="16" height="16"></i>  ' + servoLabel + '</div>';
+    if (info.restart_required) {
+      out += '<div class="ctx-menu-footer">Restart CoreFrame to apply</div>';
+    }
+    if (!servo.available) {
+      out += '<div class="ctx-menu-item" data-action="engine-help" style="color:var(--text-muted);font-size:10px;line-height:1.35">Servo is optional: ' + (servo.pinned_url || '') + '</div>';
+    }
+    return out;
+  };
+
+  s._renderEngineMenu = function (menu, info) {
+    s._engineInfo = info || {};
+    menu.innerHTML = s._updateEngineHTML(s._engineInfo);
+    if (typeof feather !== 'undefined') feather.replace();
+  };
+
+  s._openEngineMenu = function (menu) {
+    apiFetch('/api/engine').then(function (info) {
+      s._renderEngineMenu(menu, info || {});
+    }).catch(function () {
+      showToast('Engine settings not available');
+    });
   };
 
   // Start-on-boot has three states, not a toggle; 'minimized' is tray-only background mode.
@@ -591,6 +629,18 @@
         } else if (action === 'windowed' || action === 'frameless' || action === 'fullscreen') {
           s.closeSettingsDropdown();
           s.setWindowMode(action);
+        } else if (action === 'engine') {
+          s._openEngineMenu(menu);
+        } else if (action.indexOf('engine-') === 0) {
+          var eng = action.slice('engine-'.length);
+          if (eng === 'help') return;
+          apiFetch('/api/engine', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ engine: eng })
+          }).then(function (res) {
+            if (!res || res.error) { showToast((res && res.error) || 'Engine not available'); return; }
+            s._renderEngineMenu(menu, res);
+          });
         } else if (action === 'autostart') {
           menu.innerHTML = s._updateAutostartHTML();
           if (typeof feather !== 'undefined') feather.replace();

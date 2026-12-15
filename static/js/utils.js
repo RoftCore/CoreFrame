@@ -218,3 +218,27 @@ function clockTick() {
   const s = String(now.getSeconds()).padStart(2, '0');
   document.getElementById('header-clock').textContent = `${h}:${m}:${s}`;
 }
+
+// ── Renderer bridge for engines without pywebview (Servo) ─────────────
+// CoreFrame only ever asks pywebview for three window operations. When the
+// renderer is servoshell there is no JS bridge, so the same three calls go to
+// the host over HTTP. WebView2 defines window.pywebview itself and skips this.
+if (!window.pywebview && typeof apiFetch === 'function') {
+  window.pywebview = {
+    api: {
+      focus_window: function () {
+        return apiFetch('/api/window/focus', { method: 'POST' }).catch(function () { return null; });
+      },
+      minimize_window: function () {
+        return apiFetch('/api/window/minimize', { method: 'POST' }).catch(function () { return null; });
+      },
+      set_window_mode: function (mode) {
+        return apiFetch('/api/window/mode', {
+          method: 'POST', body: JSON.stringify({ mode: mode })
+        }).then(function (res) {
+          return !!(res && res.ok && res.applied !== false);
+        }).catch(function () { return false; });
+      }
+    }
+  };
+}
