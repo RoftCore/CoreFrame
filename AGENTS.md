@@ -29,6 +29,7 @@ CoreFrame/
 ├── run_coreframe.pyw          # Windows host: single-instance check, splash, tray, frameless
 ├── app.py                     # 6-line back-compat shim re-exporting coreframe.app
 ├── coreframe_helper.py        # UAC-elevated helper, launched via ShellExecuteW("runas")
+├── viewer/                    # cfview: minimal Servo embedder (Rust/winit), the no-WebView2 renderer
 ├── coreframe/                 # All server code
 │   ├── app.py                 # Flask app factory, /api/quit, /api/restart, socketio wiring
 │   ├── config.py              # Paths: BASE_DIR, DATA_DIR, STATIC_DIR, EXTENSIONS_DIR, ports

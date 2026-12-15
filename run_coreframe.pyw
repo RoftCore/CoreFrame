@@ -866,6 +866,67 @@ def _engine_save(engine):
     return cfg['engine']
 
 
+def _run_viewer_ui(viewer_path):
+    """Open the dashboard in CoreFrame's own Servo viewer (cfview); blocks.
+
+    Returns False only when the viewer could not start. On success it never
+    returns: it exits the process after the window closes.
+    """
+    from coreframe.host import servo_view
+    global ACTIVE_ENGINE, SERVO_SHELL_ACTIVE
+    ACTIVE_ENGINE = 'servo'
+    url = f'http://{HOST}:{PORT}/?mode={SAVED_MODE}'
+    _trace(f'servo: launching viewer {viewer_path} mode={SAVED_MODE}')
+    _close_boot_splash()
+    proc = servo_view.spawn(viewer_path, url, 'CoreFrame')
+    if proc is None:
+        _trace('servo: cfview failed to launch')
+        return False
+    hwnd = servo_view.wait_for_window(proc.pid, timeout=20)
+    if not hwnd:
+        _trace('servo: cfview produced no window')
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return False
+    win = servo_view.ViewerWindow(hwnd)
+    icon = os.path.join(STATIC_DIR, 'favicon.ico')
+    if os.path.isfile(icon):
+        try:
+            win.set_icon(icon)
+        except Exception:
+            pass
+    win.set_mode(SAVED_MODE)
+    import coreframe.app as _app_mod
+    _app_mod._focus_callback = win.focus
+    _app_mod._minimize_callback = win.minimize
+    _app_mod._mode_callback = win.set_mode
+    _app_mod._engine_get_callback = _engine_snapshot
+    _app_mod._engine_set_callback = _engine_save
+
+    def _quit():
+        win.close()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        os._exit(0)
+
+    _app_mod._shutdown_callback = _quit
+    SERVO_SHELL_ACTIVE = True   # host owns the window: page uses /api/window/mode
+    try:
+        rc = proc.wait()
+    except Exception as e:
+        _trace(f'servo viewer wait error: {e}')
+        rc = -1
+    _trace(f'servo: viewer exited rc={rc}')
+    os._exit(0)
+
+
 def _run_servo_ui(servo_path):
     """Open the dashboard in the Win32 shell around servoshell; blocks.
 
@@ -906,6 +967,15 @@ def _run_servo_ui(servo_path):
 
 
 if USE_SERVO:
+    # Ladder: CoreFrame's own Servo viewer (cfview) -> legacy servoshell shell
+    # -> WebView2. cfview is the path that removes the WebView2 dependency.
+    from coreframe.host import servo_view as _servo_view
+    _viewer = _servo_view.find_viewer()
+    if _viewer:
+        _run_viewer_ui(_viewer)   # blocks and exits; returns False on failure
+        _trace('servo: cfview could not start; trying the servoshell shell')
+    else:
+        _trace('servo: cfview not found; trying the servoshell shell')
     from coreframe.host import servo as _servo
     _servo_path = _servo.find_servoshell()
     if _servo_path:
@@ -913,7 +983,8 @@ if USE_SERVO:
         # to start, which _run_servo_ui already logged.
         _run_servo_ui(_servo_path)
     else:
-        _trace('engine=servo selected but servoshell was not found: falling back to WebView2')
+        _trace('engine=servo selected but neither cfview nor servoshell was found: '
+               'falling back to WebView2')
     ENGINE = 'webview2'
     USE_SERVO = False
     ACTIVE_ENGINE = 'webview2'
