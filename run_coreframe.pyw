@@ -909,8 +909,11 @@ if USE_SERVO:
     from coreframe.host import servo as _servo
     _servo_path = _servo.find_servoshell()
     if _servo_path:
-        _run_servo_ui(_servo_path)   # blocks and exits the process
-    _trace('engine=servo selected but servoshell was not found: falling back to WebView2')
+        # Blocks and exits the process; returns False only if the shell failed
+        # to start, which _run_servo_ui already logged.
+        _run_servo_ui(_servo_path)
+    else:
+        _trace('engine=servo selected but servoshell was not found: falling back to WebView2')
     ENGINE = 'webview2'
     USE_SERVO = False
     ACTIVE_ENGINE = 'webview2'
