@@ -260,6 +260,11 @@ class ServoShell:
         self.proc = servo.spawn(self.servo_path, self.url, self.mode)
         if self.proc is None:
             return False
+        try:
+            from coreframe.host import servo_view
+            servo_view.assign_to_kill_on_close_job(self.proc)
+        except Exception:
+            pass
         self.child = servo.wait_for_window(self.proc.pid, timeout=20)
         if not self.child:
             servo.terminate(self.proc)
