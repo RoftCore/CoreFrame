@@ -77,6 +77,51 @@ impl ::servo::WebViewDelegate for AppState {
     fn notify_new_frame_ready(&self, _: WebView) {
         self.window.request_redraw();
     }
+
+    // Let the page pick the OS cursor (pointer over links, text I-beam, resize
+    // handles, ...). None means "hide the cursor" and is left alone.
+    fn notify_cursor_changed(&self, _webview: WebView, cursor: servo::Cursor) {
+        use winit::window::CursorIcon;
+        let icon = match cursor {
+            servo::Cursor::None => return,
+            servo::Cursor::Default => CursorIcon::Default,
+            servo::Cursor::Pointer => CursorIcon::Pointer,
+            servo::Cursor::ContextMenu => CursorIcon::ContextMenu,
+            servo::Cursor::Help => CursorIcon::Help,
+            servo::Cursor::Progress => CursorIcon::Progress,
+            servo::Cursor::Wait => CursorIcon::Wait,
+            servo::Cursor::Cell => CursorIcon::Cell,
+            servo::Cursor::Crosshair => CursorIcon::Crosshair,
+            servo::Cursor::Text => CursorIcon::Text,
+            servo::Cursor::VerticalText => CursorIcon::VerticalText,
+            servo::Cursor::Alias => CursorIcon::Alias,
+            servo::Cursor::Copy => CursorIcon::Copy,
+            servo::Cursor::Move => CursorIcon::Move,
+            servo::Cursor::NoDrop => CursorIcon::NoDrop,
+            servo::Cursor::NotAllowed => CursorIcon::NotAllowed,
+            servo::Cursor::Grab => CursorIcon::Grab,
+            servo::Cursor::Grabbing => CursorIcon::Grabbing,
+            servo::Cursor::EResize => CursorIcon::EResize,
+            servo::Cursor::NResize => CursorIcon::NResize,
+            servo::Cursor::NeResize => CursorIcon::NeResize,
+            servo::Cursor::NwResize => CursorIcon::NwResize,
+            servo::Cursor::SResize => CursorIcon::SResize,
+            servo::Cursor::SeResize => CursorIcon::SeResize,
+            servo::Cursor::SwResize => CursorIcon::SwResize,
+            servo::Cursor::WResize => CursorIcon::WResize,
+            servo::Cursor::EwResize => CursorIcon::EwResize,
+            servo::Cursor::NsResize => CursorIcon::NsResize,
+            servo::Cursor::NeswResize => CursorIcon::NeswResize,
+            servo::Cursor::NwseResize => CursorIcon::NwseResize,
+            servo::Cursor::ColResize => CursorIcon::ColResize,
+            servo::Cursor::RowResize => CursorIcon::RowResize,
+            servo::Cursor::AllScroll => CursorIcon::AllScroll,
+            servo::Cursor::ZoomIn => CursorIcon::ZoomIn,
+            servo::Cursor::ZoomOut => CursorIcon::ZoomOut,
+            _ => CursorIcon::Default,
+        };
+        self.window.set_cursor(icon);
+    }
 }
 
 impl AppState {

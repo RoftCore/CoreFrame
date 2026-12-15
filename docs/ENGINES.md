@@ -109,9 +109,13 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
   launcher's host.zip). Builds without the viewer fall back through the ladder.
 - Build notes live in `viewer/README.md` (NASM; AWS_LC_SYS_CMAKE_BUILDER=0 on
   older VS toolsets; the stl_shim for the prebuilt SpiderMonkey).
-- Known limits: WGL context (no `no-wgl`/ANGLE yet); cursor icon changes are
-  not forwarded; IME composition forwarding exists but has not been exercised
-  with a real IME; accessibility (accesskit) is not wired to a screen reader.
+- Lifecycle: the viewer (and servoshell in the legacy path) is started in a
+  Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if CoreFrame
+  dies or is killed the renderer closes too instead of leaving an orphan window.
+  The page picks the OS cursor through `WebViewDelegate::notify_cursor_changed`.
+- Known limits: WGL context (no `no-wgl`/ANGLE yet); IME composition forwarding
+  exists but has not been exercised with a real IME; accessibility (accesskit)
+  is not wired to a screen reader.
 
 ## JS bridge
 CoreFrame's page uses `window.pywebview.api` for three calls only: `focus_window`,
