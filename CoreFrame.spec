@@ -60,10 +60,16 @@ _legal_datas = [(f, '.') for f in ('LICENSE.md', 'NOTICE', 'AUTHORS', 'THIRD_PAR
 if os.path.isdir('licenses'):
     _legal_datas.append(('licenses', 'licenses'))
 
+# CoreFrame's own Servo renderer (viewer/, binary cfview.exe): when it has been
+# built (local tools or the Windows CI step) it ships beside the host so that
+# engine=servo needs no WebView2. Missing -> the ladder falls back.
+_viewer_bin = os.path.join('viewer', 'target', 'release', 'cfview.exe')
+_viewer_binaries = [(_viewer_bin, '.')] if os.path.isfile(_viewer_bin) else []
+
 a = Analysis(
     ['run_coreframe.pyw'],
     pathex=[],
-    binaries=_pip_binaries + _st_binaries + _w_binaries + _tk_binaries,
+    binaries=_pip_binaries + _st_binaries + _w_binaries + _tk_binaries + _viewer_binaries,
     datas=[
         ('static', 'static'),
         ('extensions\\fortune_cookie', 'extensions\\fortune_cookie'),
