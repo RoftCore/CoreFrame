@@ -233,12 +233,12 @@ if (!window.pywebview && typeof apiFetch === 'function') {
         return apiFetch('/api/window/minimize', { method: 'POST' }).catch(function () { return null; });
       },
       set_window_mode: function (mode) {
-        // Servo hides its own toolbar/tabs only while the DOCUMENT is in
-        // fullscreen (servoshell 0.9.x, is_fullscreen_from_document). A window
-        // with its browser chrome does not exist yet, so fullscreen and
-        // frameless map to the Fullscreen API; windowed leaves it, which brings
-        // the chrome back.
-        if (window.__cfEngine === 'servo') {
+        // With the Win32 shell (window.__cfShell) the mode belongs to the host
+        // window: fullscreen/frameless/windowed go to /api/window/mode like in
+        // WebView2. The Fullscreen API trick below is only for a standalone
+        // servoshell, where the chrome hides only while the DOCUMENT is in
+        // fullscreen (servoshell 0.9.x, is_fullscreen_from_document).
+        if (window.__cfEngine === 'servo' && !window.__cfShell) {
           var root = document.documentElement;
           if (mode === 'windowed') {
             if (document.fullscreenElement && document.exitFullscreen) {
@@ -294,6 +294,7 @@ if (window.__cfEngine === undefined) {
       }).catch(function () {});
     }
     if (info.shell) {
+      window.__cfShell = true;
       reportMetrics();
       window.addEventListener('resize', function () { setTimeout(reportMetrics, 60); });
       return;
