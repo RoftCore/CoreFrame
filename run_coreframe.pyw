@@ -591,6 +591,7 @@ _start_stack_dumper = lambda: _diag.start_stack_dumper(DATA_DIR_EARLY)
 _start_snapshotter = lambda: _diag.start_snapshotter(DATA_DIR_EARLY)
 _trace = lambda msg: _boot.trace(log, msg)
 _read_mode_early = lambda: _boot.read_mode_early(os.path.join(DATA_DIR_EARLY, 'coreframe.json'))
+_read_engine_early = lambda: _boot.read_engine_early(os.path.join(DATA_DIR_EARLY, 'coreframe.json'))
 load_config = lambda: _boot.load_config(CONFIG_PATH, SAVED_MODE)
 save_config = lambda cfg: _boot.save_config(CONFIG_PATH, DATA_DIR, cfg)
 _wait_for_server = lambda timeout=20: _boot.wait_for_server(HOST, PORT, timeout)
@@ -697,6 +698,11 @@ if not IS_WIN and MINIMIZED_FLAG:
     MINIMIZED_FLAG = False
 
 SAVED_MODE = _read_mode_early()
+# The engine is chosen before any window library is imported: with Servo the
+# host never imports pywebview, so no WebView2 process can appear.
+ENGINE = _read_engine_early()
+USE_SERVO = bool(IS_WIN and ENGINE == 'servo')
+ACTIVE_ENGINE = 'servo' if USE_SERVO else 'webview2'
 
 # Boot splash: the bootloader's splash.png is the only loading screen; handlers in coreframe/host/boot.py.
 
@@ -743,7 +749,7 @@ _splash_text('Starting UI...')
 # Windows 10 does not ship the WebView2 runtime. Without it pywebview dies with a
 # .NET exception that says nothing to the person holding the exe, so the boot asks
 # the registry first and shows one sentence plus the download link.
-if IS_WIN and not _boot.webview2_version():
+if IS_WIN and not USE_SERVO and not _boot.webview2_version():
     _trace('WebView2 runtime missing: refusing to start')
     _destroy_splash()
     _show_error(
@@ -833,9 +839,70 @@ if not IS_WIN:
     except Exception as _e:
         _trace(f'gi.overrides patch skipped: {_e}')
 
-import webview.util
-import webview
-_trace('webview imported')
+def _engine_snapshot():
+    """What /api/engine reports: saved engine, active engine, servo install."""
+    from coreframe.host import servo as _servo
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    saved = 'servo' if cfg.get('engine') == 'servo' else 'webview2'
+    info = _servo.servo_info()
+    info['engine'] = saved
+    info['active'] = ACTIVE_ENGINE
+    info['restart_required'] = saved != ACTIVE_ENGINE
+    return info
+
+
+def _engine_save(engine):
+    cfg = load_config()
+    cfg['engine'] = 'servo' if engine == 'servo' else 'webview2'
+    save_config(cfg)
+    _trace(f'engine selected: {cfg["engine"]} (restart required)')
+    return cfg['engine']
+
+
+def _run_servo_ui(servo_path):
+    """Open the dashboard in a standalone servoshell window and block until it exits."""
+    import subprocess
+    from coreframe.host import servo as _servo
+    global ACTIVE_ENGINE
+    ACTIVE_ENGINE = 'servo'
+    url = f'http://{HOST}:{PORT}/?mode={SAVED_MODE}'
+    args = _servo.launch_args(servo_path, url, SAVED_MODE)
+    _trace(f'servo: launching {servo_path} mode={SAVED_MODE}')
+    _close_boot_splash()
+    proc = subprocess.Popen(args, cwd=os.path.dirname(servo_path))
+    import coreframe.app as _app_mod
+    _app_mod._focus_callback = lambda: _servo.focus_window(proc.pid)
+    _app_mod._minimize_callback = lambda: _servo.minimize_window(proc.pid)
+    _app_mod._mode_callback = lambda m: _servo.set_window_mode(proc.pid, m)
+    _app_mod._shutdown_callback = lambda: (_servo.terminate(proc), os._exit(0))
+    _app_mod._engine_get_callback = _engine_snapshot
+    _app_mod._engine_set_callback = _engine_save
+    try:
+        rc = proc.wait()
+    except Exception as e:
+        _trace(f'servo wait error: {e}')
+        rc = -1
+    _trace(f'servo exited rc={rc}')
+    os._exit(0)
+
+
+if USE_SERVO:
+    from coreframe.host import servo as _servo
+    _servo_path = _servo.find_servoshell()
+    if _servo_path:
+        _run_servo_ui(_servo_path)   # blocks and exits the process
+    _trace('engine=servo selected but servoshell was not found: falling back to WebView2')
+    ENGINE = 'webview2'
+    USE_SERVO = False
+    ACTIVE_ENGINE = 'webview2'
+
+if not USE_SERVO:
+    import webview.util
+    import webview
+    _trace('webview imported')
 _splash_text('Loading view...')
 
 # Patch interop_dll_path — AV may delete MEIPASS files after extraction.
@@ -1694,6 +1761,10 @@ def _shutdown():
 _app_mod._shutdown_callback = _shutdown
 # /api/window/focus reaches the host through this hook: a suspended renderer cannot run the JS relay, and that route is also the second-instance handshake.
 _app_mod._focus_callback = lambda: _post_ui(_focus_impl)
+_app_mod._minimize_callback = minimize_window
+_app_mod._mode_callback = set_window_mode
+_app_mod._engine_get_callback = _engine_snapshot
+_app_mod._engine_set_callback = _engine_save
 
 print('[BOOT] Calling webview.start...', flush=True)
 _trace('calling webview.start')

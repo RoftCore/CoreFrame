@@ -40,6 +40,12 @@ _shutdown_callback = None
 
 # /api/window/focus wakes the host directly: a suspended renderer runs no JS (pitfall 50).
 _focus_callback = None
+# The other two window operations (the JS shim uses these when the renderer is
+# servoshell) and the engine setting, all bound by the launcher.
+_minimize_callback = None
+_mode_callback = None
+_engine_get_callback = None
+_engine_set_callback = None
 
 app = Flask(__name__, static_folder=STATIC_DIR)
 app.config['SECRET_KEY'] = hashlib.sha256(os.urandom(32)).hexdigest()
