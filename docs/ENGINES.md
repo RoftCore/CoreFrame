@@ -64,8 +64,11 @@ What CoreFrame does about it: a **Win32 shell window** (`coreframe/host/servo_sh
 - `engine=servo` + `shell: true` in `/api/engine`; if servoshell or its window
   never appears, the launcher falls back to WebView2. Closing the shell
   terminates the child.
-- Without the shell (standalone servoshell), the page falls back to requesting
-  document fullscreen on the first click: chrome hidden, fullscreen only.
+- `set_window_mode` in the page goes to `/api/window/mode` while `window.__cfShell`
+  is set (from `/api/engine` `shell:true`), so F11 and the Settings > Window mode
+  buttons drive the host window exactly as in WebView2. Only a page loaded in a
+  standalone servoshell (no shell) falls back to the Fullscreen API trick: chrome
+  hidden, fullscreen only.
 - Resizing or restyling the servoshell window after entering fullscreen with
   Win32 does not keep the chrome hidden: the document leaves fullscreen and the
   chrome returns (tested 15/12/2026).
