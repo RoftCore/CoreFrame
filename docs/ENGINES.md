@@ -37,13 +37,28 @@ preference for "windowed, no chrome"; `--no-native-titlebar` only removes the
 OS titlebar. `requestFullscreen()` needs a user gesture (verified: it fails on
 load with "Fullscreen request failed").
 
-What CoreFrame does about it (short-term, verified in the real dashboard):
+What CoreFrame does about it: a **Win32 shell window** (`coreframe/host/servo_shell.py`).
 
-- **Servo = app mode.** Once `/api/engine` answers `active: "servo"`, the page
-  requests fullscreen on the next pointer down anywhere. The chrome disappears
-  and the dashboard fills the monitor. Esc exits fullscreen (the chrome comes
-  back); the next click hides it again. In Servo, `fullscreen` and `frameless`
-  map to the Fullscreen API and `windowed` exits it.
+- The host owns the real window (title, icon, taskbar, move/resize/minimize/
+  maximize, windowed/frameless/fullscreen). `servoshell.exe` runs as a child
+  process and its HWND is reparented as `WS_CHILD` and shifted up by the height
+  of its chrome, so the tab strip and URL bar are clipped above the client area
+  and the page fills the window. The page reports its viewport through
+  `POST /api/window/metrics`; the chrome height is `clientHeight - innerHeight*dpr`,
+  measured at runtime (58 px default for 0.9.0 at 100%).
+- Focus: on activation the shell attaches its input queue to servoshell's thread
+  and calls `SetFocus(child)`; the first real click inside the page gives the
+  WebView focus, after which keys/IME reach it. `WH_MOUSE_LL` notices that click.
+- Keyboard: `WH_KEYBOARD_LL` swallows every key until the page has been clicked
+  (Tab/arrows can never land in the hidden egui toolbar), then blocks the
+  shortcuts servoshell would intercept (`Ctrl+T/W/N/Q/L/D`, `Ctrl+1..9`,
+  `Ctrl+PageUp/Down`, `Alt+Left/Right`). System keys (Win, Alt+Tab, Alt+F4,
+  Alt+Space) always pass.
+- `engine=servo` + `shell: true` in `/api/engine`; if servoshell or its window
+  never appears, the launcher falls back to WebView2. Closing the shell
+  terminates the child.
+- Without the shell (standalone servoshell), the page falls back to requesting
+  document fullscreen on the first click: chrome hidden, fullscreen only.
 - Resizing or restyling the servoshell window after entering fullscreen with
   Win32 does not keep the chrome hidden: the document leaves fullscreen and the
   chrome returns (tested 15/12/2026).

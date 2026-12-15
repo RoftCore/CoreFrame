@@ -262,14 +262,31 @@ if (!window.pywebview && typeof apiFetch === 'function') {
   };
 }
 
-// Servo app mode: the engine is known once /api/engine answers. The chrome only
-// disappears in document fullscreen, which needs a user gesture, so the first
-// pointer down anywhere in the page asks for it. After Esc the chrome is back
-// and the next click hides it again. WebView2 skips this block entirely.
+// Servo: the engine is known once /api/engine answers.
+// - With the Win32 shell (info.shell) the chrome is clipped by the host window:
+//   the page only reports its viewport so the shell can measure the chrome.
+// - Without it (standalone servoshell) the only way to hide the chrome is
+//   document fullscreen, which needs a user gesture: the first pointer down
+//   anywhere in the page asks for it. WebView2 skips this block entirely.
 if (window.__cfEngine === undefined) {
   apiFetch('/api/engine').then(function (info) {
     if (!info || info.active !== 'servo') return;
     window.__cfEngine = 'servo';
+    function reportMetrics() {
+      apiFetch('/api/window/metrics', {
+        method: 'POST',
+        body: JSON.stringify({
+          innerHeight: window.innerHeight,
+          innerWidth: window.innerWidth,
+          dpr: window.devicePixelRatio || 1
+        })
+      }).catch(function () {});
+    }
+    if (info.shell) {
+      reportMetrics();
+      window.addEventListener('resize', function () { setTimeout(reportMetrics, 60); });
+      return;
+    }
     function servoDuck() {
       if (document.fullscreenElement) return;
       var root = document.documentElement;

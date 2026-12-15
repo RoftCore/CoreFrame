@@ -703,6 +703,9 @@ SAVED_MODE = _read_mode_early()
 ENGINE = _read_engine_early()
 USE_SERVO = bool(IS_WIN and ENGINE == 'servo')
 ACTIVE_ENGINE = 'servo' if USE_SERVO else 'webview2'
+# True while the WinForms-free Win32 shell (coreframe/host/servo_shell.py) owns
+# the servo window. The page disables its fullscreen trick and reports metrics.
+SERVO_SHELL_ACTIVE = False
 
 # Boot splash: the bootloader's splash.png is the only loading screen; handlers in coreframe/host/boot.py.
 
@@ -850,6 +853,7 @@ def _engine_snapshot():
     info = _servo.servo_info()
     info['engine'] = saved
     info['active'] = ACTIVE_ENGINE
+    info['shell'] = SERVO_SHELL_ACTIVE
     info['restart_required'] = saved != ACTIVE_ENGINE
     return info
 
@@ -863,29 +867,41 @@ def _engine_save(engine):
 
 
 def _run_servo_ui(servo_path):
-    """Open the dashboard in a standalone servoshell window and block until it exits."""
-    import subprocess
-    from coreframe.host import servo as _servo
-    global ACTIVE_ENGINE
+    """Open the dashboard in the Win32 shell around servoshell; blocks.
+
+    Returns False only when the shell could not start (then the launcher falls
+    back to WebView2). On success it never returns: it exits the process after
+    the window closes.
+    """
+    from coreframe.host import servo_shell
+    global ACTIVE_ENGINE, SERVO_SHELL_ACTIVE
     ACTIVE_ENGINE = 'servo'
     url = f'http://{HOST}:{PORT}/?mode={SAVED_MODE}'
-    args = _servo.launch_args(servo_path, url, SAVED_MODE)
-    _trace(f'servo: launching {servo_path} mode={SAVED_MODE}')
+    _trace(f'servo: launching shell {servo_path} mode={SAVED_MODE}')
     _close_boot_splash()
-    proc = subprocess.Popen(args, cwd=os.path.dirname(servo_path))
+    icon = os.path.join(STATIC_DIR, 'favicon.ico')
+    shell = servo_shell.ServoShell(
+        servo_path, url, mode=SAVED_MODE, title='CoreFrame',
+        icon_path=icon if os.path.isfile(icon) else '',
+    )
     import coreframe.app as _app_mod
-    _app_mod._focus_callback = lambda: _servo.focus_window(proc.pid)
-    _app_mod._minimize_callback = lambda: _servo.minimize_window(proc.pid)
-    _app_mod._mode_callback = lambda m: _servo.set_window_mode(proc.pid, m)
-    _app_mod._shutdown_callback = lambda: (_servo.terminate(proc), os._exit(0))
+    _app_mod._focus_callback = shell.focus
+    _app_mod._minimize_callback = shell.minimize
+    _app_mod._mode_callback = shell.set_mode
+    _app_mod._shutdown_callback = shell.close
     _app_mod._engine_get_callback = _engine_snapshot
     _app_mod._engine_set_callback = _engine_save
+    SERVO_SHELL_ACTIVE = True
     try:
-        rc = proc.wait()
+        started = shell.run()
     except Exception as e:
-        _trace(f'servo wait error: {e}')
-        rc = -1
-    _trace(f'servo exited rc={rc}')
+        _trace(f'servo shell error: {e}')
+        started = False
+    SERVO_SHELL_ACTIVE = False
+    if not started:
+        _trace('servo: shell could not start; falling back to WebView2')
+        return False
+    _trace('servo: shell closed')
     os._exit(0)
 
 
