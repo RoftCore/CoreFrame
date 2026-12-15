@@ -1706,3 +1706,9 @@ except Exception as e:
     _trace(f'webview.start exception: {e}')
     log.exception('webview.start failed')
     raise
+finally:
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.thaw_all()
+    except Exception:
+        pass

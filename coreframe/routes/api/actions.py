@@ -31,6 +31,16 @@ def register_actions_routes(app, socketio):
         if action.startswith('_') or action.startswith('__'):
             return jsonify({'error': 'Action not allowed'}), 403
 
+        try:
+            from coreframe.extensions.scene_freeze import scene_freeze
+            if scene_freeze.is_frozen(ext_id):
+                return jsonify({
+                    'error': 'Extension is suspended while its scene is inactive',
+                    'suspended': True,
+                })
+        except Exception:
+            pass
+
         # ── Permission check for base level ────────────────────────
         perm = get_permission_manager()
         ext_config = extensions[ext_id]['config']
@@ -93,4 +103,3 @@ def register_actions_routes(app, socketio):
             return jsonify({'error': str(e)}), 500
 
     # ── Permission management routes ───────────────────────────────
-

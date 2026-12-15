@@ -52,6 +52,13 @@ async function executeMenuAction(extId, action, label) {
   const panelTitle = document.getElementById('result-panel-title');
   const panelBody = document.getElementById('result-panel-body');
 
+  // A menu for an off-scene extension is a foreground use: thaw its frozen children first.
+  try {
+    await apiFetch('/api/extensions/' + encodeURIComponent(extId) + '/wake', {
+      method: 'POST', body: '{}'
+    });
+  } catch (_) {}
+
   const hook = menuHooks[`${extId}:${action}`];
   if (hook) {
     panelTitle.textContent = label || action;

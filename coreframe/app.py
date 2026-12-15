@@ -147,6 +147,11 @@ def _do_restart():
     import time as _time
     log.info("Restart: instant reload triggered")
 
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.thaw_all()
+    except Exception:
+        pass
     _ext_isolation.stop_monitor()
 
     # 1. Stop realtime pollers first so no orphan thread survives the reload.
@@ -215,6 +220,11 @@ def _do_restart():
 def api_quit():
     log.info("Shutting down gracefully...")
     try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.thaw_all()
+    except Exception:
+        pass
+    try:
         socketio.stop()
     except RuntimeError as e:
 # The frozen host owns the server, so socketio has nothing to stop; uncaught it 500'd.
@@ -241,6 +251,11 @@ def api_quit():
 
 def _sigint_handler(signum, frame):
     log.info("Shutting down...")
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.thaw_all()
+    except Exception:
+        pass
     _ext_isolation.stop_monitor()
     os._exit(0)
 
@@ -257,6 +272,11 @@ def start_server(host='127.0.0.1', port=8420, debug=False):
     _logging.getLogger('werkzeug').setLevel(_logging.DEBUG if debug else _logging.WARNING)
 
     log.info("Starting server (instant mode)...")
+    try:
+        from coreframe.extensions.scene_freeze import scene_freeze
+        scene_freeze.recover()
+    except Exception:
+        pass
     def _initial_load_worker():
         # Held until the frontend asks, so the host can reserve the grid while loading; the timeout covers minimized mode.
         from coreframe.extensions.loader import wait_for_load_gate

@@ -96,8 +96,8 @@ def _poll_extension(ext_id, ext_data, interval_ms):
             _err_last_log = now
             _err_count = 0
     def _is_visible():
-        from coreframe.extensions.loader import widget_visible_anywhere
-        return widget_visible_anywhere(ext_id)
+        from coreframe.extensions.loader import widget_visible_in_active_scene
+        return widget_visible_in_active_scene(ext_id)
     # Every exit is logged; a silent break left widgets on "Loading..." with no cause.
     def _exit(reason):
         log.info("Realtime polling for %s stopped: %s", ext_id, reason)
@@ -121,8 +121,8 @@ def _poll_extension(ext_id, ext_data, interval_ms):
                 _exit("extension unloaded")
                 break
             if not _is_visible():
-# Hidden everywhere -> suspend polling; unhideWidget resumes it.
-                _exit("hidden in every scene")
+# Hidden in the active scene -> suspend polling; the supervisor resumes it.
+                _exit("hidden in active scene")
                 break
             tick = time.monotonic()
             values = {}
