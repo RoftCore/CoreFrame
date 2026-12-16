@@ -106,6 +106,51 @@ namespace CoreFrameStub
         }
 
         // Deploy next to the target and swap, so a half-written tree is never spawned.
+        // Defender and other file scanners open the freshly extracted files and can
+        // hold the tree for seconds. Directory.Move then answers "access denied"
+        // although nothing runs from it; wait for the scan instead of failing an
+        // install that needed 200 MB and 2,000 files.
+        private const int MoveAttempts = 20;
+        private const int MoveRetryMs = 500;
+
+        private static void MoveDirectoryWithRetry(string source, string dest, SplashForm splash)
+        {
+            Exception last = null;
+            for (int attempt = 1; attempt <= MoveAttempts; attempt++)
+            {
+                try
+                {
+                    Directory.Move(source, dest);
+                    return;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    last = ex;
+                }
+                catch (IOException ex)
+                {
+                    last = ex;
+                }
+                if (attempt == MoveAttempts) break;
+                try
+                {
+                    if (splash != null)
+                    {
+                        splash.SetStatus("Installing CoreFrame... retry " + attempt);
+                        Application.DoEvents();
+                    }
+                    Thread.Sleep(MoveRetryMs);
+                }
+                catch (Exception)
+                {
+                }
+            }
+            throw new IOException(
+                "The new version could not replace the installed host because its files " +
+                "are still locked (usually antivirus scanning the freshly extracted files). " +
+                "Close CoreFrame and open it again; the staged copy is reused.", last);
+        }
+
         private static void Deploy(string hostDir, SplashForm splash)
         {
             string tmp = hostDir + ".new";
@@ -160,13 +205,13 @@ namespace CoreFrameStub
 
             try
             {
-                Directory.Move(tmp, hostDir);
+                MoveDirectoryWithRetry(tmp, hostDir, splash);
             }
             catch (Exception)
             {
                 if (movedAway)
                 {
-                    try { Directory.Move(old, hostDir); } catch (Exception) { }
+                    try { MoveDirectoryWithRetry(old, hostDir, null); } catch (Exception) { }
                 }
                 throw;
             }
