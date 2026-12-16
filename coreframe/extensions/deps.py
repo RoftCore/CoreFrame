@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 import os
 import re
 import sys
@@ -8,24 +9,52 @@ import importlib.metadata
 
 from coreframe.config import log, SHARED_LIB_DIR
 
+_logging_lock = threading.Lock()
+
 
 def _restore_coreframe_logging():
-    """Re-attach our log handler after pip disturbed global logging state."""
+    """Re-attach our log handler after pip disturbed global logging state.
+
+    config.py attaches the rotating file handler to the *root* logger via
+    basicConfig and CoreFrame records reach it by propagation, so checking
+    only the CoreFrame logger's own handlers always missed it and added a
+    second handler for the same file: every line landed twice after the
+    first pip run. Look at both loggers, keep exactly one handler for
+    LOG_PATH (the rotating one when both exist), and add one only when
+    neither has it. Idempotent, including under concurrent pip runs.
+    """
     try:
         from coreframe.config import LOG_PATH
+        target = os.path.normcase(os.path.abspath(LOG_PATH))
         core = logging.getLogger('CoreFrame')
-        has_file = any(
-            isinstance(h, logging.FileHandler)
-            and getattr(h, 'baseFilename', '') == LOG_PATH
-            for h in list(core.handlers)
-        )
-        if not has_file:
-            fh = logging.FileHandler(LOG_PATH, encoding='utf-8')
-            fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
-            core.addHandler(fh)
-            log.info("CoreFrame file logging restored after pip run")
-        if core.getEffectiveLevel() > logging.INFO:
-            core.setLevel(logging.INFO)
+        root = logging.getLogger()
+        with _logging_lock:
+            if core.getEffectiveLevel() > logging.INFO:
+                core.setLevel(logging.INFO)
+            matches = [
+                (logger, handler)
+                for logger in (core, root)
+                for handler in list(logger.handlers)
+                if isinstance(handler, logging.FileHandler)
+                and os.path.normcase(os.path.abspath(
+                    getattr(handler, 'baseFilename', '') or '')) == target
+            ]
+            if matches:
+                keep = next(
+                    (match for match in matches
+                     if isinstance(match[1], logging.handlers.RotatingFileHandler)),
+                    matches[0],
+                )
+                for logger, handler in matches:
+                    if (logger, handler) != keep:
+                        logger.removeHandler(handler)
+                        handler.close()
+            else:
+                fh = logging.handlers.RotatingFileHandler(
+                    LOG_PATH, maxBytes=8 * 1024 * 1024, backupCount=3, encoding='utf-8')
+                fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+                core.addHandler(fh)
+                log.info("CoreFrame file logging restored after pip run")
     except Exception:
         pass
 

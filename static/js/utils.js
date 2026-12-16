@@ -288,36 +288,51 @@ if (window.__cfEngine === undefined) {
 // ── Inline SVG paint for Servo ────────────────────────────────────────────
 // Servo 0.9 rasterizes inline SVG separately and does not apply CSS-only
 // paint (class rules such as .feather stroke, .ic-conn-line stroke, .rz-outline
-// fill) to the shapes, so icons and connector arrows fall back to black or
-// disappear. Read the computed style of every shape and stamp fill / stroke /
-// stroke-width / stroke-dasharray as presentation attributes on the element;
-// CSS still wins in the computed style, so hover/selection changes are
-// re-stamped on the next pass. Runs after every feather.replace(), on DOM
-// mutations (debounced) and a couple of delayed passes for late renders.
+// fill, or stroke="currentColor" resolved through the CSS color) to the
+// shapes, so icons and connector arrows fall back to black or disappear. Read
+// the computed style of every shape and stamp fill / stroke / stroke-width /
+// stroke-dasharray as presentation attributes on the element; CSS still wins
+// in the computed style, so hover/selection changes are re-stamped on the
+// next pass. Stamping the shapes alone is not enough: Servo rasterizes the
+// SVG once and changing presentation attributes on child shapes does not
+// invalidate that raster (verified 2026-12-16: static icons stayed black
+// with correct attributes), while touching an attribute on the root <svg>
+// does. So every SVG whose shapes changed gets its root touched once. Runs
+// after every feather.replace(), on DOM mutations (debounced) and a couple
+// of delayed passes for late renders.
 (function () {
   var CF_PAINT_PROPS = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray',
                         'stroke-linecap', 'stroke-linejoin', 'fill-opacity',
                         'stroke-opacity', 'opacity'];
   function paintElement(el) {
     var cs;
-    try { cs = window.getComputedStyle(el); } catch (e) { return; }
-    if (!cs) return;
+    try { cs = window.getComputedStyle(el); } catch (e) { return false; }
+    if (!cs) return false;
+    var changed = false;
     for (var p = 0; p < CF_PAINT_PROPS.length; p++) {
       var name = CF_PAINT_PROPS[p];
       var val = cs.getPropertyValue(name);
       if (!val) continue;
       val = String(val).replace(/"/g, '');
-      if (name === 'fill' && val === 'none') { el.setAttribute('fill', 'none'); continue; }
       if (name === 'stroke' && val === 'none') { continue; }
-      if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+      if (el.getAttribute(name) !== val) { el.setAttribute(name, val); changed = true; }
     }
+    return changed;
   }
   function cfPaintSvgs(root) {
     try {
       var scope = root && root.querySelectorAll ? root : document;
       var shapes = scope.querySelectorAll(
         'svg path, svg line, svg circle, svg rect, svg ellipse, svg polyline, svg polygon, svg use');
-      for (var i = 0; i < shapes.length; i++) paintElement(shapes[i]);
+      var touched = [];
+      for (var i = 0; i < shapes.length; i++) {
+        if (!paintElement(shapes[i])) continue;
+        var svg = shapes[i].closest ? shapes[i].closest('svg') : null;
+        if (svg && touched.indexOf(svg) === -1) touched.push(svg);
+      }
+      for (var j = 0; j < touched.length; j++) {
+        touched[j].setAttribute('data-cf-paint', '1');
+      }
     } catch (e) {}
   }
   window.cfPaintSvgs = cfPaintSvgs;

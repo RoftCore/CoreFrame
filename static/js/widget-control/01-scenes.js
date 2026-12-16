@@ -165,6 +165,9 @@
       });
       mark('hide', t0);
       s.applySavedLayouts();
+      // A scrolled scene must not leave the next one showing its bottom rows.
+      var mainEl = document.getElementById('main');
+      if (mainEl) mainEl.scrollTop = 0;
       mark('layouts', t0);
       s.applyWidgetStyles();
       mark('styles', t0);

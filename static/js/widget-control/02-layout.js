@@ -428,7 +428,10 @@
     var grid = document.querySelector('.widget-grid');
     if (grid) {
       grid.style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
-      grid.style.gridTemplateRows = 'repeat(' + rows + ', 1fr)';
+      grid.style.gridTemplateRows = 'repeat(' + rows + ', minmax(var(--widget-row-min), 1fr))';
+      // Floor height for the scene: rows at their minimum plus gaps. Taller
+      // than #main means #main scrolls; shorter and flex stretches to fill.
+      grid.style.minHeight = 'calc(' + rows + ' * var(--widget-row-min) + ' + (rows - 1) * 8 + 'px)';
     }
     var sw = s.sceneWidgets();
     for (var extId in sw) {
@@ -920,8 +923,10 @@
     }
 
     function pixelToRowClamped(metrics, py) {
-      var ghostTop = py - ghostH / 2;
-      var ghostBottom = py + ghostH / 2;
+      // py is viewport coords, cells are grid-local: with the scene scrolled
+      // rect.top is negative and skipping it shifts every target row down.
+      var ghostTop = py - ghostH / 2 - metrics.rect.top;
+      var ghostBottom = ghostTop + ghostH;
       var rowPitch = getGridRowPitch(metrics.grid);
       var gap = parseFloat(getComputedStyle(metrics.grid).rowGap || getComputedStyle(metrics.grid).gap) || 8;
       var bestRow = 1;
@@ -940,8 +945,8 @@
 
 // Cached twin of pixelToRowClamped: same math, reads the per-gesture snapshot.
     function pixelToRowCached(metrics, py) {
-      var ghostTop = py - ghostH / 2;
-      var ghostBottom = py + ghostH / 2;
+      var ghostTop = py - ghostH / 2 - metrics.rect.top;
+      var ghostBottom = ghostTop + ghostH;
       var rowPitch = metrics.rowPitch;
       var gap = metrics.rowGap;
       var bestRow = 1;
@@ -1343,6 +1348,21 @@
         _wasDragged = true;
       }
 
+      // Edge autoscroll, same step as resize: dragging toward a row below
+      // the fold scrolls the scene. grabTop shifts by the real delta so the
+      // transform keeps the ghost under the cursor after the layout moves.
+      var mainEl = document.getElementById('main');
+      if (mainEl) {
+        var mainRect = mainEl.getBoundingClientRect();
+        var want = e.clientY > mainRect.bottom - 24 ? 12
+          : (e.clientY < mainRect.top + 24 ? -12 : 0);
+        if (want) {
+          var before = mainEl.scrollTop;
+          mainEl.scrollTop += want;
+          grabTop -= mainEl.scrollTop - before;
+        }
+      }
+
       // One layout read per frame; pitch/gap come from the grab snapshot.
       var metrics = refreshDragRect() || _dragCache;
       if (!metrics) return;
@@ -1673,7 +1693,8 @@
     if (!s.editMode) return;
     s.editMode = false;
     var grid = document.querySelector('.widget-grid');
-    if (grid) { grid.style.minHeight = ''; grid.style.position = ''; removeGridOverlay(grid); }
+    // minHeight stays: it is the scene floor applySavedLayouts set, not edit state.
+    if (grid) { grid.style.position = ''; removeGridOverlay(grid); }
     window.removeEventListener('resize', redrawOverlay);
     document.body.classList.remove('edit-mode');
     if (document._editCleanup) { document._editCleanup(); document._editCleanup = null; }

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import os
+import sys
 import json
 import time
 import shutil
@@ -11,7 +12,8 @@ from flask import request, jsonify
 
 from coreframe.config import (log, EXTENSIONS_DIR, MARKETPLACE_URL,
                              MARKETPLACE_DEFAULT_URL, MARKETPLACE_FALLBACK_URL, PROVIDERS_PATH)
-from coreframe.utils import _is_safe_url
+from coreframe.utils import (_is_safe_url, _normalize_archive_member,
+                             _plan_archive_extraction, _extract_archive_plan)
 from coreframe.extensions import extensions, failed_extensions
 from coreframe.extensions.loader import _load_single_extension, _sync_extension_lib
 from coreframe.extensions.deps import _ensure_extension_deps_async
@@ -56,6 +58,39 @@ def _ext_versions(ext_info):
     return versions
 
 
+def _current_platform():
+    return 'windows' if sys.platform.startswith('win') else 'linux'
+
+
+def _annotate_platform_compat(registry):
+    """Copy of a registry with platform_compatible marked per extension for the UI.
+
+    A missing or empty ``platforms`` list means every platform (the manifest
+    default in docs/EXTENSIONS.md); only an explicit list can exclude the
+    current one. Marking only: installing stays allowed, the loader is the
+    one that refuses a mismatch at load time.
+    """
+    if not isinstance(registry, dict):
+        return registry
+    current = _current_platform()
+    annotated = dict(registry)
+    annotated['current_platform'] = current
+    extensions = []
+    for ext in registry.get('extensions') or []:
+        if not isinstance(ext, dict):
+            extensions.append(ext)
+            continue
+        ext = dict(ext)
+        platforms = ext.get('platforms')
+        if isinstance(platforms, (list, tuple)) and platforms:
+            ext['platform_compatible'] = current in [str(p).strip().lower() for p in platforms]
+        else:
+            ext['platform_compatible'] = True
+        extensions.append(ext)
+    annotated['extensions'] = extensions
+    return annotated
+
+
 # Install machinery lives in marketplace_install.py; imported here for its routes.
 from coreframe.routes.marketplace_install import (
     BACKUP_DIR, _stop_for_replace, _kill_locks, _backup_target,
@@ -83,12 +118,12 @@ def register_marketplace_routes(app, socketio):
         global MARKETPLACE_CACHE, MARKETPLACE_CACHE_TIME
         now = time.time()
         if MARKETPLACE_CACHE and now - MARKETPLACE_CACHE_TIME < 120:
-            return jsonify(MARKETPLACE_CACHE)
+            return jsonify(_annotate_platform_compat(MARKETPLACE_CACHE))
         try:
             data = _fetch_registry()
             MARKETPLACE_CACHE = data
             MARKETPLACE_CACHE_TIME = now
-            return jsonify(data)
+            return jsonify(_annotate_platform_compat(data))
         except Exception as e:
             log.error("Marketplace fetch failed: %s", e)
             return jsonify({'error': str(e)}), 502
@@ -166,23 +201,44 @@ def register_marketplace_routes(app, socketio):
         backup = None
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
-            names = zf.namelist()
+            # Normalized names: a Windows-packed zip writes static\script.js,
+            # which must land in static/ on Linux too, wrapper included.
+            members = [(n, _normalize_archive_member(n)) for n in zf.namelist()]
             mi_ext_config_path = None
-            for n in names:
-                base = n.split('/')[-1]
-                if base == 'extension.json':
+            mi_ext_config_rel = None
+            for n, rel in members:
+                if rel.split('/')[-1] == 'extension.json':
                     mi_ext_config_path = n
+                    mi_ext_config_rel = rel
                     break
             # The wrapper is the dir holding extension.json, not the first path segment (pitfall 48).
             prefix = ''
-            if mi_ext_config_path and '/' in mi_ext_config_path:
-                candidate = mi_ext_config_path.rsplit('/', 1)[0] + '/'
-                if all(n.endswith('/') or n.startswith(candidate) for n in names):
+            if mi_ext_config_rel and '/' in mi_ext_config_rel:
+                candidate = mi_ext_config_rel.rsplit('/', 1)[0] + '/'
+                if all(not rel or rel == candidate.rstrip('/') or rel.startswith(candidate)
+                       for _n, rel in members):
                     prefix = candidate
             mi_config = None
             if mi_ext_config_path:
                 mi_config = json.loads(zf.read(mi_ext_config_path))
-            mi_static_assets = set(mi_config.get('js_modules', []) + mi_config.get('css_modules', [])) if mi_config else set()
+            mi_static_assets = set()
+            if mi_config:
+                for asset in mi_config.get('js_modules', []) + mi_config.get('css_modules', []):
+                    try:
+                        mi_static_assets.add(_normalize_archive_member(asset))
+                    except ValueError:
+                        continue
+
+            def _map_rel(rel):
+                if prefix and rel.startswith(prefix):
+                    rel = rel[len(prefix):]
+                if rel in mi_static_assets and not rel.startswith('static/'):
+                    rel = 'static/' + rel
+                return rel or None
+
+            # Validate the whole archive before the installed copy is moved
+            # aside, so a hostile zip never disturbs a working extension.
+            plan = _plan_archive_extraction(zf, _map_rel)
 
             if os.path.isdir(target):
                 backup = _backup_target(ext_id)
@@ -196,21 +252,7 @@ def register_marketplace_routes(app, socketio):
                             raise
                         time.sleep(0.5)
 
-            os.makedirs(target, exist_ok=True)
-            for n in names:
-                if n.endswith('/'):
-                    continue
-                rel = n[len(prefix):] if prefix and n.startswith(prefix) else n
-                if not rel:
-                    continue
-                if '..' in rel.split('/') or rel.startswith('/') or os.path.isabs(rel):
-                    raise ValueError(f'unsafe path in archive: {n}')
-                if rel in mi_static_assets and not rel.startswith('static/'):
-                    rel = os.path.join('static', rel)
-                dest = os.path.join(target, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, 'wb') as out:
-                    out.write(zf.read(n))
+            _extract_archive_plan(zf, target, plan)
             zf.close()
         except Exception as e:
             _restore_backup(target, backup, ext_id)
@@ -267,7 +309,7 @@ def register_marketplace_routes(app, socketio):
             req = urllib.request.Request(url)
             with urllib.request.urlopen(req, timeout=10) as r:
                 data = json.loads(r.read())
-            return jsonify(data)
+            return jsonify(_annotate_platform_compat(data))
         except Exception as e:
             return jsonify({'error': str(e)}), 502
 
@@ -316,14 +358,8 @@ def register_marketplace_routes(app, socketio):
             req = urllib.request.Request(download_url)
             with urllib.request.urlopen(req, timeout=30) as r:
                 zip_data = r.read()
-            import zipfile as _zipfile, io as _io
-            with _zipfile.ZipFile(_io.BytesIO(zip_data)) as zf:
-                for member in zf.namelist():
-                    member_path = os.path.realpath(os.path.join(target, member))
-                    target_real = os.path.realpath(target)
-                    if not member_path.startswith(target_real):
-                        raise ValueError(f"Zip Slip: {member} escapes target directory")
-                zf.extractall(target)
+            with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
+                _extract_archive_plan(zf, target, _plan_archive_extraction(zf))
         except Exception as e:
             shutil.rmtree(target, ignore_errors=True)
             return jsonify({'error': f'Download failed: {e}'}), 500

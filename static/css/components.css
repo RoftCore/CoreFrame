@@ -5,7 +5,12 @@
   border-radius: var(--radius-md);
   padding: 10px;
   transition: all var(--transition-fast);
-  backdrop-filter: blur(4px);
+  /* No backdrop-filter here on purpose: widgets cover most of the viewport
+     and realtime polling repaints them ~12x/s, so a blur over that area is
+     the dashboard's dominant idle cost (measured 74% -> 14% of a core in
+     Servo software rendering; also wasted GPU/battery in Chromium).
+     The near-opaque --bg-widget keeps the same look over scene backgrounds.
+     Blur stays only on small, transient surfaces (modals, mode bar). */
   position: relative;
   overflow: hidden;
 }

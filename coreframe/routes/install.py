@@ -10,6 +10,8 @@ import threading
 from flask import request, jsonify
 
 from coreframe.config import log, EXTENSIONS_DIR, REGISTRY_PATH
+from coreframe.utils import (_normalize_archive_member, _plan_archive_extraction,
+                             _extract_archive_plan)
 from coreframe.extensions import (
     extensions, failed_extensions, _ext_isolation,
     _load_single_extension, _sync_extension_lib, _start_polling,
@@ -73,14 +75,19 @@ def register_install_routes(app, socketio):
             return jsonify({'error': 'File must be a .zip'}), 400
         try:
             zf = zipfile.ZipFile(io.BytesIO(f.read()))
-            names = zf.namelist()
-            has_subdir = any(n.count('/') >= 1 and n.split('/')[-1] == 'extension.json' for n in names)
+            # Normalized names: a Windows-packed zip writes static\script.js,
+            # which must land in static/ on Linux too, wrapper included.
+            members = [(n, _normalize_archive_member(n)) for n in zf.namelist()]
+            has_subdir = any('/' in rel and rel.split('/')[-1] == 'extension.json'
+                             for _n, rel in members)
             ext_config = None
+            ext_config_rel = None
             ext_main = None
-            for n in names:
-                base = n.split('/')[-1]
+            for n, rel in members:
+                base = rel.split('/')[-1]
                 if base == 'extension.json':
                     ext_config = n
+                    ext_config_rel = rel
                 elif base == 'main.py':
                     ext_main = n
             if not ext_config or not ext_main:
@@ -88,9 +95,32 @@ def register_install_routes(app, socketio):
             cfg_data = json.loads(zf.read(ext_config))
             ext_id = cfg_data.get('id')
             if not ext_id:
-                parts = ext_config.split('/')
+                parts = ext_config_rel.split('/')
                 ext_id = parts[0] if len(parts) >= 2 else f.filename.replace('.zip', '')
             ext_name = cfg_data.get('name', ext_id)
+            static_assets_install = set()
+            for asset in cfg_data.get('js_modules', []) + cfg_data.get('css_modules', []):
+                try:
+                    static_assets_install.add(_normalize_archive_member(asset))
+                except ValueError:
+                    continue
+            prefix = ''
+            if has_subdir and '/' in ext_config_rel:
+                prefix = ext_config_rel.rsplit('/', 1)[0] + '/'
+
+            def _map_rel(rel):
+                if prefix and rel.startswith(prefix):
+                    rel = rel[len(prefix):]
+                elif has_subdir:
+                    parts = rel.split('/')
+                    rel = '/'.join(parts[1:]) if len(parts) >= 2 else parts[-1]
+                if rel in static_assets_install and not rel.startswith('static/'):
+                    rel = 'static/' + rel
+                return rel or None
+
+            # Validate the whole archive before the installed copy is removed,
+            # so a hostile zip never disturbs a working extension.
+            plan = _plan_archive_extraction(zf, _map_rel)
             target = os.path.join(EXTENSIONS_DIR, ext_id)
             existing_cfg = os.path.join(target, 'extension.json')
             if os.path.exists(existing_cfg):
@@ -104,31 +134,7 @@ def register_install_routes(app, socketio):
                 shutil.rmtree(target, ignore_errors=True)
             elif os.path.exists(target):
                 shutil.rmtree(target, ignore_errors=True)
-            static_assets_install = set(cfg_data.get('js_modules', []) + cfg_data.get('css_modules', []))
-            prefix = ''
-            if has_subdir and ext_config.count('/') >= 1:
-                prefix = ext_config.rsplit('/', 1)[0] + '/'
-            os.makedirs(target, exist_ok=True)
-            for n in names:
-                if n.endswith('/'):
-                    continue
-                if prefix and n.startswith(prefix):
-                    rel = n[len(prefix):]
-                elif has_subdir:
-                    parts = n.split('/')
-                    rel = '/'.join(parts[1:]) if len(parts) >= 2 else parts[-1]
-                else:
-                    rel = n
-                if not rel:
-                    continue
-                if '..' in rel or rel.startswith('/'):
-                    continue
-                if rel in static_assets_install and not rel.startswith('static/'):
-                    rel = os.path.join('static', rel)
-                dest = os.path.join(target, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, 'wb') as out:
-                    out.write(zf.read(n))
+            _extract_archive_plan(zf, target, plan)
             zf.close()
             registry = ext_state.read_json(REGISTRY_PATH)
             registry[ext_id] = {
@@ -329,9 +335,12 @@ def register_install_routes(app, socketio):
                         if f in ('config.json',):
                             continue
                         full = os.path.join(root, f)
-                        rel = os.path.relpath(full, ext_path)
+                        # Zip arcnames are POSIX paths: relpath on Windows
+                        # would pack static\script.js, which no Linux
+                        # installer could serve from static/.
+                        rel = os.path.relpath(full, ext_path).replace(os.sep, '/')
                         if rel in static_assets and not rel.startswith('static/'):
-                            rel = os.path.join('static', rel)
+                            rel = 'static/' + rel
                         zf.write(full, rel)
 
                 if author:
