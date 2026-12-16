@@ -113,9 +113,19 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
   Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if CoreFrame
   dies or is killed the renderer closes too instead of leaving an orphan window.
   The page picks the OS cursor through `WebViewDelegate::notify_cursor_changed`.
-- Known limits: WGL context (no `no-wgl`/ANGLE yet); IME composition forwarding
-  exists but has not been exercised with a real IME; accessibility (accesskit)
-  is not wired to a screen reader.
+- SVG paint: Servo drops CSS-only paint on inline SVG (class rules for fill /
+  stroke), which turned feather icons and connector arrows black or invisible.
+  `static/js/utils.js` stamps `fill` / `stroke` / `stroke-width` /
+  `stroke-dasharray` from `getComputedStyle` onto every SVG shape after
+  `feather.replace()`, on DOM mutations and on delayed passes; extensions should
+  also put paint in presentation attributes on dynamic SVG (ideas_canvas does).
+- Known limits: WGL context (no `no-wgl`/ANGLE yet); **contenteditable rich
+  editors do not accept text yet** (Servo 0.9.0 still has
+  `EditingContext::Document` as TODO — plain `<input>`/`<textarea>` and
+  cross-origin iframes work, Lexical/ProseMirror editors such as the DSH web
+  card do not: use Settings > Engine > WebView2 and restart when typing there
+  matters); IME composition forwarding exists but has not been exercised with a
+  real IME; accessibility (accesskit) is not wired to a screen reader.
 
 ## JS bridge
 Window operations are engine-agnostic: the page calls `cfFocusWindow()`,

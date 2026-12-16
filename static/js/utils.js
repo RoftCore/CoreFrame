@@ -284,3 +284,84 @@ if (window.__cfEngine === undefined) {
     window.addEventListener('resize', function () { setTimeout(reportMetrics, 60); });
   }).catch(function () {});
 }
+
+// ── Inline SVG paint for Servo ────────────────────────────────────────────
+// Servo 0.9 rasterizes inline SVG separately and does not apply CSS-only
+// paint (class rules such as .feather stroke, .ic-conn-line stroke, .rz-outline
+// fill) to the shapes, so icons and connector arrows fall back to black or
+// disappear. Read the computed style of every shape and stamp fill / stroke /
+// stroke-width / stroke-dasharray as presentation attributes on the element;
+// CSS still wins in the computed style, so hover/selection changes are
+// re-stamped on the next pass. Runs after every feather.replace(), on DOM
+// mutations (debounced) and a couple of delayed passes for late renders.
+(function () {
+  var CF_PAINT_PROPS = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray',
+                        'stroke-linecap', 'stroke-linejoin', 'fill-opacity',
+                        'stroke-opacity', 'opacity'];
+  function paintElement(el) {
+    var cs;
+    try { cs = window.getComputedStyle(el); } catch (e) { return; }
+    if (!cs) return;
+    for (var p = 0; p < CF_PAINT_PROPS.length; p++) {
+      var name = CF_PAINT_PROPS[p];
+      var val = cs.getPropertyValue(name);
+      if (!val) continue;
+      val = String(val).replace(/"/g, '');
+      if (name === 'fill' && val === 'none') { el.setAttribute('fill', 'none'); continue; }
+      if (name === 'stroke' && val === 'none') { continue; }
+      if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+    }
+  }
+  function cfPaintSvgs(root) {
+    try {
+      var scope = root && root.querySelectorAll ? root : document;
+      var shapes = scope.querySelectorAll(
+        'svg path, svg line, svg circle, svg rect, svg ellipse, svg polyline, svg polygon, svg use');
+      for (var i = 0; i < shapes.length; i++) paintElement(shapes[i]);
+    } catch (e) {}
+  }
+  window.cfPaintSvgs = cfPaintSvgs;
+
+  function cfHookFeather() {
+    if (!window.feather || typeof window.feather.replace !== 'function' ||
+        window.feather.replace.__cfPaint) return false;
+    var orig = window.feather.replace;
+    window.feather.replace = function () {
+      var out = orig.apply(this, arguments);
+      cfPaintSvgs(document);
+      return out;
+    };
+    window.feather.replace.__cfPaint = true;
+    return true;
+  }
+  if (!cfHookFeather()) {
+    var tries = 0;
+    var timer = setInterval(function () {
+      if (cfHookFeather() || ++tries > 60) clearInterval(timer);
+    }, 50);
+  }
+
+  var repaintTimer = null;
+  function scheduleRepaint() {
+    if (repaintTimer) return;
+    repaintTimer = setTimeout(function () {
+      repaintTimer = null;
+      cfPaintSvgs(document);
+    }, 180);
+  }
+  function startObservers() {
+    try {
+      var mo = new MutationObserver(scheduleRepaint);
+      mo.observe(document.body, { childList: true, subtree: true, attributes: true,
+                                  attributeFilter: ['class', 'style', 'hidden'] });
+    } catch (e) {}
+    cfPaintSvgs(document);
+    setTimeout(function () { cfPaintSvgs(document); }, 400);
+    setTimeout(function () { cfPaintSvgs(document); }, 1500);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startObservers);
+  } else {
+    startObservers();
+  }
+})();
