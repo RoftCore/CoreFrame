@@ -171,6 +171,36 @@ function showInstallConfirm(extName, extId) {
 
 // ── Marketplace ───────────────────────────────────────────────────
 
+// Registry entries carry `platforms` (e.g. ["windows"]); the UI runs on the
+// host machine, so the browser's OS is the install target. Unknown OS or a
+// missing list means no verdict: never block an install on a guess.
+function cfPlatformWarning(ext) {
+  var list = (ext && Array.isArray(ext.platforms)) ? ext.platforms : [];
+  if (!list.length) return '';
+  var ua = (navigator.userAgent || '') + ' ' + (navigator.platform || '');
+  var current = /windows|win32|win64/i.test(ua) ? 'windows'
+    : /linux|x11/i.test(ua) ? 'linux'
+    : /macintosh|mac os|darwin/i.test(ua) ? 'macos' : '';
+  if (!current) return '';
+  var norm = list.map(function (p) {
+    p = String(p).toLowerCase();
+    return (p === 'darwin' || p === 'mac' || p === 'osx') ? 'macos' : p;
+  });
+  if (norm.indexOf(current) >= 0) return '';
+  var label = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
+  var names = norm.map(function (p) { return label[p] || p; }).join(', ');
+  return 'Not available for ' + (label[current] || current) + ' (' + names + ' only)';
+}
+
+function cfPlatformWarningEl(ext) {
+  var text = cfPlatformWarning(ext);
+  if (!text) return null;
+  var el = document.createElement('div');
+  el.className = 'mkt-platform-warning';
+  el.textContent = text;
+  return el;
+}
+
 function showMarketplaceList(choiceOverlay) {
   if (!choiceOverlay && document.querySelector('.pkg-overlay')) return;
   var overlay = choiceOverlay || document.createElement('div');
@@ -295,6 +325,8 @@ function showMarketplaceList(choiceOverlay) {
       descEl.textContent = ext.description || '';
       card.appendChild(nameEl);
       card.appendChild(descEl);
+      var platformWarn = cfPlatformWarningEl(ext);
+      if (platformWarn) card.appendChild(platformWarn);
 
       if (available.length > 1) {
         var vRow = document.createElement('div');
@@ -332,10 +364,14 @@ function showMarketplaceList(choiceOverlay) {
       function paintButton() {
         btn.style.color = '';
         btn.style.borderColor = '';
+        btn.disabled = false;
         if (!installedVersion) {
           btnMode = 'install';
           btn.className = 'pkg-btn pkg-btn-primary';
           btn.textContent = 'Install';
+          // Wrong-platform installs only fail later; say so up front.
+          // An installed copy keeps its button (uninstall must still work).
+          if (platformWarn) btn.disabled = true;
           return;
         }
         if (selected === installedVersion) {
@@ -522,6 +558,7 @@ function showProviderMarketplace(provider) {
       var descEl = document.createElement('div');
       descEl.className = 'mkt-card-desc';
       descEl.textContent = ext.description || '';
+      var platformWarn = cfPlatformWarningEl(ext);
       var btn = document.createElement('button');
       if (installed) {
         btn.className = 'pkg-btn mkt-installed-btn';
@@ -536,6 +573,7 @@ function showProviderMarketplace(provider) {
       } else {
         btn.className = 'pkg-btn pkg-btn-primary';
         btn.textContent = 'Install';
+        if (platformWarn) btn.disabled = true;
         btn.addEventListener('click', function () {
           btn.textContent = '...'; btn.disabled = true;
           apiFetch('/api/providers/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider_url: provider.url, ext_id: ext.id }) }).then(function (res) {
@@ -545,7 +583,9 @@ function showProviderMarketplace(provider) {
           });
         });
       }
-      card.appendChild(nameEl); card.appendChild(descEl); card.appendChild(btn);
+      card.appendChild(nameEl); card.appendChild(descEl);
+      if (platformWarn) card.appendChild(platformWarn);
+      card.appendChild(btn);
       grid.appendChild(card);
     });
     body.innerHTML = '';

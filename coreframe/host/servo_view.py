@@ -7,16 +7,161 @@ windowed/frameless/fullscreen) with Win32, the same contract the page uses via
 /api/window/*. This is the path that removes the WebView2 dependency.
 
 Ladder in the launcher: cfview -> legacy servoshell shell -> WebView2.
+
+Experimental viewer: a cfview built against Servo with
+viewer/patches/beforeinput-data.patch applied (stock Servo 0.9.0 fires
+beforeinput with data:null in contenteditable, breaking Lexical editors).
+It is never bundled and never the default: it ships as a separate release
+asset (cfview-servo-experimental.zip) and only users who explicitly download
+it from Settings > Engine run patched Servo. When the fix lands upstream
+and the pinned Servo version moves past it, this whole section, the CI job
+and the asset go away. See docs/ENGINES.md.
 """
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
+import zipfile
 
 IS_WIN = os.name == 'nt'
+
+# ── Experimental viewer (patched Servo, opt-in download) ────────────────
+#
+# The asset is versioned by the Servo it patches, not by CoreFrame, so one
+# pinned build serves every CoreFrame release until the patch changes. The
+# maintainer publishes the zip built by the cfview-experimental CI job under
+# EXPERIMENTAL_TAG once, then pins its SHA-256 here; until the hash is
+# pinned the download fails closed. Never follow "latest": the hash is the
+# trust anchor, exactly as with servoshell in servo.py. The exe is not
+# Authenticode-signed, so the UI must warn about SmartScreen before download.
+EXPERIMENTAL_SERVO_VERSION = '0.9.0'
+EXPERIMENTAL_TAG = 'viewer-experimental-servo-0.9.0-1'
+EXPERIMENTAL_ASSET = 'cfview-servo-experimental.zip'
+EXPERIMENTAL_URL = (
+    'https://github.com/RoftCore/CoreFrame/releases/download/'
+    + EXPERIMENTAL_TAG + '/' + EXPERIMENTAL_ASSET
+)
+# TODO(maintainer): fill from the cfview-experimental CI job output
+# ("cfview-servo-experimental.zip sha256: ...") after publishing the asset
+# under EXPERIMENTAL_TAG. Empty means "not published yet": no download.
+EXPERIMENTAL_SHA256 = ''
+EXPERIMENTAL_EXE = 'cfview.exe'
+
+
+def experimental_install_dir(localappdata=None):
+    localappdata = localappdata or os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(localappdata, 'CoreFrame', 'viewer', 'experimental')
+
+
+def experimental_viewer_path(env=None, localappdata=None):
+    """Installed experimental cfview.exe, or None. Installing is the opt-in."""
+    env = os.environ if env is None else env
+    localappdata = localappdata or env.get('LOCALAPPDATA') or ''
+    if not localappdata:
+        return None
+    path = os.path.join(experimental_install_dir(localappdata), EXPERIMENTAL_EXE)
+    return path if os.path.isfile(path) else None
+
+
+def experimental_info(env=None, localappdata=None):
+    """What the settings page needs to render the experimental download.
+
+    The Settings UI and its route are not wired yet; this is the host-side
+    contract for them (available / installed / pinned hash / SmartScreen).
+    """
+    path = experimental_viewer_path(env, localappdata)
+    return {
+        'available': bool(EXPERIMENTAL_SHA256),
+        'installed': bool(path),
+        'path': path or '',
+        'servo_version': EXPERIMENTAL_SERVO_VERSION,
+        'url': EXPERIMENTAL_URL,
+        'sha256': EXPERIMENTAL_SHA256,
+        'signed': False,
+    }
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def install_experimental_from_zip(zip_path, dest):
+    """Extract the experimental viewer into `dest` after checking the hash.
+
+    The zip is flat (cfview.exe, beforeinput-data.patch,
+    README-experimental.md). Path traversal is rejected and nothing is
+    extracted before the SHA-256 matches the pinned value. The binary is
+    never executed during installation.
+    """
+    if not EXPERIMENTAL_SHA256:
+        raise ValueError('experimental viewer is not published yet (no pinned hash)')
+    actual = _sha256_file(zip_path)
+    if actual.lower() != EXPERIMENTAL_SHA256.lower():
+        raise ValueError('experimental viewer zip hash mismatch: %s' % actual)
+    os.makedirs(dest, exist_ok=True)
+    root = os.path.realpath(dest)
+    with zipfile.ZipFile(zip_path) as zf:
+        names = [m.filename.replace('\\', '/') for m in zf.infolist()]
+        if EXPERIMENTAL_EXE not in names:
+            raise ValueError('%s not found in the archive' % EXPERIMENTAL_EXE)
+        for member, name in zip(zf.infolist(), names):
+            if not name or name.endswith('/'):
+                continue
+            target = os.path.realpath(os.path.join(dest, name))
+            if not (target == root or target.startswith(root + os.sep)):
+                raise ValueError('unsafe path in archive: %s' % name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(member) as src, open(target, 'wb') as out:
+                shutil.copyfileobj(src, out)
+    exe = os.path.join(dest, EXPERIMENTAL_EXE)
+    if not os.path.isfile(exe):
+        raise ValueError('extraction finished without %s' % EXPERIMENTAL_EXE)
+    return exe
+
+
+def download_and_install_experimental(localappdata=None, opener=None):
+    """Fetch the pinned experimental viewer, verify it and unpack it.
+
+    Mirrors servo.download_and_install: never runs the binary, never
+    downloads 'latest', and a hash mismatch aborts before anything is
+    written outside the temp folder.
+    """
+    if not EXPERIMENTAL_SHA256:
+        raise ValueError('experimental viewer is not published yet (no pinned hash)')
+    dest = experimental_install_dir(localappdata)
+    target = os.path.join(dest, EXPERIMENTAL_EXE)
+    if os.path.isfile(target):
+        return target
+    open_url = opener or urllib.request.urlopen
+    fd, zip_path = tempfile.mkstemp(prefix='CoreFrame-cfview-experimental-', suffix='.zip')
+    os.close(fd)
+    try:
+        with open_url(EXPERIMENTAL_URL, timeout=60) as response, open(zip_path, 'wb') as out:
+            shutil.copyfileobj(response, out)
+        return install_experimental_from_zip(zip_path, dest)
+    finally:
+        try:
+            os.unlink(zip_path)
+        except OSError:
+            pass
+
+
+def uninstall_experimental(localappdata=None):
+    """Remove the experimental viewer; the bundled cfview takes over again."""
+    dest = experimental_install_dir(localappdata)
+    shutil.rmtree(dest, ignore_errors=True)
+    return not os.path.isdir(dest)
 
 _WS_POPUP = 0x80000000
 _WS_VISIBLE = 0x10000000
@@ -36,12 +181,20 @@ _WM_CLOSE = 0x0010
 
 
 def viewer_candidates(env=None):
-    """Where cfview.exe may live, in priority order."""
+    """Where cfview.exe may live, in priority order.
+
+    An installed experimental viewer outranks the bundled cfview: installing
+    it was an explicit opt-in, and deleting its folder opts back out. The
+    env override still wins over both, for development.
+    """
     env = os.environ if env is None else env
     out = []
     override = env.get('COREFRAME_VIEWER_PATH')
     if override:
         out.append(override)
+    experimental = experimental_viewer_path(env)
+    if experimental:
+        out.append(experimental)
     here = os.path.dirname(os.path.abspath(sys.argv[0]))
     meipass = getattr(sys, '_MEIPASS', '')
     exe_dir = os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else ''

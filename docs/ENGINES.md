@@ -119,13 +119,57 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
   `stroke-dasharray` from `getComputedStyle` onto every SVG shape after
   `feather.replace()`, on DOM mutations and on delayed passes; extensions should
   also put paint in presentation attributes on dynamic SVG (ideas_canvas does).
-- Known limits: WGL context (no `no-wgl`/ANGLE yet); **contenteditable rich
-  editors do not accept text yet** (Servo 0.9.0 still has
-  `EditingContext::Document` as TODO — plain `<input>`/`<textarea>` and
-  cross-origin iframes work, Lexical/ProseMirror editors such as the DSH web
-  card do not: use Settings > Engine > WebView2 and restart when typing there
-  matters); IME composition forwarding exists but has not been exercised with a
-  real IME; accessibility (accesskit) is not wired to a screen reader.
+- Known limits: WGL context (no `no-wgl`/ANGLE yet); **Lexical-style
+  contenteditable editors do not accept text yet** (Servo 0.9.0 inserts text
+  natively, but fires `beforeinput` with `data: null` because typing is
+  routed through `execCommand("inserttext", ...)`; Lexical cancels the
+  native edit and applies `event.data`, so nothing is inserted — plain
+  `<input>`/`<textarea>` and cross-origin iframes work; for the DSH web card
+  use the experimental viewer below or Settings > Engine > WebView2); IME
+  composition forwarding exists but has not been exercised with a real IME;
+  accessibility (accesskit) is not wired to a screen reader.
+
+### Experimental viewer (patched Servo, opt-in)
+
+The `beforeinput` fix is one small patch
+(`viewer/patches/beforeinput-data.patch`, against the `servo-script` crate)
+and is being contributed upstream. Until it lands in a Servo release, it is
+offered as a **separate, optional download**, never integrated into the main
+binary and never the default:
+
+- CI job `cfview-experimental` (tags + manual dispatch, `continue-on-error`
+  so it can never block a release) downloads the `servo-script` 0.9.0 crate
+  from crates.io, verifies its SHA-256 against the value pinned in
+  `viewer/Cargo.lock`, applies the patch (`git apply -p3`, the patch paths
+  are repo paths `components/script/...`, crate paths are `dom/...`), and
+  builds cfview with a CI-only `[patch.crates-io]` path override. The
+  committed `viewer/Cargo.toml`/`Cargo.lock` are untouched and the build
+  uses its own target dir/cache, so patched artifacts cannot leak into the
+  bundled cfview.
+- The result is `cfview-servo-experimental.zip` (flat: `cfview.exe`, the
+  exact `.patch` applied — Servo is MPL-2.0, the modified source travels
+  with the binary — and `README-experimental.md`), attached to the release
+  as its own asset when the job succeeds.
+- In-app download mirrors the servoshell installer in `servo.py`: pinned
+  URL + pinned SHA-256 (`EXPERIMENTAL_*` in `coreframe/host/servo_view.py`),
+  verified before extraction, binary never executed during install,
+  SmartScreen warning because the exe is unsigned. The asset is versioned
+  by the Servo it patches (`viewer-experimental-servo-0.9.0-1`), so one
+  pinned build serves every CoreFrame release until the patch changes; the
+  maintainer publishes the CI zip under that tag once and pins its hash.
+  Until the hash is pinned, the download fails closed.
+- Install location: `%LOCALAPPDATA%\CoreFrame\viewer\experimental\`. An
+  installed experimental viewer outranks the bundled cfview in
+  `viewer_candidates()` (installing is the opt-in); deleting the folder
+  opts back out. `COREFRAME_VIEWER_PATH` still wins over both.
+- Still missing: the Settings > Engine UI and its route. The host contract
+  is `experimental_info()` / `download_and_install_experimental()` /
+  `uninstall_experimental()` in `servo_view.py`; the UI must show the
+  experimental label, the SmartScreen warning, and an uninstall action.
+- **Expiry:** when upstream merges the fix and the pinned Servo version
+  moves past it, delete the CI job, the asset, `viewer/patches/` and the
+  `EXPERIMENTAL_*` host code. The regular cfview then carries the fix and
+  there is nothing left to opt into.
 
 ## JS bridge
 Window operations are engine-agnostic: the page calls `cfFocusWindow()`,

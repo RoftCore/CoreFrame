@@ -226,10 +226,18 @@
 /* --- Main --- */
 #main {
   grid-area: main;
-  overflow: hidden;
+  /* The scene scrolls here when its rows no longer fit: body stays fixed
+     (topbar never moves) and off-scene cards parked at -200vw cannot
+     create a horizontal scrollbar. */
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px 24px;
 }
 #main-content {
+  /* Definite height, not min-height: with only min-height the flex column
+     is indefinite-height and the grid sizes to max-content (2048px for
+     6 rows, measured in Servo). A grid taller than this box overflows
+     into #main's scrollable area instead. */
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -258,9 +266,13 @@
   grid-template-columns: repeat(12, 1fr);
   gap: 8px;
   grid-auto-flow: row dense;
-  grid-auto-rows: 1fr;
-  overflow: hidden;
-  flex: 1;
+  /* A row never crushes below --widget-row-min: past that the grid grows
+     taller than #main and the scene scrolls instead of clipping widgets.
+     applySavedLayouts sets the matching min-height for the scene's rows. */
+  grid-auto-rows: minmax(var(--widget-row-min), 1fr);
+  /* Basis 0, not auto: an auto basis sizes the grid to its max-content
+     height (measured 2048px for 6 rows in Servo) instead of the viewport. */
+  flex: 1 1 0;
   min-height: 0;
 }
 
@@ -474,6 +486,15 @@
 
 .mkt-card .pkg-btn {
   align-self: flex-start;
+}
+
+.mkt-platform-warning {
+  font-size: 10px;
+  color: var(--accent-yellow);
+  border: 1px solid rgba(255, 187, 0, 0.35);
+  background: rgba(255, 187, 0, 0.08);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
 }
 
 .mkt-installed {
