@@ -19,7 +19,6 @@ A `v*` tag builds on Windows and Linux, boots the Linux artifact under Xvfb
 | `CoreFrame-Linux` | Bare x86_64 binary (PyInstaller onefile). Needs the WebKit2GTK runtime from the distro. |
 | `CoreFrame-Linux.deb` | Debian 13+ / Ubuntu 24.04+ package: binary in `/opt/coreframe`, `/usr/bin/coreframe` symlink, desktop entry, icon. |
 | `SHA256SUMS.txt` | SHA-256 of the assets above, computed from the staged release folder. Every channel manifest pins its hash from this file. |
-| `cfview-servo-experimental.zip` | Optional, separate: the patched-Servo viewer. Never bundled, never part of a package-manager channel; users fetch it explicitly from Settings → Engine. |
 
 Release notes are the `CHANGELOG.md` section for the tag. Assets are
 immutable once published: a fix is a new tag, never replaced bytes under an

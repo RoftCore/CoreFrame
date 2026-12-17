@@ -548,13 +548,12 @@
     var webLabel = 'WebView2' + (def === 'webview2' ? ' (default)' : '');
     var out = '<div class="ctx-menu-item" data-action="back" style="color:var(--text-muted);font-size:10px"><i data-feather="arrow-left" width="16" height="16"></i>  Back</div>' +
       '<div class="ctx-menu-separator"></div>' +
-      '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  ' + webLabel + '</div>' +
-      '<div class="ctx-menu-item" data-action="engine-servo">' + (cur === 'servo' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="cpu" width="16" height="16"></i>  ' + servoLabel + '</div>';
+      '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  ' + webLabel + '</div>';
+    if (hasViewer || servo.available) {
+      out += '<div class="ctx-menu-item" data-action="engine-servo">' + (cur === 'servo' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="cpu" width="16" height="16"></i>  ' + servoLabel + '</div>';
+    }
     if (info.restart_required) {
       out += '<div class="ctx-menu-footer">Restart CoreFrame to apply</div>';
-    }
-    if (!hasViewer && !servo.available) {
-      out += '<div class="ctx-menu-item" data-action="engine-help" style="color:var(--text-muted);font-size:10px;line-height:1.35">Servo no disponible: ' + (servo.pinned_url || '') + '</div>';
     }
     return out;
   };

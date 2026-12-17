@@ -80,21 +80,20 @@ own Win32 shell (above) rather than embedding the `servo` crate; maintaining a
 renderer on `servo` (see its `examples/winit_minimal.rs`) remains a separate
 decision.
 
-## CoreFrame viewer (cfview)
+## CoreFrame viewer (cfview) — archived
 
-CoreFrame ships its own minimal Servo embedder, `cfview.exe` (`viewer/`, Rust,
-`servo` 0.9.0 crate + winit + `WindowRenderingContext`): one window, one
-WebView, no tabs, no URL bar, no egui. It is the path that removes the
-WebView2 dependency; with `engine=servo` the launcher tries it first:
+The experimental Servo embedder source remains in `viewer/` (Rust, `servo`
+0.9.0 + winit), but CoreFrame **no longer builds or bundles `cfview.exe`**:
+WebView2 is the default engine and the native shell is the opt-in replacement.
+The engine path stays in the launcher for a manually supplied binary; without
+one it falls back to WebView2:
 
     cfview -> legacy servoshell shell (servo_shell.py) -> WebView2
 
 - Default engine: with no `engine` saved, every platform defaults to
-  `webview2` (the host's webview). Servo/cfview is an explicit opt-in with
-  `engine=servo`; it is a separate child process (like WebView2's engine
-  processes), killed with the host job object. The ladder falls back to
-  WebView2 if cfview is missing. A saved `engine` in `coreframe.json` wins.
-  The Engine menu labels `Servo (visor propio)`, `WebView2` and `(default)`.
+  `webview2`. Servo/cfview is source-only; it is not built by CI and not
+  shipped in `host.zip`. A saved `engine=servo` with no binary falls back to
+  WebView2. The Engine menu still names the option `Servo (visor propio)`.
 - `coreframe/host/servo_view.py` finds `cfview.exe` (COREFRAME_VIEWER_PATH,
   next to the host / _MEIPASS, `viewer/target/release` in a source checkout),
   spawns it with the dashboard URL and controls its top-level window (focus,
@@ -106,9 +105,9 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
 - Input: mouse (move/buttons), wheel, keyboard (servoshell's winit ->
   keyboard-types mapping in `viewer/src/keyutils.rs`), IME composition and
   focus, all forwarded through `WebView::notify_input_event`/`set_focused`.
-- Packaging: Windows CI builds `viewer/` with Rust stable + NASM and the
-  PyInstaller spec ships `cfview.exe` next to the host (inside the single-exe
-  launcher's host.zip). Builds without the viewer fall back through the ladder.
+- Packaging: Servo is intentionally not built or bundled; the PyInstaller
+  specs do not include `cfview.exe`. The source and build notes remain in
+  `viewer/`.
 - Build notes live in `viewer/README.md` (NASM; AWS_LC_SYS_CMAKE_BUILDER=0 on
   older VS toolsets; the stl_shim for the prebuilt SpiderMonkey).
 - Lifecycle: the viewer (and servoshell in the legacy path) is started in a
@@ -132,6 +131,10 @@ WebView2 dependency; with `engine=servo` the launcher tries it first:
   accessibility (accesskit) is not wired to a screen reader.
 
 ### Experimental viewer (patched Servo, opt-in)
+
+**No longer built or shipped:** the `cfview-experimental` CI job and its release
+asset were removed when CoreFrame stopped using Servo. The source patches and
+host helpers remain in the tree for upstream reference only.
 
 The `beforeinput` fix is one small patch
 (`viewer/patches/beforeinput-data.patch`, against the `servo-script` crate)

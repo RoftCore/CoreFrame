@@ -71,56 +71,10 @@ jobs:
         shell: pwsh
         run: python tools/build_runner.py
 
-      # CoreFrame's own Servo renderer (viewer/, cfview.exe): the no-WebView2
-      # engine. NASM is needed by aws-lc-sys; the cc builder avoids the VS
-      # generator lookup that fails on some VS installs. The target dir is
-      # cached so only viewer/ changes rebuild.
-      - name: Install Rust (Windows)
-        if: runner.os == 'Windows'
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Cache viewer target (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/cache@v4
-        with:
-          path: viewer/target
-          key: ${{ runner.os }}-cfview-${{ hashFiles('viewer/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cfview-
-      - name: Build viewer (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          AWS_LC_SYS_CMAKE_BUILDER: '0'
-        run: cargo build --release --manifest-path viewer/Cargo.toml
-
-      - name: Verify viewer binary (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $f = 'viewer/target/release/cfview.exe'
-          if (-not (Test-Path $f)) { throw "cfview.exe missing after cargo build: $f" }
-          "cfview.exe: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
-
       - name: Build host tree (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: pyinstaller --noconfirm --clean CoreFrame.spec
-
-      - name: Verify viewer in host bundle (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # PyInstaller 6 onedir puts binaries under _internal/, datas too.
-          $f = @('dist/host/cfview.exe', 'dist/host/_internal/cfview.exe') |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $f) { throw "cfview.exe missing from dist/host (root or _internal): the spec did not pick the viewer up" }
-          "host bundle carries $f`: {0:N1} MB" -f ((Get-Item $f).Length / 1MB)
 
       # One distributable .exe: the stub embeds host.zip and deploys it once under
       # Documents\CoreFrame\bin\host. Onedir host + stub is what removes the ~6.5 s
@@ -164,97 +118,6 @@ jobs:
             dist/CoreFrame.exe
             dist/CoreFrame
             dist/CoreFrame-Linux.deb
-
-  # Optional experimental viewer: cfview built against Servo 0.9.0 with
-  # viewer/patches/beforeinput-data.patch applied to the servo-script crate
-  # (stock Servo fires beforeinput with data:null in contenteditable, which
-  # breaks Lexical editors). It ships as a SEPARATE release asset, never in
-  # the main bundle: WebView2 stays the default and only users who explicitly
-  # download it from Settings > Engine run patched Servo. The patch is a
-  # stopgap until the fix lands upstream; then this job and the asset go away.
-  # continue-on-error: an experimental build must never block a release.
-  cfview-experimental:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    continue-on-error: true
-    runs-on: windows-latest
-    env:
-      SERVO_SCRIPT_VERSION: '0.9.0'
-      # SHA-256 of the servo-script 0.9.0 .crate file, as pinned in
-      # viewer/Cargo.lock. The download is verified against it before the
-      # patch is applied; never follow "latest".
-      SERVO_SCRIPT_SHA256: '3fc8f877264cb7ff9371003223bbca36fee826d06a0c5937c930af57f3c95208'
-      CARGO_TARGET_DIR: viewer/target-experimental
-      AWS_LC_SYS_CMAKE_BUILDER: '0'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (Windows)
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install NASM (Windows)
-        shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      # Separate target dir and cache key from the bundled cfview build, so
-      # patched servo-script artifacts can never leak into the main bundle.
-      - name: Cache experimental viewer target (Windows)
-        uses: actions/cache@v4
-        with:
-          path: viewer/target-experimental
-          key: ${{ runner.os }}-cfview-experimental-${{ hashFiles('viewer/Cargo.lock', 'viewer/patches/beforeinput-data.patch') }}
-          restore-keys: |
-            ${{ runner.os }}-cfview-experimental-
-
-      # The patch targets components/script/... in the Servo repo, which is
-      # the servo-script crate on crates.io (dom/... inside the crate), hence
-      # -p3. [patch.crates-io] with a path copy is how cargo builds against a
-      # modified registry crate: the version must stay 0.9.0 (servo pins
-      # servo-script =0.9.0) and Cargo.lock is regenerated in CI only, so no
-      # --locked here. The committed viewer/Cargo.toml is untouched; the
-      # [patch] section exists only in this checkout.
-      - name: Fetch, verify and patch servo-script
-        shell: pwsh
-        run: |
-          $crate = "servo-script-$env:SERVO_SCRIPT_VERSION.crate"
-          Invoke-WebRequest -Uri "https://crates.io/api/v1/crates/servo-script/$env:SERVO_SCRIPT_VERSION/download" -OutFile $crate -Headers @{ 'User-Agent' = 'CoreFrame CI (github.com/RoftCore/CoreFrame)' }
-          $actual = (Get-FileHash $crate -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $env:SERVO_SCRIPT_SHA256) { throw "servo-script crate hash mismatch: $actual" }
-          New-Item -ItemType Directory -Force viewer/vendor | Out-Null
-          tar -xzf $crate -C viewer/vendor
-          Push-Location "viewer/vendor/servo-script-$env:SERVO_SCRIPT_VERSION"
-          git apply --check -p3 ../../patches/beforeinput-data.patch
-          git apply -p3 ../../patches/beforeinput-data.patch
-          Pop-Location
-          Add-Content viewer/Cargo.toml "`n[patch.crates-io]`nservo-script = { path = `"vendor/servo-script-$env:SERVO_SCRIPT_VERSION`" }"
-
-      - name: Build experimental viewer (Windows)
-        shell: pwsh
-        run: cargo build --release --manifest-path viewer/Cargo.toml
-
-      # Flat zip: exe + the exact patch applied + readme. The patch travels
-      # with the binary because Servo is MPL-2.0 and this is a modified build.
-      # The printed SHA-256 is what the maintainer pins in
-      # coreframe/host/servo_view.py (EXPERIMENTAL_SHA256) for the verified
-      # in-app download.
-      - name: Package cfview-servo-experimental.zip
-        shell: pwsh
-        run: |
-          $stage = 'dist-experimental/cfview-servo-experimental'
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item viewer/target-experimental/release/cfview.exe "$stage/cfview.exe"
-          Copy-Item viewer/patches/beforeinput-data.patch "$stage/beforeinput-data.patch"
-          Copy-Item viewer/patches/README-experimental.md "$stage/README-experimental.md"
-          Compress-Archive -Path "$stage/*" -DestinationPath dist-experimental/cfview-servo-experimental.zip
-          $hash = (Get-FileHash dist-experimental/cfview-servo-experimental.zip -Algorithm SHA256).Hash.ToLower()
-          "cfview-servo-experimental.zip sha256: $hash"
-          "cfview.exe: {0:N1} MB" -f ((Get-Item "$stage/cfview.exe").Length / 1MB)
-
-      - name: Upload experimental viewer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cfview-servo-experimental
-          path: dist-experimental/cfview-servo-experimental.zip
 
   linux-smoke:
     # The Linux binary is built and shipped, so something has to boot it. This
@@ -347,9 +210,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     # The release waits for the smoke test: publishing a Linux binary that was
     # never booted is exactly how v1.0.0-v1.2.1 shipped a dead one.
-    # cfview-experimental is continue-on-error: it rides along when it builds,
-    # but a broken experimental viewer never blocks publishing CoreFrame.
-    needs: [build, linux-smoke, cfview-experimental]
+    needs: [build, linux-smoke]
     runs-on: ubuntu-latest
     # Without this the default GITHUB_TOKEN is read-only and `gh release create`
     # answers 403. The step used to end in `2>/dev/null || true`, so the job went
@@ -384,13 +245,7 @@ jobs:
           cp artifacts/CoreFrame-Windows/CoreFrame.exe out/CoreFrame-Windows.exe
           cp artifacts/CoreFrame-Linux/CoreFrame out/CoreFrame-Linux
           cp artifacts/CoreFrame-Linux/CoreFrame-Linux.deb out/CoreFrame-Linux.deb
-          # Separate optional asset, only when the experimental job produced it.
-          if [ -f artifacts/cfview-servo-experimental/cfview-servo-experimental.zip ]; then
-            cp artifacts/cfview-servo-experimental/cfview-servo-experimental.zip out/cfview-servo-experimental.zip
-          else
-            echo "no experimental viewer artifact; releasing without it"
-          fi
-          ( cd out && sha256sum CoreFrame-Windows.exe CoreFrame-Linux CoreFrame-Linux.deb cfview-servo-experimental.zip 2>/dev/null > SHA256SUMS.txt; cat SHA256SUMS.txt )
+          ( cd out && sha256sum CoreFrame-Windows.exe CoreFrame-Linux CoreFrame-Linux.deb > SHA256SUMS.txt; cat SHA256SUMS.txt )
 
       - name: Create or refresh release
         shell: bash
@@ -410,9 +265,6 @@ jobs:
             gh release create "$TAG" --title "CoreFrame $TAG" --notes-file notes.md
           fi
           assets=(out/CoreFrame-Windows.exe out/CoreFrame-Linux out/CoreFrame-Linux.deb out/SHA256SUMS.txt)
-          if [ -f out/cfview-servo-experimental.zip ]; then
-            assets+=(out/cfview-servo-experimental.zip)
-          fi
           gh release upload "$TAG" "${assets[@]}" --clobber
           gh release edit "$TAG" --notes-file notes.md
 
