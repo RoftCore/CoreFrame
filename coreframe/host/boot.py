@@ -24,10 +24,14 @@ def read_mode_early(config_path):
 
 
 def default_engine():
-    """Primary renderer when no engine is saved: the Windows host ships
-    cfview (CoreFrame's own Servo viewer), so Servo is the default there;
-    elsewhere the host's webview (GTK on Linux) stays the default."""
-    return 'servo' if os.name == 'nt' else 'webview2'
+    """Primary renderer when no engine is saved: WebView2/pywebview.
+
+    Servo (cfview) stays available as an explicit `engine=servo` choice; it
+    runs as its own child process and Servo 0.9.0 still cannot type in Lexical
+    contenteditable editors such as DSH web without the patched experimental
+    viewer, so it is not the default.
+    """
+    return 'webview2'
 
 
 def read_engine_early(config_path):
