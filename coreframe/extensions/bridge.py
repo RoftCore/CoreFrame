@@ -21,6 +21,14 @@ import json as json  # keep stdlib json for .dump/.load file ops (orjson has no 
 from coreframe.config import log
 from coreframe.extensions.bridge_elevation import _ADMIN_METHODS, call_elevated
 
+# Names owned by SubprocessBridge itself. An extension method with one of these
+# names can never be reached through __getattr__; callers get a clear error.
+RESERVED_ACTION_NAMES = frozenset({'start', 'on_stop', 'stop', 'config', 'ext_id'})
+
+
+def is_reserved_action(name):
+    return bool(name) and (name.startswith('_') or name in RESERVED_ACTION_NAMES)
+
 # Force no console windows on any subprocess
 if sys.platform.startswith('win'):
     import ctypes
@@ -405,7 +413,7 @@ class SubprocessBridge:
         return {'error': f'Timeout: {method} no responde ({timeout}s) — widget en degradado'}
 
     def __getattr__(self, name):
-        if name.startswith('_') or name in ('start', 'on_stop', 'stop', 'config', 'ext_id'):
+        if is_reserved_action(name):
             raise AttributeError(name)
         def caller(params=None):
             return self._call(name, params)

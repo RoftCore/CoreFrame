@@ -47,6 +47,16 @@ def read_engine_early(config_path):
     return value
 
 
+def read_shell_early(config_path):
+    """Presentation shell for this launch: 'native' or 'web' (default)."""
+    try:
+        with open(config_path, encoding='utf-8-sig') as f:
+            value = json.load(f).get('shell', 'web')
+    except Exception:
+        return 'web'
+    return 'native' if value == 'native' else 'web'
+
+
 def load_config(config_path, saved_mode):
     try:
         with open(config_path, encoding='utf-8-sig') as f:

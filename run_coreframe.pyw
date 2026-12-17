@@ -620,6 +620,7 @@ _start_snapshotter = lambda: _diag.start_snapshotter(DATA_DIR_EARLY)
 _trace = lambda msg: _boot.trace(log, msg)
 _read_mode_early = lambda: _boot.read_mode_early(os.path.join(DATA_DIR_EARLY, 'coreframe.json'))
 _read_engine_early = lambda: _boot.read_engine_early(os.path.join(DATA_DIR_EARLY, 'coreframe.json'))
+_read_shell_early = lambda: _boot.read_shell_early(os.path.join(DATA_DIR_EARLY, 'coreframe.json'))
 load_config = lambda: _boot.load_config(CONFIG_PATH, SAVED_MODE)
 save_config = lambda cfg: _boot.save_config(CONFIG_PATH, DATA_DIR, cfg)
 _wait_for_server = lambda timeout=20: _boot.wait_for_server(HOST, PORT, timeout)
@@ -723,6 +724,8 @@ MINIMIZED_FLAG = '--minimized' in sys.argv
 # First instance with --palette: no server answered above, so the palette
 # action is left pending for the page to collect once it loads.
 PALETTE_FLAG = '--palette' in sys.argv
+NATIVE_FLAG = '--native-shell' in sys.argv
+WEB_FLAG = '--web-shell' in sys.argv
 if not IS_WIN and MINIMIZED_FLAG:
     # The tray that brings a hidden window back is WinForms. On Linux a window
     # that starts hidden has no way back but a second launch, so --minimized
@@ -735,6 +738,12 @@ SAVED_MODE = _read_mode_early()
 ENGINE = _read_engine_early()
 USE_SERVO = bool(IS_WIN and ENGINE == 'servo')
 ACTIVE_ENGINE = 'servo' if USE_SERVO else 'webview2'
+# Native Rust shell is opt-in: --native-shell, COREFRAME_SHELL=native, or
+# coreframe.json {"shell": "native"}; --web-shell always forces the web shell.
+NATIVE_SHELL = False
+if not WEB_FLAG:
+    NATIVE_SHELL = bool(NATIVE_FLAG or os.environ.get('COREFRAME_SHELL') == 'native'
+                        or _read_shell_early() == 'native')
 # True while the WinForms-free Win32 shell (coreframe/host/servo_shell.py) owns
 # the servo window. The page disables its fullscreen trick and reports metrics.
 SERVO_SHELL_ACTIVE = False
@@ -791,7 +800,27 @@ def _start_hotkey_listener():
     except Exception as e:
         _trace(f'hotkey: listener failed (non-fatal): {e}')
 
-threading.Thread(target=_start_hotkey_listener, daemon=True, name='hotkey-boot').start()
+if not NATIVE_SHELL:
+    threading.Thread(target=_start_hotkey_listener, daemon=True, name='hotkey-boot').start()
+
+if NATIVE_SHELL:
+    from coreframe.host import native_shell
+    _native_extra = [a for a in sys.argv[1:]
+                     if a not in ('--native-shell', '--web-shell',
+                                  '--autostart', '--minimized')]
+    _trace(f'native: launching shell host={HOST}:{PORT} args={_native_extra}')
+    if native_shell.launch(
+            host=HOST, port=PORT, extra_args=_native_extra,
+            wait_for_server=lambda: _wait_for_server(timeout=30),
+            close_splash=_close_boot_splash, trace=_trace):
+        try:
+            import coreframe.app as _app_mod
+            _app_mod.stop_extensions_and_park()
+        except Exception as _e:
+            _trace(f'native: extension cleanup failed: {_e}')
+        os._exit(0)
+    _trace('native: cf-native not found; falling back to the web shell')
+    NATIVE_SHELL = False
 
 # Deferred until the splash paints: initializing .NET costs ~1s of black screen.
 try:
@@ -809,7 +838,7 @@ _splash_text('Starting UI...')
 # Windows 10 does not ship the WebView2 runtime. Without it pywebview dies with a
 # .NET exception that says nothing to the person holding the exe, so the boot asks
 # the registry first and shows one sentence plus the download link.
-if IS_WIN and not USE_SERVO and not _boot.webview2_version():
+if IS_WIN and not USE_SERVO and not NATIVE_SHELL and not _boot.webview2_version():
     _trace('WebView2 runtime missing: refusing to start')
     _destroy_splash()
     _show_error(

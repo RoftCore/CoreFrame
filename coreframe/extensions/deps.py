@@ -125,17 +125,32 @@ def _compute_missing_deps(ext_path):
     req_path = os.path.join(ext_path, 'requirements.txt')
     if not os.path.exists(req_path):
         return []
+    try:
+        from pip._vendor.packaging.requirements import Requirement
+    except Exception:
+        Requirement = None
     missing = []
     with open(req_path, encoding='utf-8') as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            head = re.split(r'[<>=~!]', line)[0].strip()
-            name = re.sub(r'\[.*\]$', '', head).strip()
+            if Requirement is not None:
+                try:
+                    req = Requirement(line)
+                except Exception as exc:
+                    log.warning("Ignoring invalid requirement %r: %s", line, exc)
+                    continue
+                if req.marker is not None and not req.marker.evaluate():
+                    continue
+                name = req.name
+                spec_str = str(req.specifier)
+            else:
+                head = re.split(r'[<>=~!]', line.split(';', 1)[0])[0].strip()
+                name = re.sub(r'\[.*\]$', '', head).strip()
+                spec_str = line.split(';', 1)[0][len(head):].strip()
             if not name:
                 continue
-            spec_str = line[len(head):].strip()
             mod_name = name.lower().replace('-', '_').replace('.', '_')
             found_dist = _find_distribution(name)
             found_mod = importlib.util.find_spec(mod_name) is not None

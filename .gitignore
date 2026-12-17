@@ -24,6 +24,9 @@ build-tmp/
 dist-tmp/
 *.manifest
 
+# Rust build trees
+native/target/
+
 # Pip package (removed from repo)
 pyproject.toml
 

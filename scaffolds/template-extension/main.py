@@ -1,3 +1,5 @@
+"""Action methods are public; start, stop, on_stop, config, ext_id and _* are reserved by the bridge."""
+
 import json
 import sys
 import threading

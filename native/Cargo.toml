@@ -1,0 +1,22 @@
+[package]
+name = "cf-native"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Host API JSON. Only new crate family; x11rb is already in the tree via
+# winit, so the Linux hotkey adds no new crates. HTTP is hand-rolled over
+# TcpStream (local host, no TLS), so no HTTP stack is pulled in.
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

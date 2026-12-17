@@ -326,10 +326,13 @@ def register_install_routes(app, socketio):
             from flask import send_file
             buf = io.BytesIO()
             static_assets = set(config.get('js_modules', []) + config.get('css_modules', []))
+            seen = set()
             with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
                 for root, dirs, files in os.walk(ext_path):
                     dirs[:] = [d for d in dirs if d not in ('__pycache__', 'Downloads_playlists') and not d.startswith('.')]
                     for f in files:
+                        if f == 'extension.json':
+                            continue
                         if f.endswith(('.pyc', '.pyo', '.zip', '.mp3', '.webp', '.jpg', '.jpeg', '.png')):
                             continue
                         if f in ('config.json',):
@@ -341,6 +344,10 @@ def register_install_routes(app, socketio):
                         rel = os.path.relpath(full, ext_path).replace(os.sep, '/')
                         if rel in static_assets and not rel.startswith('static/'):
                             rel = 'static/' + rel
+                        key = rel.casefold()
+                        if key in seen:
+                            raise ValueError(f'duplicate path in archive: {rel}')
+                        seen.add(key)
                         zf.write(full, rel)
 
                 if author:
@@ -351,5 +358,3 @@ def register_install_routes(app, socketio):
             return send_file(buf, mimetype='application/zip', as_attachment=True, download_name=f'{ext_id}.zip')
         except Exception as e:
             return jsonify({'error': str(e)}), 500
-
-
