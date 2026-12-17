@@ -192,8 +192,8 @@ def create(self, data):          # POST /api/extension/<id>/create  (JSON body)
   names return `404 Action <name> not found`. **Reserved by the bridge:**
   `start`, `stop`, `on_stop`, `config` and `ext_id` cannot be actions; a route
   with one of those names answers `reserved` and asks you to rename it (for
-  example `start_recording`). Choose a public method name and keep lifecycle
-  methods as `on_stop`/`on_start` only.
+  example `start_recording`). Choose a public method name; the lifecycle hook
+  is `on_stop` only.
 - **Budgets:** the well-known data-fetch methods (`get_config`,
   `get_entries`, `get_status`, `get_cpu`, `get_ram`, `get_gpu`, `get_disk`,
   `get_fortune`, `get_notes`, `get_ping`) time out after **0.8 s**; every
