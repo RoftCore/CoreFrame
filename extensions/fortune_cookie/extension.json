@@ -6,7 +6,7 @@
   "description": "Random fortunes and witty quotes at a click",
   "platforms": ["windows", "linux"],
   "version": "1.1",
-  "author": "SentinelGD",
+  "author": "RoftCore",
   "category": "fun",
   "overlayable": false,
   "grid_size": { "w": 2, "h": 1 },

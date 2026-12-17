@@ -21,8 +21,8 @@ MAX_TEXT = 20000
 SEED_SNIPPETS = [
     {"title": "Today's date", "trigger": ";date", "body": "{date}"},
     {"title": "Date and time", "trigger": ";now", "body": "{datetime}"},
-    {"title": "SentinelGD signature", "trigger": ";sign",
-     "body": "— SentinelGD\nMade with CoreFrame."},
+    {"title": "RoftCore signature", "trigger": ";sign",
+     "body": "— RoftCore\nMade with CoreFrame."},
     {"title": "Devlog template", "trigger": ";devlog",
      "body": "Devlog {date}\n\nWhat changed:\n- \n\nNext step:\n- "},
     {"title": "Friendly reply", "trigger": ";thanks",

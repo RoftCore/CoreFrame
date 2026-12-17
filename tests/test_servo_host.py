@@ -71,8 +71,8 @@ def test_read_engine_early(tmp_path):
     assert boot.read_engine_early(str(cfg)) == 'servo'
     cfg.write_text(json.dumps({'engine': 'webview2'}), encoding='utf-8')
     assert boot.read_engine_early(str(cfg)) == 'webview2'
-    # No saved engine: the platform default (Servo on Windows, pywebview elsewhere).
-    expected = 'servo' if os.name == 'nt' else 'webview2'
+    # No saved engine: WebView2/pywebview; Servo is an explicit opt-in.
+    expected = 'webview2'
     cfg.write_text(json.dumps({'window_mode': 'windowed'}), encoding='utf-8')
     assert boot.read_engine_early(str(cfg)) == expected
     assert boot.read_engine_early(str(tmp_path / 'missing.json')) == expected
