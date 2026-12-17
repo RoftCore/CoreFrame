@@ -8,6 +8,8 @@
   "category": "general",
   "language": "python",
   "main": "main.py",
+  "script_scope": "module",
+  "permissions": { "level": "basic" },
   "js_modules": ["script.js"],
   "css_modules": ["style.css"],
   "grid_size": { "w": 2, "h": 1 },

@@ -56,14 +56,10 @@ The id is `snake_case`, unique, and appears in four places that must agree:
 | `static/script.js` | `var EXT_ID = 'hello_clock';` |
 | `static/style.css` | the selector `.ext-hello_clock .widget-body` |
 
-Then add the two fields the scaffold does not carry yet and every new
-extension must declare (see [Permissions](#permissions-0-5-and-consent) and
-[Script scope](#script-scope-module-always)):
-
-```json
-"permissions": { "level": "basic" },
-"script_scope": "module"
-```
+The scaffold carries the two fields every new extension must declare (see
+[Permissions](#permissions-0-5-and-consent) and
+[Script scope](#script-scope-module-always)): `"permissions": { "level": "basic" }`
+and `"script_scope": "module"`. Keep them when renaming.
 
 An extension without a `permissions` field is treated as a legacy build: the
 loader parks it in `pending_migration` and asks the user to migrate instead
@@ -192,8 +188,12 @@ def create(self, data):          # POST /api/extension/<id>/create  (JSON body)
 ```
 
 - GET calls `def action(self)`; POST passes the parsed JSON body as `data`.
-- Method names starting with `_` are rejected (`Method not allowed`);
-  unknown names return `Unknown method`.
+- Method names starting with `_` are rejected (`Action not allowed`); unknown
+  names return `404 Action <name> not found`. **Reserved by the bridge:**
+  `start`, `stop`, `on_stop`, `config` and `ext_id` cannot be actions; a route
+  with one of those names answers `reserved` and asks you to rename it (for
+  example `start_recording`). Choose a public method name and keep lifecycle
+  methods as `on_stop`/`on_start` only.
 - **Budgets:** the well-known data-fetch methods (`get_config`,
   `get_entries`, `get_status`, `get_cpu`, `get_ram`, `get_gpu`, `get_disk`,
   `get_fortune`, `get_notes`, `get_ping`) time out after **0.8 s**; every
@@ -369,9 +369,30 @@ Two ways to get a PyPI package, both ending in a plain `import`:
 - **A vendored `lib/` folder** inside the extension, copied into the shared
   lib on load. For offline or pinned packages.
 
-Pin versions. The shared lib is one interpreter's wheels: if CoreFrame's
-Python changes, users may need to delete `lib/` and let requirements
-reinstall — another reason to keep the list short.
+Pin versions. `requirements.txt` understands environment markers, e.g.
+`pywinpty==3.1.0; sys_platform == "win32"`; false markers are skipped before
+CoreFrame asks pip to install anything. The shared lib is one interpreter's
+wheels: if CoreFrame's Python changes, users may need to delete `lib/` and let
+requirements reinstall — another reason to keep the list short.
+
+### Windows frozen host: three rules from the field
+
+1. **The frozen exe does not ship `_cffi_backend`.** A package that imports
+   `cffi` (for example `vosk`) dies with `No module named '_cffi_backend'`.
+   Use `ctypes` directly against the native library instead of importing the
+   Python wrapper. CoreFrame's worker will not fix that import for you.
+2. **CoreFrame installs with pip `--only-binary :all:` into one shared `lib/`.**
+   A dependency that publishes only an sdist (for example `srt`, pulled by
+   `vosk`) rejects the whole transaction, so nothing is installed and the
+   extension never imports. Prefer zero pip dependencies on Windows for native
+   libraries: download the exact binary with a pinned SHA-256 only when the
+   user presses a button, and show its size first. Never download at import or
+   in the background.
+3. **Surface the real error.** Do not wrap imports or native calls in a bare
+   `except` that returns "not available". Return the actual exception text
+   (`type(e).__name__: e`) and, for Windows API calls, the return code
+   (`waveInOpen rc=...`). A generic message hides the cause and the user can
+   only report "it does not work".
 
 ## Packaging the zip (POSIX paths, always)
 
@@ -404,6 +425,12 @@ Before uploading, list the archive and read it like a stranger:
 - No absolute paths, no `../`, no duplicate entries. The installer validates
   and rejects traversal, drive/UNC paths and collisions before touching the
   installed copy, so a bad archive fails loudly instead of half-installing.
+
+`extension.json` must appear exactly once. The Package route skips the
+on-disk manifest during the directory walk and writes the authoritative copy
+once (with the `author` override); a hand-written script must do the same.
+Six published marketplace zips carried it twice and every install failed with
+`duplicate path in archive: extension.json collides with extension.json`.
 - Install the exact zip you are about to publish into a clean CoreFrame and
   watch it load. The zip you tested is the zip you ship.
 

@@ -6,6 +6,7 @@ from coreframe.config import EXTENSIONS_DIR, REGISTRY_PATH, log
 from coreframe.extensions import extensions, failed_extensions, _ext_isolation
 from coreframe.extensions.permissions import PERMISSION_LEVELS, PERMISSION_NAMES
 from coreframe.extensions.permissions import get_permission_manager
+from coreframe.extensions.bridge import RESERVED_ACTION_NAMES
 
 def _ext_is_booting(ext_id):
     """True while the extension is on disk but has not registered yet."""
@@ -89,6 +90,12 @@ def register_actions_routes(app, socketio):
 
         try:
             ext = extensions[ext_id]['instance']
+            if action in RESERVED_ACTION_NAMES:
+                return jsonify({
+                    'error': (f'Action {action!r} is reserved by the bridge; '
+                              'rename the method (for example start_recording)'),
+                    'reserved': True,
+                }), 404
             method = getattr(ext, action, None)
             if not method:
                 return jsonify({'error': f'Action {action} not found'}), 404

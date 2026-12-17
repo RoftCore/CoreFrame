@@ -415,3 +415,37 @@ jobs:
           fi
           gh release upload "$TAG" "${assets[@]}" --clobber
           gh release edit "$TAG" --notes-file notes.md
+
+  # Optional native shell (egui, no web engine). It is experimental and must
+  # never block a release while the operator validates it on Windows.
+  native-shell:
+    name: Native shell (experimental)
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache native target
+        uses: actions/cache@v4
+        with:
+          path: native/target
+          key: ${{ runner.os }}-cf-native-${{ hashFiles('native/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cf-native-
+      - name: Test native shell
+        run: cargo test --release --manifest-path native/Cargo.toml
+      - name: Build native shell
+        run: cargo build --release --manifest-path native/Cargo.toml
+      - name: Upload native shell
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-native-${{ runner.os }}
+          path: |
+            native/target/release/cf-native.exe
+            native/target/release/cf-native
+          if-no-files-found: ignore

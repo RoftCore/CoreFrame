@@ -1,0 +1,230 @@
+//! Scene/layout model shared by the host API and the offline fallback.
+//!
+//! The wire format is the host's own widget_state.json shape
+//! (coreframe/routes/scenes.py + widgets.py):
+//!   {"scenes": {id: {"name","label","cols","rows",
+//!                     "widgets": {ext: {"col","row","w","h","hidden"}}}},
+//!    "activeScene": id}
+//! with 1-based col/row. Offline, cf-native keeps the same shape in its
+//! own state file so a layout made offline can be dropped into the real
+//! widget_state.json unchanged; online it persists through
+//! PUT /api/scenes/<id>/widgets + POST /api/scenes/activate instead.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetPos {
+    pub col: usize,
+    pub row: usize,
+    pub w: usize,
+    pub h: usize,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scene {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub cols: usize,
+    pub rows: usize,
+    /// (extension id, position), sorted by row then col.
+    pub widgets: Vec<(String, WidgetPos)>,
+}
+
+impl Scene {
+    pub fn pos_of(&self, ext_id: &str) -> Option<WidgetPos> {
+        self.widgets.iter().find(|(id, _)| id == ext_id).map(|(_, p)| *p)
+    }
+}
+
+fn wp(col: usize, row: usize, w: usize, h: usize) -> WidgetPos {
+    WidgetPos { col, row, w, h, hidden: false }
+}
+
+/// The reference dashboard (same spans the visual-parity pass used),
+/// shown offline and used to seed a first local state.
+pub fn default_scene() -> Scene {
+    Scene {
+        id: "default".into(), name: "Main".into(), label: "home".into(),
+        cols: 12, rows: 6,
+        widgets: vec![
+            ("console".into(), wp(0, 0, 5, 4)),
+            ("image_gallery".into(), wp(5, 0, 4, 3)),
+            ("process_manager".into(), wp(9, 0, 3, 3)),
+            ("ideas_canvas".into(), wp(5, 3, 3, 2)),
+            ("metadata_stripper".into(), wp(8, 3, 2, 2)),
+            ("notes".into(), wp(10, 3, 2, 1)),
+            ("vault_manager".into(), wp(10, 4, 2, 2)),
+            ("system_monitor".into(), wp(0, 5, 2, 1)),
+            ("spotify_downloader".into(), wp(2, 5, 2, 1)),
+            ("fortune_cookie".into(), wp(4, 5, 2, 1)),
+            ("network_monitor".into(), wp(6, 5, 2, 1)),
+        ],
+    }
+}
+
+fn overlaps(a: &WidgetPos, b: &WidgetPos) -> bool {
+    a.col < b.col + b.w && b.col < a.col + a.w
+        && a.row < b.row + b.h && b.row < a.row + a.h
+}
+
+/// Try to move `ext_id` so its top-left lands on (col,row), clamped to the
+/// grid. Free target: move. Target occupied by exactly one card of the
+/// same size: swap. Anything else: refuse (caller snaps the card back).
+/// Returns true when the layout changed.
+pub fn try_move(scene: &mut Scene, ext_id: &str, col: usize, row: usize) -> bool {
+    let Some(cur) = scene.pos_of(ext_id) else { return false };
+    let target = WidgetPos {
+        col: col.min(scene.cols.saturating_sub(cur.w)),
+        row: row.min(scene.rows.saturating_sub(cur.h)),
+        ..cur
+    };
+    if target == cur {
+        return false;
+    }
+    let blockers: Vec<String> = scene.widgets.iter()
+        .filter(|(id, p)| id != ext_id && !p.hidden && overlaps(&target, p))
+        .map(|(id, _)| id.clone()).collect();
+    if blockers.is_empty() {
+        set_pos(scene, ext_id, target);
+        return true;
+    }
+    if blockers.len() == 1 {
+        if let Some(other) = scene.pos_of(&blockers[0]) {
+            if other.w == cur.w && other.h == cur.h {
+                set_pos(scene, &blockers[0], WidgetPos {
+                    col: cur.col, row: cur.row, ..other });
+                set_pos(scene, ext_id, target);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn set_pos(scene: &mut Scene, ext_id: &str, pos: WidgetPos) {
+    if let Some(slot) = scene.widgets.iter_mut().find(|(id, _)| id == ext_id) {
+        slot.1 = pos;
+    }
+    scene.widgets.sort_by(|a, b| (a.1.row, a.1.col).cmp(&(b.1.row, b.1.col)));
+}
+
+/// Offline state file: CF_NATIVE_STATE, else the per-user data dir.
+/// Never the host's own widget_state.json: the host owns that file.
+pub fn state_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CF_NATIVE_STATE") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    #[cfg(windows)]
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    #[cfg(not(windows))]
+    let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+        format!("{}/.local/share", std::env::var("HOME").unwrap_or_default())
+    });
+    PathBuf::from(base).join("CoreFrame").join("cf-native-state.json")
+}
+
+/// Serialize scenes in the host's widget_state.json shape (1-based).
+pub fn to_widget_state(scenes: &[Scene], active: &str) -> Value {
+    let mut scene_map = serde_json::Map::new();
+    for sc in scenes {
+        let mut widgets = serde_json::Map::new();
+        for (id, w) in &sc.widgets {
+            widgets.insert(id.clone(), json!({
+                "col": w.col + 1, "row": w.row + 1, "w": w.w, "h": w.h,
+                "hidden": w.hidden,
+            }));
+        }
+        scene_map.insert(sc.id.clone(), json!({
+            "name": sc.name, "label": sc.label, "image": null,
+            "cols": sc.cols, "rows": sc.rows, "widgets": Value::Object(widgets),
+        }));
+    }
+    json!({ "scenes": Value::Object(scene_map), "activeScene": active })
+}
+
+/// Parse the widget_state.json shape (also accepts the /api/scenes shape,
+/// where the active key is "active" instead of "activeScene").
+pub fn from_widget_state(v: &Value) -> Option<(Vec<Scene>, String)> {
+    let (scenes, _) = crate::host::parse_scenes(v);
+    if scenes.is_empty() {
+        return None;
+    }
+    let active = v.get("activeScene").and_then(|a| a.as_str())
+        .map(|s| s.to_string())
+        .filter(|a| scenes.iter().any(|s| &s.id == a))
+        .unwrap_or_else(|| scenes[0].id.clone());
+    Some((scenes, active))
+}
+
+pub fn load_local() -> Option<(Vec<Scene>, String)> {
+    let text = std::fs::read_to_string(state_path()).ok()?;
+    from_widget_state(&serde_json::from_str(&text).ok()?)
+}
+
+pub fn save_local(scenes: &[Scene], active: &str) -> std::io::Result<()> {
+    let path = state_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, to_widget_state(scenes, active).to_string())?;
+    std::fs::rename(&tmp, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_to_free_cell_and_clamp() {
+        let mut sc = default_scene();
+        assert!(try_move(&mut sc, "notes", 8, 5));
+        assert_eq!(sc.pos_of("notes").unwrap().col, 8);
+        // Clamped inside the 12x6 grid (notes is 2x1).
+        let mut lone = Scene {
+            id: "t".into(), name: "T".into(), label: "home".into(),
+            cols: 12, rows: 6,
+            widgets: vec![("notes".into(), wp(0, 0, 2, 1))],
+        };
+        assert!(try_move(&mut lone, "notes", 99, 99));
+        let p = lone.pos_of("notes").unwrap();
+        assert_eq!((p.col, p.row), (10, 5));
+    }
+
+    #[test]
+    fn swap_same_size_cards() {
+        let mut sc = default_scene();
+        // system_monitor (2x1 at 0,5) onto fortune_cookie (2x1 at 4,5).
+        assert!(try_move(&mut sc, "system_monitor", 4, 5));
+        assert_eq!(sc.pos_of("system_monitor").unwrap().col, 4);
+        assert_eq!(sc.pos_of("fortune_cookie").unwrap().col, 0);
+    }
+
+    #[test]
+    fn refuse_overlap_with_different_size() {
+        let mut sc = default_scene();
+        // notes (2x1) onto console (5x4): refused, layout untouched.
+        assert!(!try_move(&mut sc, "notes", 1, 1));
+        assert_eq!(sc.pos_of("notes").unwrap(), wp(10, 3, 2, 1));
+        // No-op move is not a change.
+        assert!(!try_move(&mut sc, "notes", 10, 3));
+    }
+
+    #[test]
+    fn widget_state_round_trip_is_host_shaped() {
+        let scenes = vec![default_scene()];
+        let v = to_widget_state(&scenes, "default");
+        // 1-based on disk, like the real widget_state.json.
+        assert_eq!(v["scenes"]["default"]["widgets"]["console"]["col"], 1);
+        assert_eq!(v["activeScene"], "default");
+        let (back, active) = from_widget_state(&v).unwrap();
+        assert_eq!(active, "default");
+        assert_eq!(back[0].widgets.len(), 11);
+        assert_eq!(back[0].pos_of("network_monitor").unwrap(), wp(6, 5, 2, 1));
+    }
+}

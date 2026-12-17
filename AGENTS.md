@@ -30,6 +30,7 @@ CoreFrame/
 ├── app.py                     # 6-line back-compat shim re-exporting coreframe.app
 ├── coreframe_helper.py        # UAC-elevated helper, launched via ShellExecuteW("runas")
 ├── viewer/                    # cfview: minimal Servo embedder (Rust/winit), the no-WebView2 renderer
+├── native/                    # cf-native: opt-in egui shell (Rust, no web engine)
 ├── coreframe/                 # All server code
 │   ├── app.py                 # Flask app factory, /api/quit, /api/restart, socketio wiring
 │   ├── config.py              # Paths: BASE_DIR, DATA_DIR, STATIC_DIR, EXTENSIONS_DIR, ports
@@ -197,6 +198,7 @@ The initial extension load waits on a gate opened by the first `GET /api/extensi
 - **The one thing an update cannot fix by itself:** `DATA_DIR\lib` holds extension wheels built for one interpreter and is never replaced. `coreframe/config.py` writes `lib\.python-version` and warns when the payload runs a different Python, because those wheels would stop importing; deleting `lib` makes the extensions reinstall their requirements.
 - In the deployed onedir `sys._MEIPASS` is `bin/host/_internal`, so `BASE_DIR`, `STATIC_DIR` and `runner.zip` resolve there; `bin/runner` is still extracted by `ensure_persistent_runner` on the host's first start.
 - Linux still builds a onefile binary (there is no stub for it), so the Linux artifact stays a bare executable.
+- **Native shell (opt-in):** `--native-shell` (or `COREFRAME_SHELL=native`, or `coreframe.json` `"shell": "native"`) makes `run_coreframe.pyw` keep the Python host server and spawn `cf-native` as the presentation layer; `--web-shell` forces the web shell. `coreframe/host/native_shell.py` finds the binary (env `COREFRAME_NATIVE_PATH`, next to the host/_MEIPASS, `native/target/release` in a source checkout) and a missing binary falls back to the web shell. The native shell is not the default and the host hotkey listener is skipped while it runs (cf-native owns Alt+Space).
 
 ## Menus and hooks
 
