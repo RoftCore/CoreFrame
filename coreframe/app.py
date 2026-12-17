@@ -15,6 +15,7 @@ from coreframe.routes import (
     register_api_routes, register_install_routes, register_marketplace_routes,
     register_scene_routes, register_widget_routes, register_static_routes,
 )
+from coreframe.routes.workspaces import register_workspace_routes
 from coreframe.websocket import register_websocket_handlers
 from coreframe.routes.widgets import load_widget_state
 
@@ -63,6 +64,7 @@ register_install_routes(app, socketio)
 register_marketplace_routes(app, socketio)
 register_scene_routes(app)
 register_widget_routes(app)
+register_workspace_routes(app, socketio)
 register_static_routes(app)
 register_websocket_handlers(socketio, _ext_isolation)
 

@@ -205,7 +205,8 @@ function initWebSocket() {
   function updateDot() {
     var el = document.getElementById('connection-dot');
     if (!el) return;
-    el.className = socket.connected ? 'hud-dot ok' : 'hud-dot error';
+    var cls = socket.connected ? 'hud-dot ok' : 'hud-dot error';
+    if (el.className !== cls) el.className = cls;
   }
   socket.on('connect', updateDot);
   socket.on('disconnect', updateDot);

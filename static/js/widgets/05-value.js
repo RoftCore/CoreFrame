@@ -119,10 +119,13 @@ function _updateWidgetValueInner(widgetEl, response) {
 
       if (valueEl) formatValue(valueEl, widgetEl.dataset.format, val);
 
-      const color = getComputedStyle(canvas).getPropertyValue('--chart-color').trim()
-        || getComputedStyle(document.documentElement).getPropertyValue('--accent-blue').trim()
-        || '#3498db';
-      drawMiniChart(canvas, widgetHistory[historyKey], color);
+      // getComputedStyle forces style recalc; the chart color rarely changes.
+      if (!canvas._cfChartColor) {
+        canvas._cfChartColor = getComputedStyle(canvas).getPropertyValue('--chart-color').trim()
+          || getComputedStyle(document.documentElement).getPropertyValue('--accent-blue').trim()
+          || '#3498db';
+      }
+      drawMiniChart(canvas, widgetHistory[historyKey], canvas._cfChartColor);
       break;
     }
     case 'terminal': {

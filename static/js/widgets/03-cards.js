@@ -109,7 +109,7 @@ function cfMarkLoadingState(card, widgetCount) {
 
 // Reveal a loading card; no class guard, or a dropped .cf-loading strands its bars (pitfall 65).
 function cfClearLoadingState(card) {
-  if (!card) return;
+  if (!card || !card.classList.contains('cf-loading')) return;
   card.classList.remove('cf-loading');
   var bars = card.querySelectorAll('.cf-loading-bars');
   for (var i = 0; i < bars.length; i++) bars[i].remove();

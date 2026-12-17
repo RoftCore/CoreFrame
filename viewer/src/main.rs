@@ -22,7 +22,7 @@ use servo::{
     CompositionEvent, CompositionState, ImeEvent, InputEvent, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, RenderingContext, Servo,
     ServoBuilder, WebView, WebViewBuilder, WheelDelta, WheelEvent, WheelMode,
-    WindowRenderingContext,
+    Preferences, WindowRenderingContext,
 };
 use surfman::declare_surfman;
 use tracing::warn;
@@ -162,8 +162,14 @@ impl ApplicationHandler<WakerEvent> for App {
             );
             let _ = rendering_context.make_current();
 
+            // contenteditable typing routes through execCommand in Servo;
+            // without this pref perform_editing_action returns false and no
+            // beforeinput ever fires (DSH/Lexical cannot type at all).
+            let mut preferences = Preferences::default();
+            preferences.dom_exec_command_enabled = true;
             let servo = ServoBuilder::default()
                 .event_loop_waker(Box::new(waker.clone()))
+                .preferences(preferences)
                 .build();
             servo.setup_logging();
 

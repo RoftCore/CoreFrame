@@ -21,10 +21,16 @@ function clearDropdownMenus() {
   } catch (_) {}
 })();
 
+var _persistHistoryTimer = null;
 function persistWidgetHistory() {
-  try {
-    localStorage.setItem('coreframe-widget-history', JSON.stringify(widgetHistory));
-  } catch (_) {}
+  // Chart ticks call this every poll; localStorage writes are synchronous.
+  if (_persistHistoryTimer) return;
+  _persistHistoryTimer = setTimeout(function () {
+    _persistHistoryTimer = null;
+    try {
+      localStorage.setItem('coreframe-widget-history', JSON.stringify(widgetHistory));
+    } catch (_) {}
+  }, 15000);
 }
 
 function startProgressPoll(extId, id, action, interval) {

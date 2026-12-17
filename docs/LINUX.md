@@ -52,6 +52,45 @@ is not touched.
 | Renderer sleep while minimized | ❌ WebView2-only feature, not implemented on GTK |
 | Windows-only extensions (`razer_mouse`, `win_tweaker`, `windows_autoruns`, `overlay_windows`, PTY in `console`) | ❌ marked `platforms: [windows]` |
 
+## Global hotkey (Alt+Space palette)
+
+The host registers a global hotkey that brings the window to the front and
+opens the command palette, even when CoreFrame is hidden or unfocused.
+Settings live in `coreframe.json` in the data dir, under `hotkey`
+(`{"enabled": true, "combo": "alt+space"}` by default; `ctrl+space`,
+`alt+grave` and `ctrl+alt+space` also work, as does any
+ctrl/alt/shift/win + key combo), and `GET|PUT /api/settings/hotkey` reads
+and writes them and reports the live state (`registered`, `state`,
+`fallback_instructions`). Setting `enabled` to `false` turns it off.
+Alt+Space is the window menu on Windows and some Linux desktops, so
+registering it steals it from every other app — that is why it is
+configurable and can be disabled.
+
+- **Windows:** `RegisterHotKey` (with `MOD_NOREPEAT`) on its own message
+  thread. If another app already owns the combo, registration fails and the
+  settings endpoint reports `state: "failed"` instead of stealing it. The
+  hotkey does not fire while an elevated (UAC) window has focus; that is
+  normal Windows behaviour.
+- **Linux X11:** `XGrabKey` on the root window via libX11, including the
+  CapsLock/NumLock modifier variants. A combo already grabbed by the
+  desktop reports `state: "failed"` the same way.
+- **Linux Wayland:** a normal client cannot register global hotkeys, and
+  the GlobalShortcuts portal is not available everywhere, so the state is
+  `fallback`: bind a custom shortcut in your compositor to run
+  `coreframe --palette` (GNOME: Settings → Keyboard → Custom Shortcuts;
+  KDE: System Settings → Shortcuts → Custom Shortcuts;
+  sway: `bindsym Mod1+space exec coreframe --palette`;
+  Hyprland: `bind = ALT, space, exec, coreframe --palette`).
+
+`coreframe --palette` works on every platform: with an instance already
+running it POSTs `/api/window/palette` and exits; as the first instance it
+boots normally and leaves the palette action pending for the page to collect
+from `GET /api/window/pending-action`. The palette route wakes the host
+window, emits the SocketIO event `host_hotkey` with `{action: "palette"}`,
+and stores that pending action in case the renderer was suspended. None of
+these routes is an auth exception: like `/api/window/focus`, callers fetch
+the local token from `/api/token` and send it as `X-CoreFrame-Token`.
+
 ## Testing a build in a virtual machine
 
 The CI already does this on every push, inside the floor distro: `tools/linux_smoke.sh`

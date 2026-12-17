@@ -1,0 +1,43 @@
+{
+  "author": "SentinelGD",
+  "category": "system",
+  "css_modules": [
+    "style.css"
+  ],
+  "description": "Command palette (Alt+Space / Ctrl+K) with Clipboard Vault, Snippets and Workspaces: search and run actions, recover copied text, reuse fragments and restore saved layouts.",
+  "grid_size": {
+    "h": 3,
+    "w": 4
+  },
+  "icon": "terminal",
+  "id": "command_palette",
+  "js_modules": [
+    "script.js"
+  ],
+  "name": "Command Palette",
+  "permissions": {
+    "escalation": {},
+    "level": "system",
+    "mediated": false,
+    "requires": [
+      "system_info"
+    ]
+  },
+  "platforms": [
+    "windows",
+    "linux"
+  ],
+  "refresh_interval": 0,
+  "scene_freeze": false,
+  "script_scope": "module",
+  "version": "1.0.0",
+  "widgets": [
+    {
+      "action": "get_state",
+      "id": "palette",
+      "label": "",
+      "type": "text"
+    }
+  ],
+  "eager_assets": true
+}

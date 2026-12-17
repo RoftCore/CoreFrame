@@ -26,7 +26,30 @@ if '--ext-runner' in sys.argv:
     except Exception:
         pass
 
+def _post_window_action(action):
+    """POST /api/window/<action> to the running instance, token included.
+
+    /api/window/focus and /api/window/palette are not auth exceptions: the
+    token comes from the open /api/token handshake, as in coreframe.host.hotkey.
+    """
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                'http://127.0.0.1:8420/api/token', timeout=2) as _resp:
+            _token = json.loads(_resp.read().decode()).get('token')
+        if not _token:
+            return False
+        _req = urllib.request.Request(
+            f'http://127.0.0.1:8420/api/window/{action}', method='POST',
+            headers={'X-CoreFrame-Token': _token}, data=b'{}')
+        with urllib.request.urlopen(_req, timeout=2) as _resp:
+            return _resp.status == 200
+    except Exception:
+        return False
+
 # Single instance: bring an existing server's window to the front and exit. Skipped for --ext-runner.
+# With --palette the running instance is told to open the palette instead; with
+# no instance running, boot continues and the palette action stays pending.
 if '--ext-runner' not in sys.argv:
     try:
         import urllib.request
@@ -40,7 +63,12 @@ if '--ext-runner' not in sys.argv:
             except Exception:
                 return None
 
-        if _single_instance_token():
+        _existing_token = _single_instance_token()
+        if _existing_token and '--palette' in sys.argv:
+            _post_window_action('palette')
+            sys.exit(0)
+
+        if _existing_token:
             try:
                 _user32 = ctypes.windll.user32
                 _kernel32 = ctypes.windll.kernel32
@@ -651,12 +679,13 @@ if _already_running:
     except Exception:
         pass
     time.sleep(0.5)
-    try:
-        import urllib.request
-        req = urllib.request.Request('http://127.0.0.1:8420/api/window/focus', method='POST')
-        urllib.request.urlopen(req, timeout=2)
-    except Exception:
-        pass
+    # The first instance may still be booting: retry until its server answers.
+    # The token header is required; without it this POST was a silent 403.
+    _action = 'palette' if '--palette' in sys.argv else 'focus'
+    for _attempt in range(10):
+        if _post_window_action(_action):
+            break
+        time.sleep(0.5)
     sys.exit(0)
 
 # Single source of truth: coreframe/config.py, cheap because __init__ is lazy (pitfall 39).
@@ -691,6 +720,9 @@ _trace('--- launch ---')
 # Flags BEFORE importing heavy modules
 AUTOSTART_FLAG = '--autostart' in sys.argv or '--minimized' in sys.argv
 MINIMIZED_FLAG = '--minimized' in sys.argv
+# First instance with --palette: no server answered above, so the palette
+# action is left pending for the page to collect once it loads.
+PALETTE_FLAG = '--palette' in sys.argv
 if not IS_WIN and MINIMIZED_FLAG:
     # The tray that brings a hidden window back is WinForms. On Linux a window
     # that starts hidden has no way back but a second launch, so --minimized
@@ -735,6 +767,31 @@ def _boot_server():
 
 threading.Thread(target=_boot_server, daemon=True, name='flask').start()
 _trace('server thread started')
+
+def _start_hotkey_listener():
+    """Global hotkey + pending --palette action, once the server answers.
+
+    Runs on its own thread so boot never blocks on it, and every failure is
+    non-fatal: the state (registered/failed/fallback) is reported through
+    GET /api/settings/hotkey instead of stopping the launch.
+    """
+    try:
+        from coreframe.host import hotkey as _hotkey
+        if PALETTE_FLAG:
+            # Before the wait, so the action is already pending whenever the
+            # page first asks, on every engine path.
+            _hotkey.set_pending('palette')
+            _trace('hotkey: --palette action pending for the page')
+        if not _wait_for_server(timeout=30):
+            _trace('hotkey: server never answered, listener not started')
+            return
+        _status = _hotkey.start_listener()
+        _trace(f"hotkey: {_status['combo']} state={_status['state']} "
+               f"registered={_status['registered']} error={_status['error']}")
+    except Exception as e:
+        _trace(f'hotkey: listener failed (non-fatal): {e}')
+
+threading.Thread(target=_start_hotkey_listener, daemon=True, name='hotkey-boot').start()
 
 # Deferred until the splash paints: initializing .NET costs ~1s of black screen.
 try:

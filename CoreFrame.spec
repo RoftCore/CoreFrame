@@ -73,6 +73,7 @@ a = Analysis(
     datas=[
         ('static', 'static'),
         ('extensions\\fortune_cookie', 'extensions\\fortune_cookie'),
+        ('extensions\\command_palette', 'extensions\\command_palette'),
         (_WEBVIEW_LIB, 'webview\\lib'),
     ] + _runner_datas + _legal_datas + _pip_datas + _st_datas + _w_datas + _tk_datas,
     hiddenimports=[

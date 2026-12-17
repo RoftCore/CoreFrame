@@ -140,6 +140,12 @@ def _poll_extension(ext_id, ext_data, interval_ms):
                             values[wid] = val
             if values:
                 payload = {'ext': ext_id, 'values': values}
+                # Identical payload: no emit, no DOM mutation, no repaint downstream.
+                if latest_update.get(ext_id, {}).get('values') == values:
+                    from coreframe.extensions.loader import _ext_isolation as _ei2
+                    _ei2.heartbeat(ext_id)
+                    values = None
+            if values:
                 latest_update[ext_id] = payload
                 # When it last produced data, for /api/debug/pollers.
                 from coreframe.extensions.loader import _poll_last_emit

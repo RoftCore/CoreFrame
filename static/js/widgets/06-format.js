@@ -1,5 +1,6 @@
+function _setText(el, txt) { if (el.textContent !== txt) el.textContent = txt; }
 function formatValue(el, format, val) {
-  if (val === undefined || val === null) { el.textContent = '--'; return; }
+  if (val === undefined || val === null) { _setText(el, '--'); return; }
 
   if (typeof val === 'object' && val.label) {
     if (typeof val.label === 'string' && /<[a-z][\s\S]*>/i.test(val.label)) {
@@ -12,13 +13,13 @@ function formatValue(el, format, val) {
 
   switch (format) {
     case 'percent':
-      el.textContent = formatPercent(typeof val === 'object' ? val.percent : val);
+      _setText(el, formatPercent(typeof val === 'object' ? val.percent : val));
       break;
     case 'bytes':
-      el.textContent = formatBytes(typeof val === 'number' ? val : val.bytes);
+      _setText(el, formatBytes(typeof val === 'number' ? val : val.bytes));
       break;
     case 'temp':
-      el.textContent = formatTemp(typeof val === 'object' ? val.temp : val);
+      _setText(el, formatTemp(typeof val === 'object' ? val.temp : val));
       break;
     default:
       if (typeof val === 'object') {
@@ -69,8 +70,8 @@ function drawMiniChart(canvas, data, color) {
   const ctx = canvas.getContext('2d');
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
-  canvas.width = rect.width * dpr;
-  canvas.height = rect.height * dpr;
+  var cw = Math.round(rect.width * dpr), ch = Math.round(rect.height * dpr);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
   ctx.scale(dpr, dpr);
   const w = rect.width;
   const h = rect.height;
