@@ -37,6 +37,9 @@ widget_state.json
 
 # Extensions (users install their own)
 extensions/*
+# Bundled exception, like fortune_cookie: shipped in the specs above.
+!extensions/command_palette/
+!extensions/command_palette/**
 downloads/
 
 # Launcher build leftovers, but the stub source is tracked: CI compiles it.

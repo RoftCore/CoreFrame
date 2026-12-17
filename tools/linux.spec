@@ -20,6 +20,7 @@ ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 datas = [
     (os.path.join(ROOT, 'static'), 'static'),
     (os.path.join(ROOT, 'extensions', 'fortune_cookie'), 'extensions/fortune_cookie'),
+    (os.path.join(ROOT, 'extensions', 'command_palette'), 'extensions/command_palette'),
 ]
 binaries = []
 hiddenimports = []

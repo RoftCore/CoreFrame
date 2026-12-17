@@ -1,5 +1,6 @@
-from flask import jsonify
+from flask import jsonify, request
 from coreframe.config import APP_VERSION
+from coreframe.host import hotkey
 from coreframe.extensions import extensions, failed_extensions, _ext_isolation
 from coreframe.extensions.permissions import get_permission_manager
 
@@ -23,6 +24,8 @@ def _ext_payload(ext_id, cfg, perm_info, **extra):
         # "module" isolates the extension's script in its own scope; "classic" is the
         # old shared global scope, kept as the default so published extensions still run.
         'script_scope': cfg.get('script_scope', 'classic'),
+        # Global listeners (hotkey palettes) cannot wait for their card to scroll into view.
+        'eager_assets': bool(cfg.get('eager_assets', False)),
         'author': cfg.get('author', ''),
         'version': cfg.get('version', '1.0'),
         'language': cfg.get('language', 'python'),
@@ -169,4 +172,48 @@ def register_status_routes(app, socketio):
             pass
         socketio.emit('focus_window')
         return jsonify({'ok': True})
+
+    @app.route('/api/window/palette', methods=['POST'])
+    def api_window_palette():
+        # Global-hotkey / --palette entry point. Token-protected like focus:
+        # callers fetch the token from /api/token first, no auth exception.
+        # The pending action covers a suspended renderer that misses the emit;
+        # the page collects it from /api/window/pending-action on wake/load.
+        hotkey.set_pending('palette')
+        try:
+            from coreframe import app as _host
+            _cb = getattr(_host, '_focus_callback', None)
+            if _cb:
+                _cb()
+        except Exception:
+            pass
+        socketio.emit('host_hotkey', {'action': 'palette'})
+        return jsonify({'ok': True, 'action': 'palette'})
+
+    @app.route('/api/window/pending-action')
+    def api_window_pending_action():
+        pending = hotkey.take_pending()
+        if pending is None:
+            return jsonify({'action': None, 'pending': False})
+        return jsonify({'action': pending['action'], 'pending': True,
+                        'timestamp': pending['timestamp']})
+
+    @app.route('/api/settings/hotkey', methods=['GET', 'PUT'])
+    def api_settings_hotkey():
+        if request.method == 'PUT':
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({'error': 'JSON body required'}), 400
+            current = hotkey.load_settings()
+            enabled = data.get('enabled', current['enabled'])
+            combo = data.get('combo', current['combo'])
+            if not isinstance(enabled, bool):
+                return jsonify({'error': 'enabled must be a boolean'}), 400
+            try:
+                combo = hotkey.normalize_combo(combo)
+            except ValueError as exc:
+                return jsonify({'error': str(exc)}), 400
+            hotkey.save_settings(enabled, combo)
+            hotkey.apply_settings()
+        return jsonify(hotkey.status())
 

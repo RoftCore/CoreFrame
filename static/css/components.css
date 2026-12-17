@@ -4,7 +4,9 @@
   border: 1px solid rgba(0, 212, 255, 0.1);
   border-radius: var(--radius-md);
   padding: 10px;
-  transition: all var(--transition-fast);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  /* Isolate layout/paint per widget: a realtime tick repaints one card, not the scene. */
+  contain: layout paint style;
   /* No backdrop-filter here on purpose: widgets cover most of the viewport
      and realtime polling repaints them ~12x/s, so a blur over that area is
      the dashboard's dominant idle cost (measured 74% -> 14% of a core in

@@ -76,7 +76,7 @@ function loadExtensionAssets(data) {
     // Disabled: listed, but no card, no assets and no polling.
     if (!ext || ext.disabled) continue;
     var card = cfAssetCard(extId);
-    if (!io || !card) { cfLoadExtAssetsNow(extId, ext); continue; }
+    if (!io || !card || ext.eager_assets) { cfLoadExtAssetsNow(extId, ext); continue; }
     cfAssetPending[extId] = ext;
     try { io.observe(card); } catch (e) { cfLoadExtAssetsNow(extId, ext); }
   }

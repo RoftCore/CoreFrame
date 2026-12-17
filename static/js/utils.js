@@ -216,7 +216,9 @@ function clockTick() {
   const h = String(now.getHours()).padStart(2, '0');
   const m = String(now.getMinutes()).padStart(2, '0');
   const s = String(now.getSeconds()).padStart(2, '0');
-  document.getElementById('header-clock').textContent = `${h}:${m}:${s}`;
+  var el = document.getElementById('header-clock');
+  var txt = `${h}:${m}:${s}`;
+  if (el && el.textContent !== txt) el.textContent = txt;
 }
 
 // ── Renderer bridge for engines without pywebview (Servo) ─────────────
