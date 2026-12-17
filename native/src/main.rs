@@ -1945,7 +1945,7 @@ impl App {
         let rows = [
             ("Native shell (Rust) — this prototype", ACCENT_GREEN, true),
             ("WebView2 / WebKitGTK — legacy web cards", TEXT_SECONDARY, false),
-            ("Servo cfview — experimental, separate asset", TEXT_SECONDARY, false),
+            ("Servo cfview — archived source, not bundled", TEXT_SECONDARY, false),
         ];
         for (i, (label, color, active)) in rows.iter().enumerate() {
             let y = rect.min.y + 36.0 + i as f32 * 24.0;
