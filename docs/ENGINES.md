@@ -1,16 +1,24 @@
 # Renderer engines
 
-CoreFrame draws its dashboard with one of two window layers, chosen per launch:
+CoreFrame draws its dashboard with one of three presentation layers, chosen per launch:
 
 | Engine | Window | Notes |
 | --- | --- | --- |
 | `webview2` (default) | pywebview + Microsoft Edge WebView2 | Windows 10 with the WebView2 runtime, Windows 11. |
 | `servo` (optional) | an external `servoshell.exe` | Never bundled. The user installs it. |
+| `native` (optional) | an external `cf-native.exe` | Rust/egui native UI, no web engine and no extension JS. Set via Settings > Engine (`"shell": "native"`), never bundled. See `native/README.md`. |
 
 The choice lives in `coreframe.json` as `"engine"` and is read before any window
 library is imported: with Servo, the host never imports pywebview and no WebView2
 process is created. Changing the engine needs a restart; a window cannot be
 swapped in place.
+
+Selecting **Native shell (cf-native)** in Settings > Engine writes `"shell": "native"`
+instead of `"engine"`; choosing WebView2 or Servo removes that shell key. The host
+only accepts the native choice when `cf-native` is installed, and reports
+`{mode, active_mode, shell_saved, native:{available}}` from `/api/engine`. The native
+shell's own Settings card is informational for engines: to return, launch with
+`--web-shell` or remove `"shell"` from `coreframe.json`.
 
 ## Servo
 

@@ -42,6 +42,47 @@ def test_extensions_endpoint_returns_an_object(client):
     assert isinstance(payload, dict)
 
 
+def test_engine_route_offers_and_selects_native_shell(client, app_module):
+    host = app_module
+    old_get = getattr(host, '_engine_get_callback', None)
+    old_set = getattr(host, '_engine_set_callback', None)
+    seen = []
+
+    def fake_get():
+        return {
+            'engine': 'webview2', 'mode': 'native', 'active': 'webview2',
+            'active_mode': 'webview2', 'native': {'available': True},
+            'servo': {'available': False}, 'restart_required': True,
+        }
+
+    def fake_set(engine):
+        seen.append(engine)
+
+    host._engine_get_callback = fake_get
+    host._engine_set_callback = fake_set
+    try:
+        shown = client.get('/api/engine').get_json()
+        assert shown['mode'] == 'native'
+        assert shown['native']['available'] is True
+
+        selected = client.post('/api/engine', json={'engine': 'native'})
+        assert selected.status_code == 200
+        assert seen == ['native']
+        assert selected.get_json()['mode'] == 'native'
+
+        def refuse(_engine):
+            raise RuntimeError('cf-native binary not found')
+
+        host._engine_set_callback = refuse
+        refused = client.post('/api/engine', json={'engine': 'native'})
+        assert refused.status_code == 400
+        assert 'not found' in refused.get_json()['error']
+        assert client.post('/api/engine', json={'engine': 'nope'}).status_code == 400
+    finally:
+        host._engine_get_callback = old_get
+        host._engine_set_callback = old_set
+
+
 def test_scene_roundtrip(client):
     created = client.post('/api/scenes').get_json()
     assert created['ok'] is True

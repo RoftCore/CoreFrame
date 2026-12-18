@@ -46,6 +46,8 @@ never to the host's `widget_state.json`.
 - `coreframe.json` `"shell": "native"` — same, persisted.
 - `COREFRAME_SHELL=native` — same, per process.
 - `--web-shell` — force the web shell and override the above.
+- **Settings > Engine → Native shell (cf-native)** in the web shell — the GUI
+  equivalent of `"shell": "native"`; it is selectable only when the binary exists.
 
 `coreframe/host/native_shell.py` looks for the binary in
 `COREFRAME_NATIVE_PATH`, next to the host executable, in `_MEIPASS`, and in
