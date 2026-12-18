@@ -61,13 +61,24 @@ build. From a source checkout the launcher finds it directly in
 
 ## Verified state
 
-- Windows: `cargo build --release` and `cargo test --release` (10/10) pass;
-  `cf-native.exe` is 3.33 MB. A `--screenshot` run against a live Windows host
-  (CoreFrame 1.2.31, WebView2, 35 extensions) connected, rendered the active
-  scene and exited cleanly; the screenshot was inspected (topbar, cards, status
-  pill, no tofu).
-- Linux: the prototype was developed and exercised on Xvfb (see the package
-  report); visual parity and interaction were measured there.
-- Not yet verified: interactive Windows clicks/drags driven by a human, the
-  Windows global hotkey, visual diff at 1600x1000 against the Windows web
-  shell, and Linux CI build (added to the workflow with `continue-on-error`).
+- cf-native 0.3.0 (2026-12-17, Linux/Xvfb against a real host in an isolated
+  data dir with synthetic `demo_generic`/`system_monitor`/`process_manager`
+  plus the bundled `fortune_cookie`): `cargo test` 17/17, release build,
+  `cargo check --target x86_64-pc-windows-gnu`, and real X11 (XTEST)
+  right-clicks at 1600x1000 — scene menu (Change icon picker with all 287
+  Feather icons persisted via the scenes API, Size editor, Delete scene with
+  confirmation), card menu (extension `menu_items` with result panel, Hide
+  widget, Edit width/height, Refresh, Marketplace, Settings), empty menu
+  (Show hidden widgets, New scene), generic card with every widget type
+  (text/badge/list/chart/terminal/button/input/progress/dropdown/form) and a
+  functional button, varied scene icons (home/bar-chart-2/git-branch/
+  uploaded image/database/emoji fallback), live system/process data.
+  Compared side by side with the web shell at 1600x1000.
+- Windows: earlier `cargo build --release`/`cargo test --release` passed and
+  a `--screenshot` run against a live Windows host rendered the active scene.
+  The 0.3.0 changes compile for `x86_64-pc-windows-gnu` (check only).
+- Not yet verified: 0.3.0 running on Windows — no console window beside the
+  dashboard, window/taskbar icon, right-click menus and picker, Win32
+  system/process sampling with and without the real marketplace extensions,
+  the global hotkey, and human drags. The native shell stays opt-in until
+  that pass is done.

@@ -14,20 +14,31 @@
 //!   scanline overlay rgba(0,212,255,0.015) every 4px, corner glows.
 //! Layout mirrors the web grid: 12 columns, gap 8px, main padding 8px 24px,
 //! scene cards placed on the same spans as the reference dashboard.
-//! Icons are the exact feather SVG contents from the web shell, flattened
-//! to strokes in the CSS colour of each site; the logo is the real
-//! static/logo.png, downscaled and embedded.
+//! Icons are the exact feather SVG contents from the web shell (the full
+//! 287-icon table generated from static/js/feather.min.js, feather.rs),
+//! flattened to strokes in the CSS colour of each site; the logo is the
+//! real static/logo.png, downscaled and embedded. Right-click menus
+//! (scene / card / empty), the icon picker and declarative generic cards
+//! mirror widget-control/*.js and docs/EXTENSIONS.md widget types.
 
+// GUI subsystem on Windows: without this, cf-native.exe is a console
+// binary and Windows opens a cmd window next to the dashboard (the
+// launcher's CREATE_NO_WINDOW only covers the spawn, not the subsystem).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod feather;
+mod feather_table;
 mod host;
 mod hotkey;
 mod layout;
+mod sysinfo;
 
 use eframe::egui;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use host::{Extension, HostClient, MarketItem, Snapshot};
+use host::{Extension, HostClient, MarketItem, Snapshot, WidgetDef};
 use layout::{Scene, WidgetPos};
 
 // ---- palette.css, verbatim ----
@@ -59,7 +70,28 @@ fn widget_border(hovered: bool) -> egui::Color32 {
 #[derive(PartialEq, Clone, Copy)]
 enum View { Dashboard, Marketplace, Settings }
 
-struct Proc { name: String, cpu: f32, mem: f32 }
+/// One fetched widget action value, keyed "ext_id\0action".
+struct WidgetValue {
+    value: Option<serde_json::Value>,
+    error: Option<String>,
+    fetched: Instant,
+    inflight: bool,
+}
+
+/// Right-click menu (widget-control ctx-menu): scene button, card,
+/// empty dashboard, or a dropdown sub-widget's items.
+struct CtxMenu {
+    pos: egui::Pos2,
+    kind: MenuKind,
+}
+
+#[derive(Clone)]
+enum MenuKind {
+    Scene(String),
+    Card(String),
+    Empty,
+    Dropdown(String, Vec<host::DropdownItem>),
+}
 
 struct App {
     view: View,
@@ -68,16 +100,14 @@ struct App {
     started: Instant,
     clock_base_secs: u64,
     last_poll: Instant,
-    cpu_pct: f32,
+    // System/process data: local sampling (sysinfo.rs) overlaid with the
+    // real system_monitor/process_manager host actions when installed.
+    sys: sysinfo::SysPoller,
+    sample: sysinfo::SysSample,
+    host_sample: sysinfo::SysSample,
+    host_sample_at: Instant,
     cpu_hist: Vec<f32>,
     ram_hist: Vec<f32>,
-    ram_used_gb: f32,
-    ram_total_gb: f32,
-    disk_pct: f32,
-    procs: Vec<Proc>,
-    proc_count: usize,
-    prev_cpu: (u64, u64),
-    prev_proc_ticks: HashMap<String, u64>,
     fortune: String,
     spotify_url: String,
     vault_pw: String,
@@ -113,6 +143,26 @@ struct App {
     hotkey_status: String,
     simulate_drag: Option<(String, usize, usize)>,
     simulate_drag_done: bool,
+    // Context menus + panels (scene/card/empty right-click, icon picker,
+    // size editor, delete confirmation, hidden widgets, action result).
+    ctx_menu: Option<CtxMenu>,
+    icon_picker: Option<String>,
+    picker_query: String,
+    picker_scroll: f32,
+    size_editor: Option<(String, usize, usize)>,
+    confirm_delete_scene: Option<String>,
+    hidden_panel: bool,
+    result_panel: Option<(String, String, bool)>,
+    // Declarative generic cards: fetched values, input/form state, chart
+    // history, and host images (scene buttons, extension icon paths).
+    values: HashMap<String, WidgetValue>,
+    inputs: HashMap<String, String>,
+    input_results: HashMap<String, String>,
+    form_values: HashMap<String, serde_json::Value>,
+    chart_hist: HashMap<String, Vec<f32>>,
+    images: HashMap<String, Option<egui::TextureHandle>>,
+    act_tx: Sender<ActCmd>,
+    act_rx: Receiver<ActMsg>,
 }
 
 struct Drag {
@@ -127,6 +177,9 @@ enum Cmd {
     Activate(String),
     CreateScene,
     SaveWidgets(String, Vec<(String, WidgetPos)>),
+    UpdateScene(String, serde_json::Value, String),
+    DeleteScene(String),
+    Unload(String),
     Marketplace,
     Install(String),
     Fortune,
@@ -137,9 +190,61 @@ enum Msg {
     Activated(Result<(), String>),
     SceneCreated(Result<String, String>),
     Saved(Result<(), String>),
+    SceneUpdated(Result<(), String>, String),
+    SceneDeleted(String, Result<(), String>),
     Marketplace(Result<Vec<MarketItem>, String>),
     Installed(Result<String, String>),
     Fortune(Result<String, String>),
+}
+
+/// Extension-action worker: a second HostClient so a slow action (30 s
+/// host timeout for non-data methods) never blocks snapshots or menus.
+enum ActCmd {
+    Fetch { key: String, ext: String, action: String },
+    Run { ext: String, action: String, body: Option<serde_json::Value>,
+          label: String, show_result: bool, input_key: Option<String> },
+    Image { path: String },
+}
+
+enum ActMsg {
+    Fetched { key: String, ext: String, action: String,
+              result: Result<serde_json::Value, String> },
+    Ran { ext: String, label: String, show_result: bool,
+          input_key: Option<String>,
+          result: Result<serde_json::Value, String> },
+    Image { path: String, result: Result<Vec<u8>, String> },
+}
+
+fn spawn_action_worker(host: String, port: u16)
+                       -> (Sender<ActCmd>, Receiver<ActMsg>) {
+    let (cmd_tx, cmd_rx) = channel::<ActCmd>();
+    let (msg_tx, msg_rx) = channel::<ActMsg>();
+    std::thread::spawn(move || {
+        let mut client = HostClient::new(host, port);
+        while let Ok(cmd) = cmd_rx.recv() {
+            let msg = match cmd {
+                ActCmd::Fetch { key, ext, action } => {
+                    let result = client.action(&ext, &action, None)
+                        .map(|v| v.get("value").cloned().unwrap_or(v));
+                    ActMsg::Fetched { key, ext, action, result }
+                }
+                ActCmd::Run { ext, action, body, label, show_result,
+                              input_key } => {
+                    // Menu/click actions wake a scene-frozen extension
+                    // first, like menu.js executeMenuAction.
+                    if show_result { client.wake(&ext); }
+                    let result = client.action(&ext, &action, body.as_ref());
+                    ActMsg::Ran { ext, label, show_result, input_key, result }
+                }
+                ActCmd::Image { path } => {
+                    let result = client.fetch_bytes(&path);
+                    ActMsg::Image { path, result }
+                }
+            };
+            if msg_tx.send(msg).is_err() { break; }
+        }
+    });
+    (cmd_tx, msg_rx)
 }
 
 /// Worker thread owning the HostClient: the UI never blocks on HTTP.
@@ -155,6 +260,16 @@ fn spawn_host_worker(host: String, port: u16) -> (Sender<Cmd>, Receiver<Msg>) {
                 Cmd::CreateScene => Msg::SceneCreated(client.create_scene()),
                 Cmd::SaveWidgets(id, w) =>
                     Msg::Saved(client.save_widgets(&id, &w)),
+                Cmd::UpdateScene(id, fields, what) =>
+                    Msg::SceneUpdated(client.update_scene(&id, &fields), what),
+                Cmd::DeleteScene(id) => {
+                    let r = client.delete_scene(&id);
+                    Msg::SceneDeleted(id, r)
+                }
+                Cmd::Unload(id) => {
+                    client.unload(&id);
+                    Msg::Saved(Ok(()))
+                }
                 Cmd::Marketplace => Msg::Marketplace(client.marketplace()),
                 Cmd::Install(id) => Msg::Installed(client.install(&id)),
                 Cmd::Fortune => Msg::Fortune(
@@ -191,10 +306,12 @@ impl App {
             view: View::Dashboard, palette: false, palette_query: String::new(),
             started: Instant::now(), clock_base_secs,
             last_poll: Instant::now() - Duration::from_secs(2),
-            cpu_pct: 0.0, cpu_hist: vec![0.0; 60], ram_hist: vec![0.0; 60],
-            ram_used_gb: 0.0, ram_total_gb: 0.0, disk_pct: 3.2,
-            procs: Vec::new(), proc_count: 0, prev_cpu: (0, 0),
-            prev_proc_ticks: HashMap::new(), fortune: FORTUNES[0].to_string(),
+            sys: sysinfo::SysPoller::default(),
+            sample: sysinfo::SysSample::default(),
+            host_sample: sysinfo::SysSample::default(),
+            host_sample_at: Instant::now() - Duration::from_secs(60),
+            cpu_hist: vec![0.0; 60], ram_hist: vec![0.0; 60],
+            fortune: FORTUNES[0].to_string(),
             spotify_url: String::new(), vault_pw: String::new(),
             vault_pw2: String::new(), filter: String::new(),
             screenshot_path, frames: 0, first_frame_ms: None, logo: None,
@@ -212,6 +329,14 @@ impl App {
             hotkey: hotkey::spawn(hotkey_combo.clone()),
             hotkey_combo, hotkey_status: "registering".into(),
             simulate_drag, simulate_drag_done: false,
+            ctx_menu: None, icon_picker: None, picker_query: String::new(),
+            picker_scroll: 0.0, size_editor: None,
+            confirm_delete_scene: None, hidden_panel: false,
+            result_panel: None, values: HashMap::new(),
+            inputs: HashMap::new(), input_results: HashMap::new(),
+            form_values: HashMap::new(), chart_hist: HashMap::new(),
+            images: HashMap::new(),
+            act_tx: channel().0, act_rx: channel().1,
         };
         // Offline first paint: local state file (host widget_state shape)
         // or the reference layout. The host snapshot replaces it on connect.
@@ -219,17 +344,18 @@ impl App {
             .unwrap_or_else(|| (vec![layout::default_scene()], "default".into()));
         app.scenes = scenes;
         app.active_scene = active;
-        let (cmd_tx, msg_rx) = spawn_host_worker(host_addr, host_port);
+        let (cmd_tx, msg_rx) = spawn_host_worker(host_addr.clone(), host_port);
         app.cmd_tx = cmd_tx;
         app.msg_rx = msg_rx;
+        let (act_tx, act_rx) = spawn_action_worker(host_addr, host_port);
+        app.act_tx = act_tx;
+        app.act_rx = act_rx;
         let _ = app.cmd_tx.send(Cmd::Snapshot);
         app.last_snapshot = Instant::now();
         app.poll();
         app.poll();
-        let ram_pct = if app.ram_total_gb > 0.0 {
-            100.0 * app.ram_used_gb / app.ram_total_gb } else { 0.0 };
-        app.cpu_hist = vec![app.cpu_pct; 60];
-        app.ram_hist = vec![ram_pct; 60];
+        app.cpu_hist = vec![app.sample.cpu_pct.unwrap_or(0.0); 60];
+        app.ram_hist = vec![app.sample.ram_pct().unwrap_or(0.0); 60];
         app
     }
 
@@ -295,7 +421,8 @@ impl App {
             }
             self.scenes.push(Scene {
                 id: id.clone(), name: format!("Scene {n}"),
-                label: "home".into(), cols: 12, rows: 6, widgets: Vec::new(),
+                label: "home".into(), image: None, cols: 12, rows: 6,
+                widgets: Vec::new(),
             });
             self.switch_scene(&id);
         }
@@ -399,8 +526,259 @@ impl App {
                     if !text.is_empty() { self.fortune = text; }
                 }
                 Msg::Fortune(Err(_)) => {}
+                Msg::SceneUpdated(Ok(()), what) => {
+                    self.toast(what);
+                    self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                }
+                Msg::SceneUpdated(Err(e), _) =>
+                    self.toast(format!("scene not updated: {e}")),
+                Msg::SceneDeleted(id, Ok(())) => {
+                    self.scenes.retain(|sc| sc.id != id);
+                    if self.active_scene == id {
+                        self.active_scene = self.scenes.first()
+                            .map(|sc| sc.id.clone()).unwrap_or_default();
+                    }
+                    self.toast(format!("scene {id} deleted"));
+                    self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                }
+                Msg::SceneDeleted(_, Err(e)) =>
+                    self.toast(format!("scene not deleted: {e}")),
             }
         }
+        self.pump_actions(ctx);
+    }
+
+    /// Drain the extension-action worker: widget values, button/menu
+    /// results, host images.
+    fn pump_actions(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.act_rx.try_recv() {
+            match msg {
+                ActMsg::Fetched { key, ext, action, result } => {
+                    let entry = self.values.entry(key.clone())
+                        .or_insert(WidgetValue {
+                            value: None, error: None,
+                            fetched: Instant::now(), inflight: false });
+                    entry.inflight = false;
+                    entry.fetched = Instant::now();
+                    match result {
+                        Ok(v) => {
+                            entry.error = None;
+                            // Chart history (web keeps 30 points).
+                            if let Some(n) = sysinfo::parse_percent(&v) {
+                                let hist = self.chart_hist
+                                    .entry(key.clone()).or_default();
+                                hist.push(n);
+                                if hist.len() > 30 { hist.remove(0); }
+                            }
+                            entry.value = Some(v.clone());
+                            self.absorb_host_sample(&ext, &action, &v);
+                        }
+                        Err(e) => entry.error = Some(e),
+                    }
+                }
+                ActMsg::Ran { ext, label, show_result, input_key, result } => {
+                    match result {
+                        Ok(v) => {
+                            let value = v.get("value").cloned().unwrap_or(v);
+                            if show_result {
+                                self.result_panel = Some((
+                                    label.clone(),
+                                    format_action_value(&value), false));
+                            } else if let Some(key) = &input_key {
+                                self.input_results.insert(
+                                    key.clone(), format_action_value(&value));
+                            } else if let Some(text) = value.as_str() {
+                                if !text.is_empty() {
+                                    self.toast(text.to_string());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if show_result {
+                                self.result_panel =
+                                    Some((label.clone(), e, true));
+                            } else if let Some(key) = &input_key {
+                                self.input_results.insert(key.clone(), e);
+                            } else {
+                                self.toast(format!("{label}: {e}"));
+                            }
+                        }
+                    }
+                    // Whatever the action changed, the card re-reads it.
+                    self.invalidate_values(&ext);
+                }
+                ActMsg::Image { path, result } => {
+                    let texture = result.ok().and_then(|bytes| {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize,
+                                    rgba.height() as usize];
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            size, rgba.as_raw());
+                        Some(ctx.load_texture(
+                            format!("host-img-{path}"), color,
+                            egui::TextureOptions::LINEAR))
+                    });
+                    self.images.insert(path, texture);
+                }
+            }
+        }
+    }
+
+    /// system_monitor / process_manager values feed the specialized
+    /// cards (host first, local sysinfo underneath).
+    fn absorb_host_sample(&mut self, ext: &str, action: &str,
+                          v: &serde_json::Value) {
+        let mut touched = false;
+        if ext == "system_monitor" {
+            match action {
+                "get_cpu" => {
+                    self.host_sample.cpu_pct = sysinfo::parse_percent(v);
+                    touched = true;
+                }
+                "get_ram" => {
+                    let (used, total) = sysinfo::parse_ram_gb(v);
+                    if used.is_some() { self.host_sample.ram_used_gb = used; }
+                    if total.is_some() {
+                        self.host_sample.ram_total_gb = total;
+                    }
+                    if used.is_none() {
+                        // Percent-only RAM: derive used from local total.
+                        if let (Some(pct), Some(total)) = (
+                            sysinfo::parse_percent(v),
+                            self.sample.ram_total_gb) {
+                            self.host_sample.ram_used_gb =
+                                Some(total * pct / 100.0);
+                            self.host_sample.ram_total_gb = Some(total);
+                        }
+                    }
+                    touched = true;
+                }
+                "get_disk" => {
+                    self.host_sample.disk_pct = sysinfo::parse_percent(v);
+                    touched = true;
+                }
+                "get_gpu" => {
+                    self.host_sample.gpu_pct = sysinfo::parse_percent(v);
+                    touched = true;
+                }
+                _ => {}
+            }
+        } else if ext == "process_manager" {
+            let procs = sysinfo::parse_procs(v);
+            if !procs.is_empty() {
+                self.host_sample.proc_count = procs.len();
+                self.host_sample.procs = procs;
+                touched = true;
+            }
+        }
+        if touched {
+            self.host_sample_at = Instant::now();
+            self.refresh_sample_overlay();
+        }
+    }
+
+    fn refresh_sample_overlay(&mut self) {
+        // Host values older than 15 s stop overriding local sampling
+        // (extension unloaded / host lost): no stale numbers.
+        if self.host_sample_at.elapsed() < Duration::from_secs(15) {
+            let host = self.host_sample.clone();
+            self.sample.overlay(&host);
+        }
+    }
+
+    /// Mark one extension's fetched values stale so the next paint
+    /// re-reads them (manual refresh, after a button/menu action).
+    fn invalidate_values(&mut self, ext_id: &str) {
+        let prefix = format!("{ext_id}\0");
+        for (key, entry) in self.values.iter_mut() {
+            if key.starts_with(&prefix) {
+                entry.fetched = Instant::now() - Duration::from_secs(3600);
+            }
+        }
+    }
+
+    fn refresh_extension(&mut self, ext_id: &str) {
+        self.invalidate_values(ext_id);
+        self.last_snapshot = Instant::now() - Duration::from_secs(60);
+        self.toast(format!("refreshing {ext_id}\u{2026}"));
+    }
+
+    /// Run an extension action from a button / click_action / menu item /
+    /// dropdown / input / form. show_result = menu.js result panel.
+    fn run_action(&mut self, ext: &str, action: &str,
+                  body: Option<serde_json::Value>, label: &str,
+                  show_result: bool, input_key: Option<String>) {
+        if !self.connected {
+            self.toast("host offline: action needs the CoreFrame host".into());
+            return;
+        }
+        let _ = self.act_tx.send(ActCmd::Run {
+            ext: ext.to_string(), action: action.to_string(), body,
+            label: label.to_string(), show_result, input_key });
+    }
+
+    /// Fetch (or refetch when due) one widget action value. Cadence:
+    /// widget poll_interval, else manifest refresh_interval; 0 = once.
+    fn ensure_value(&mut self, ext: &Extension, action: &str,
+                    poll_interval_ms: Option<u64>) {
+        if !self.connected || action.is_empty() {
+            return;
+        }
+        let key = format!("{}\0{}", ext.id, action);
+        let mut interval = poll_interval_ms.unwrap_or(ext.refresh_interval_ms);
+        if ext.realtime {
+            // The web shell gets socket pushes; natively, poll realtime
+            // extensions at most every 2 s instead of their manifest
+            // cadence (which may be 0 = "push only").
+            interval = if interval == 0 { 2000 } else { interval.min(2000) };
+        }
+        let due = match self.values.get(&key) {
+            None => true,
+            Some(entry) => {
+                if entry.inflight {
+                    false
+                } else if interval == 0 {
+                    // Once, unless invalidated (fetched pushed to the past
+                    // by invalidate_values) or the first fetch failed and
+                    // 10 s passed (extension still booting).
+                    entry.fetched.elapsed() > Duration::from_secs(1800)
+                        || (entry.value.is_none()
+                            && entry.fetched.elapsed()
+                                > Duration::from_secs(10))
+                } else {
+                    entry.fetched.elapsed()
+                        > Duration::from_millis(interval.max(500))
+                }
+            }
+        };
+        if due {
+            let entry = self.values.entry(key.clone())
+                .or_insert(WidgetValue {
+                    value: None, error: None,
+                    fetched: Instant::now(), inflight: false });
+            entry.inflight = true;
+            let _ = self.act_tx.send(ActCmd::Fetch {
+                key, ext: ext.id.clone(), action: action.to_string() });
+        }
+    }
+
+    fn value_of(&self, ext_id: &str, action: &str)
+                -> Option<&WidgetValue> {
+        self.values.get(&format!("{ext_id}\0{action}"))
+    }
+
+    /// Host image texture (scene button / extension icon path), fetched
+    /// once through the action worker; None while loading or on error.
+    fn host_image(&mut self, path: &str) -> Option<egui::TextureHandle> {
+        if !self.images.contains_key(path) {
+            self.images.insert(path.to_string(), None);
+            if self.connected {
+                let _ = self.act_tx.send(ActCmd::Image {
+                    path: path.to_string() });
+            }
+        }
+        self.images.get(path).cloned().flatten()
     }
 
     /// QA hook (--simulate-drag ext:col,row): one real layout move through
@@ -421,86 +799,115 @@ impl App {
     }
 
     fn poll(&mut self) {
-        // Real data from /proc, the same source System/Process Monitor use.
-        let mut total_ticks = 0u64;
-        if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
-            if let Some(line) = stat.lines().next() {
-                let v: Vec<u64> = line.split_whitespace().skip(1)
-                    .filter_map(|s| s.parse().ok()).collect();
-                if v.len() >= 5 {
-                    let idle = v[3] + v[4];
-                    total_ticks = v.iter().sum();
-                    let (pi, pt) = self.prev_cpu;
-                    if pt > 0 && total_ticks > pt {
-                        let dt = (total_ticks - pt) as f32;
-                        self.cpu_pct = 100.0 * (1.0 - (idle - pi) as f32 / dt);
+        // Local sampling (Linux /proc + statvfs, Windows kernel32) with
+        // the real system_monitor/process_manager host actions overlaid
+        // when those extensions are installed.
+        self.sample = self.sys.poll();
+        self.refresh_sample_overlay();
+        if let Some(cpu) = self.sample.cpu_pct {
+            self.cpu_hist.push(cpu);
+            self.cpu_hist.remove(0);
+        }
+        if let Some(ram) = self.sample.ram_pct() {
+            self.ram_hist.push(ram);
+            self.ram_hist.remove(0);
+        }
+        if self.connected {
+            // Keep the specialized cards fed from the host at poll
+            // cadence, whatever the manifest refresh_interval says:
+            // these are the fast data actions (0.8 s host timeout).
+            for ext_id in ["system_monitor", "process_manager"] {
+                if let Some(ext) = self.ext(ext_id).cloned() {
+                    if ext.disabled || ext.pending {
+                        continue;
                     }
-                    self.prev_cpu = (idle, total_ticks);
+                    let actions: Vec<String> = if ext_id == "system_monitor" {
+                        ["get_cpu", "get_ram", "get_gpu", "get_disk"]
+                            .iter().map(|a| a.to_string()).collect()
+                    } else {
+                        ext.widgets.iter()
+                            .map(|w| w.action.clone())
+                            .filter(|a| !a.is_empty()).collect()
+                    };
+                    for action in actions {
+                        // Force due: bypass ensure_value's cadence by
+                        // stamping the entry stale, then let it fetch.
+                        let key = format!("{ext_id}\0{action}");
+                        if let Some(entry) = self.values.get_mut(&key) {
+                            if !entry.inflight {
+                                entry.fetched = Instant::now()
+                                    - Duration::from_secs(3600);
+                            }
+                        }
+                        self.ensure_value(&ext, &action, Some(1000));
+                    }
                 }
             }
         }
-        if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
-            let get = |k: &str| mem.lines().find(|l| l.starts_with(k))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-            let total = get("MemTotal:"); let avail = get("MemAvailable:");
-            self.ram_total_gb = total / 1_048_576.0;
-            self.ram_used_gb = (total - avail) / 1_048_576.0;
-        }
-        let ram_pct = if self.ram_total_gb > 0.0 {
-            100.0 * self.ram_used_gb / self.ram_total_gb } else { 0.0 };
-        self.cpu_hist.push(self.cpu_pct); self.cpu_hist.remove(0);
-        self.ram_hist.push(ram_pct); self.ram_hist.remove(0);
+        self.last_poll = Instant::now();
+    }
+}
 
-        // Processes grouped by name, like the web Process Manager.
-        let mut by_name: HashMap<String, (f32, u64, usize)> = HashMap::new();
-        let mut ticks_now: HashMap<String, u64> = HashMap::new();
-        let mut count = 0usize;
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let pid = e.file_name().to_string_lossy().to_string();
-                if !pid.chars().all(|c| c.is_ascii_digit()) { continue; }
-                let base = e.path();
-                let comm = std::fs::read_to_string(base.join("comm"))
-                    .map(|s| s.trim().to_string()).unwrap_or_default();
-                if comm.is_empty() { continue; }
-                count += 1;
-                let rss_kb = std::fs::read_to_string(base.join("status")).ok()
-                    .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:"))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<f32>().ok())).unwrap_or(0.0);
-                let mem = if self.ram_total_gb > 0.0 {
-                    100.0 * (rss_kb / 1_048_576.0) / self.ram_total_gb } else { 0.0 };
-                // utime+stime (fields 14+15 of /proc/<pid>/stat)
-                let ticks = std::fs::read_to_string(base.join("stat")).ok()
-                    .and_then(|s| {
-                        let rest = s.rsplit(") ").next()?.to_string();
-                        let f: Vec<&str> = rest.split_whitespace().collect();
-                        let u: u64 = f.get(11)?.parse().ok()?;
-                        let st: u64 = f.get(12)?.parse().ok()?;
-                        Some(u + st)
-                    }).unwrap_or(0);
-                ticks_now.insert(pid.clone(), ticks);
-                let delta = ticks.saturating_sub(
-                    *self.prev_proc_ticks.get(&pid).unwrap_or(&ticks));
-                let entry = by_name.entry(comm).or_insert((0.0, 0, 0));
-                entry.0 += mem; entry.1 += delta; entry.2 += 1;
+
+/// Word-wrap to a character budget (cards paint with fixed metrics).
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            if line.len() + word.len() + 1 > max_chars && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() { line.push(' '); }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() { lines.push(String::new()); }
+    lines
+}
+
+/// Scalar action value as display text; containers summarize, not dump.
+fn scalar_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Array(a) => format!("[{} items]", a.len()),
+        serde_json::Value::Object(o) => {
+            if let Some(t) = o.get("text").or_else(|| o.get("label"))
+                .and_then(|t| t.as_str()) {
+                t.to_string()
+            } else {
+                format!("{{{} fields}}", o.len())
             }
         }
-        self.prev_proc_ticks = ticks_now;
-        self.proc_count = count;
-        let ncpu = std::thread::available_parallelism()
-            .map(|n| n.get()).unwrap_or(1) as f32;
-        let dt = 200.0f32; // ~2 s at USER_HZ=100, per-core basis
-        let mut procs: Vec<Proc> = by_name.into_iter().map(|(name, (mem, delta, n))| {
-            let label = if n > 1 { format!("{name} ({n})") } else { name };
-            Proc { name: label, cpu: (delta as f32 / dt * 100.0 / ncpu).min(100.0), mem }
-        }).collect();
-        procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap()
-            .then(b.mem.partial_cmp(&a.mem).unwrap()));
-        procs.truncate(14);
-        self.procs = procs;
-        self.last_poll = Instant::now();
+    }
+}
+
+/// List widget rows: [{label|key, value}] or plain strings (05-value.js).
+fn list_rows(v: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let Some(serde_json::Value::Array(items)) = v else {
+        return Vec::new();
+    };
+    items.iter().map(|item| match item {
+        serde_json::Value::String(s) => (String::new(), s.clone()),
+        serde_json::Value::Object(obj) => (
+            obj.get("label").or_else(|| obj.get("key"))
+                .map(scalar_text).unwrap_or_default(),
+            obj.get("value").map(scalar_text).unwrap_or_default()),
+        other => (String::new(), scalar_text(other)),
+    }).collect()
+}
+
+/// menu.js result panel formatting: scalar as-is, object as JSON.
+fn format_action_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => serde_json::to_string_pretty(other)
+            .unwrap_or_else(|_| other.to_string()),
     }
 }
 
@@ -541,287 +948,73 @@ fn paint_card(p: &egui::Painter, rect: egui::Rect, hovered: bool) {
         }
     }
     p.rect_filled(rect, 4.0, BG_WIDGET);
-    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, widget_border(hovered)),
+    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, widget_border(hovered)),
                   egui::StrokeKind::Inside);
     let tick = alpha(ACCENT_CYAN, 51);
     p.line_segment([rect.min, rect.min + egui::vec2(8.0, 0.0)],
-                   egui::Stroke::new(1.0, tick));
+                   egui::Stroke::new(1.0_f32, tick));
     p.line_segment([rect.min, rect.min + egui::vec2(0.0, 8.0)],
-                   egui::Stroke::new(1.0, tick));
+                   egui::Stroke::new(1.0_f32, tick));
 }
 
-// ---- exact feather icons ----
-// SVG contents copied verbatim from the web shell's static/js/feather.min.js
-// (feather.icons[name].contents): plus, package, refresh-cw, settings, minus,
-// file, upload, download, folder, lock, target, zap, monitor, circle, x,
-// maximize-2. Feather defaults: viewBox 24, fill none, stroke currentColor,
-// stroke-width 2, round caps/joins. Colour comes from the CSS `color` of
-// each site, passed in by the caller.
+// ---- exact feather icons (feather.rs, generated table) ----
+// The handful of icons the chrome itself paints; scene/extension icons
+// go through feather::normalize + feather::draw by name so every feather
+// name works, not just these.
 #[derive(Clone, Copy, PartialEq)]
 enum Icon { Plus, Package, Refresh, Gear, Minus, File, Upload, Download,
-            Folder, Lock, Target, Bolt, Monitor, Circle, X, Expand, Home, Terminal }
+            Folder, Lock, Target, Bolt, Monitor, Circle, X, Expand, Home,
+            Terminal, Camera, Trash, Eye, Edit, Layers, Activity }
 
-fn feather_svg(icon: Icon) -> &'static str {
-    match icon {
-        Icon::Plus => "<line x1=\"12\" y1=\"5\" x2=\"12\" y2=\"19\"></line><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"></line>",
-        Icon::Package => "<line x1=\"16.5\" y1=\"9.4\" x2=\"7.5\" y2=\"4.21\"></line><path d=\"M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z\"></path><polyline points=\"3.27 6.96 12 12.01 20.73 6.96\"></polyline><line x1=\"12\" y1=\"22.08\" x2=\"12\" y2=\"12\"></line>",
-        Icon::Refresh => "<polyline points=\"23 4 23 10 17 10\"></polyline><polyline points=\"1 20 1 14 7 14\"></polyline><path d=\"M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15\"></path>",
-        Icon::Gear => "<circle cx=\"12\" cy=\"12\" r=\"3\"></circle><path d=\"M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z\"></path>",
-        Icon::Minus => "<line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"></line>",
-        Icon::File => "<path d=\"M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z\"></path><polyline points=\"13 2 13 9 20 9\"></polyline>",
-        Icon::Upload => "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"></path><polyline points=\"17 8 12 3 7 8\"></polyline><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\"></line>",
-        Icon::Download => "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"></path><polyline points=\"7 10 12 15 17 10\"></polyline><line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\"></line>",
-        Icon::Folder => "<path d=\"M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z\"></path>",
-        Icon::Lock => "<rect x=\"3\" y=\"11\" width=\"18\" height=\"11\" rx=\"2\" ry=\"2\"></rect><path d=\"M7 11V7a5 5 0 0 1 10 0v4\"></path>",
-        Icon::Target => "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle><circle cx=\"12\" cy=\"12\" r=\"6\"></circle><circle cx=\"12\" cy=\"12\" r=\"2\"></circle>",
-        Icon::Bolt => "<polygon points=\"13 2 3 14 12 14 11 22 21 10 12 10 13 2\"></polygon>",
-        Icon::Monitor => "<rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\" ry=\"2\"></rect><line x1=\"8\" y1=\"21\" x2=\"16\" y2=\"21\"></line><line x1=\"12\" y1=\"17\" x2=\"12\" y2=\"21\"></line>",
-        Icon::Circle => "<circle cx=\"12\" cy=\"12\" r=\"10\"></circle>",
-        Icon::X => "<line x1=\"18\" y1=\"6\" x2=\"6\" y2=\"18\"></line><line x1=\"6\" y1=\"6\" x2=\"18\" y2=\"18\"></line>",
-        Icon::Expand => "<polyline points=\"15 3 21 3 21 9\"></polyline><polyline points=\"9 21 3 21 3 15\"></polyline><line x1=\"21\" y1=\"3\" x2=\"14\" y2=\"10\"></line><line x1=\"3\" y1=\"21\" x2=\"10\" y2=\"14\"></line>",
-        Icon::Home => "<path d=\"M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"></path><polyline points=\"9 22 9 12 15 12 15 22\"></polyline>",
-        Icon::Terminal => "<polyline points=\"4 17 10 11 4 5\"></polyline><line x1=\"12\" y1=\"19\" x2=\"20\" y2=\"19\"></line>",
-    }
-}
-
-fn attr(tag: &str, name: &str) -> f32 {
-    let pat = format!("{name}=\"");
-    tag.split(&pat).nth(1)
-        .and_then(|s| s.split('"').next())
-        .and_then(|s| s.parse().ok()).unwrap_or(0.0)
-}
-
-fn nums(s: &str) -> Vec<f32> {
-    s.replace(',', " ").split_whitespace()
-        .filter_map(|v| v.parse().ok()).collect()
-}
-
-/// Flatten one SVG path `d` (M/L/H/V/C/S/A/Z, absolute and relative, the
-/// subset feather uses) into polylines in 24x24 space.
-fn flatten_path(d: &str) -> Vec<Vec<(f32, f32)>> {
-    let mut toks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in d.chars() {
-        if ch.is_ascii_alphabetic() {
-            if !cur.trim().is_empty() { toks.push(cur.trim().to_string()); }
-            cur = String::new();
-            toks.push(ch.to_string());
-        } else if ch == '-' && !cur.trim().is_empty()
-            && !cur.trim_end().ends_with(['e', 'E']) {
-            toks.push(cur.trim().to_string());
-            cur = "-".to_string();
-        } else {
-            cur.push(ch);
+impl Icon {
+    fn name(self) -> &'static str {
+        match self {
+            Icon::Plus => "plus",
+            Icon::Package => "package",
+            Icon::Refresh => "refresh-cw",
+            Icon::Gear => "settings",
+            Icon::Minus => "minus",
+            Icon::File => "file",
+            Icon::Upload => "upload",
+            Icon::Download => "download",
+            Icon::Folder => "folder",
+            Icon::Lock => "lock",
+            Icon::Target => "target",
+            Icon::Bolt => "zap",
+            Icon::Monitor => "monitor",
+            Icon::Circle => "circle",
+            Icon::X => "x",
+            Icon::Expand => "maximize-2",
+            Icon::Home => "home",
+            Icon::Terminal => "terminal",
+            Icon::Camera => "camera",
+            Icon::Trash => "trash-2",
+            Icon::Eye => "eye",
+            Icon::Edit => "edit",
+            Icon::Layers => "layers",
+            Icon::Activity => "activity",
         }
     }
-    if !cur.trim().is_empty() { toks.push(cur.trim().to_string()); }
-
-    let mut lines: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut line: Vec<(f32, f32)> = Vec::new();
-    let (mut x, mut y) = (0.0f32, 0.0f32);
-    let (mut sx, mut sy) = (0.0f32, 0.0f32);
-    let mut prev_c2: Option<(f32, f32)> = None;
-    let mut cmd = 'M';
-    let mut i = 0;
-    let is_cmd = |t: &str| t.len() == 1 && t.chars().next().unwrap().is_ascii_alphabetic();
-    while i < toks.len() {
-        if is_cmd(&toks[i]) {
-            cmd = toks[i].chars().next().unwrap();
-            i += 1;
-            if cmd == 'Z' || cmd == 'z' {
-                if !line.is_empty() {
-                    line.push((sx, sy));
-                    lines.push(std::mem::take(&mut line));
-                }
-                x = sx; y = sy;
-                continue;
-            }
-            if i >= toks.len() { break; }
-        }
-        let rel = cmd.is_ascii_lowercase();
-        let take = |i: &mut usize, n: usize| -> Vec<f32> {
-            let mut v = Vec::new();
-            while v.len() < n && *i < toks.len() && !is_cmd(&toks[*i]) {
-                v.extend(nums(&toks[*i]));
-                *i += 1;
-            }
-            v
-        };
-        match cmd.to_ascii_uppercase() {
-            'M' => {
-                let v = take(&mut i, 2);
-                if v.len() < 2 { break; }
-                if !line.is_empty() { lines.push(std::mem::take(&mut line)); }
-                x = if rel { x + v[0] } else { v[0] };
-                y = if rel { y + v[1] } else { v[1] };
-                sx = x; sy = y;
-                line.push((x, y));
-                cmd = if rel { 'l' } else { 'L' };
-            }
-            'L' => {
-                let v = take(&mut i, 2);
-                if v.len() < 2 { break; }
-                x = if rel { x + v[0] } else { v[0] };
-                y = if rel { y + v[1] } else { v[1] };
-                line.push((x, y));
-            }
-            'H' => {
-                let v = take(&mut i, 1);
-                if v.is_empty() { break; }
-                x = if rel { x + v[0] } else { v[0] };
-                line.push((x, y));
-            }
-            'V' => {
-                let v = take(&mut i, 1);
-                if v.is_empty() { break; }
-                y = if rel { y + v[0] } else { v[0] };
-                line.push((x, y));
-            }
-            'C' | 'S' => {
-                let (c1, v) = if cmd.to_ascii_uppercase() == 'C' {
-                    let v = take(&mut i, 6);
-                    if v.len() < 6 { break; }
-                    let c1 = if rel { (x + v[0], y + v[1]) } else { (v[0], v[1]) };
-                    (c1, v[2..].to_vec())
-                } else {
-                    let v = take(&mut i, 4);
-                    if v.len() < 4 { break; }
-                    let c1 = match prev_c2 {
-                        Some((px, py)) => (2.0 * x - px, 2.0 * y - py),
-                        None => (x, y),
-                    };
-                    (c1, v)
-                };
-                let c2 = if rel { (x + v[0], y + v[1]) } else { (v[0], v[1]) };
-                let end = if rel { (x + v[2], y + v[3]) } else { (v[2], v[3]) };
-                for k in 1..=16 {
-                    let t = k as f32 / 16.0;
-                    let u = 1.0 - t;
-                    line.push((
-                        u*u*u*x + 3.0*u*u*t*c1.0 + 3.0*u*t*t*c2.0 + t*t*t*end.0,
-                        u*u*u*y + 3.0*u*u*t*c1.1 + 3.0*u*t*t*c2.1 + t*t*t*end.1));
-                }
-                prev_c2 = Some(c2);
-                x = end.0; y = end.1;
-                continue;
-            }
-            'A' => {
-                let v = take(&mut i, 7);
-                if v.len() < 7 { break; }
-                let (rx, ry) = (v[0].abs().max(0.01), v[1].abs().max(0.01));
-                let (large, sweep) = (v[3] != 0.0, v[4] != 0.0);
-                let end = if rel { (x + v[5], y + v[6]) } else { (v[5], v[6]) };
-                // Endpoint to centre parametrisation (SVG spec F.6.5),
-                // x-axis-rotation is 0 in every feather icon.
-                let (dx, dy) = ((x - end.0) / 2.0, (y - end.1) / 2.0);
-                let lam = dx*dx/(rx*rx) + dy*dy/(ry*ry);
-                let (rx, ry) = if lam > 1.0 {
-                    (rx * lam.sqrt(), ry * lam.sqrt()) } else { (rx, ry) };
-                let num = (rx*rx*ry*ry - rx*rx*dy*dy - ry*ry*dx*dx).max(0.0);
-                let den = rx*rx*dy*dy + ry*ry*dx*dx;
-                let co = if den > 0.0 { (num / den).sqrt() } else { 0.0 };
-                let sign = if large != sweep { 1.0 } else { -1.0 };
-                let cx = sign * co * rx * dy / ry + (x + end.0) / 2.0;
-                let cy = -sign * co * ry * dx / rx + (y + end.1) / 2.0;
-                let ang = |ux: f32, uy: f32, vx: f32, vy: f32| {
-                    let d = ((ux*vx + uy*vy)
-                        / ((ux*ux+uy*uy).sqrt() * (vx*vx+vy*vy).sqrt()))
-                        .clamp(-1.0, 1.0).acos();
-                    if ux*vy - uy*vx < 0.0 { -d } else { d }
-                };
-                let th1 = ang(1.0, 0.0, (x - cx) / rx, (y - cy) / ry);
-                let mut dth = ang((x - cx) / rx, (y - cy) / ry,
-                                  (end.0 - cx) / rx, (end.1 - cy) / ry);
-                if !sweep && dth > 0.0 { dth -= std::f32::consts::TAU; }
-                if sweep && dth < 0.0 { dth += std::f32::consts::TAU; }
-                for k in 1..=24 {
-                    let t = th1 + dth * k as f32 / 24.0;
-                    line.push((cx + rx * t.cos(), cy + ry * t.sin()));
-                }
-                x = end.0; y = end.1;
-            }
-            _ => break,
-        }
-        prev_c2 = None;
-    }
-    if !line.is_empty() { lines.push(line); }
-    lines
 }
 
 fn draw_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, size: f32,
              color: egui::Color32) {
-    let s = size / 24.0;
-    let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * s, (y - 12.0) * s);
-    // feather stroke-width 2 in viewBox units, round caps and joins
-    let st = egui::Stroke::new(2.0 * s, color);
-    let stroke_line = |pts: &[(f32, f32)]| {
-        for w in pts.windows(2) {
-            p.line_segment([pt(w[0].0, w[0].1), pt(w[1].0, w[1].1)], st);
-        }
-        for q in pts {
-            p.circle_filled(pt(q.0, q.1), s, color);
-        }
-    };
-    for tag in feather_svg(icon).split('<').skip(1) {
-        let name = tag.split_whitespace().next().unwrap_or("");
-        match name {
-            "line" => stroke_line(&[(attr(tag, "x1"), attr(tag, "y1")),
-                                     (attr(tag, "x2"), attr(tag, "y2"))]),
-            "polyline" | "polygon" => {
-                let v = nums(tag.split("points=\"").nth(1)
-                    .and_then(|t| t.split('"').next()).unwrap_or(""));
-                let mut pts: Vec<(f32, f32)> =
-                    v.chunks(2).filter(|c| c.len() == 2)
-                     .map(|c| (c[0], c[1])).collect();
-                if name == "polygon" && !pts.is_empty() {
-                    pts.push(pts[0]);
-                }
-                stroke_line(&pts);
-            }
-            "circle" => {
-                p.circle_stroke(pt(attr(tag, "cx"), attr(tag, "cy")),
-                                attr(tag, "r") * s, st);
-            }
-            "rect" => {
-                let (x, y) = (attr(tag, "x"), attr(tag, "y"));
-                let (w, h, r) = (attr(tag, "width"), attr(tag, "height"),
-                                 attr(tag, "rx"));
-                let mut pts = Vec::new();
-                for (cx, cy, a0) in [(x + w - r, y + r, -90.0f32),
-                                     (x + w - r, y + h - r, 0.0),
-                                     (x + r, y + h - r, 90.0),
-                                     (x + r, y + r, 180.0)] {
-                    for k in 0..=6 {
-                        let a = (a0 + k as f32 * 15.0).to_radians();
-                        pts.push((cx + r * a.cos(), cy + r * a.sin()));
-                    }
-                }
-                if !pts.is_empty() { pts.push(pts[0]); }
-                stroke_line(&pts);
-            }
-            "path" => {
-                let d = tag.split("d=\"").nth(1)
-                    .and_then(|t| t.split('"').next()).unwrap_or("");
-                for line in flatten_path(d) { stroke_line(&line); }
-            }
-            _ => {}
-        }
-    }
+    feather::draw(p, icon.name(), c, size, color);
 }
 
-/// Scene label (feather name in widget_state) -> drawn icon.
-fn scene_icon(label: &str) -> Icon {
-    match label {
-        "home" => Icon::Home,
-        "terminal" => Icon::Terminal,
-        "monitor" => Icon::Monitor,
-        "folder" => Icon::Folder,
-        "package" => Icon::Package,
-        "settings" | "gear" => Icon::Gear,
-        "lock" => Icon::Lock,
-        "zap" | "bolt" => Icon::Bolt,
-        _ => Icon::File,
-    }
+/// Scene label -> feather name. Unknown labels (the migrated default
+/// scene carries an emoji) fall back to `file`, exactly like
+/// renderSceneBar in 01-scenes.js.
+fn scene_icon_name(label: &str) -> String {
+    feather::normalize(label).unwrap_or_else(|| "file".to_string())
+}
+
+/// Extension icon -> feather name, with the category fallback of
+/// renderExtIconHtml (02-layout.js). Image-path icons return None here;
+/// the generic card paints those from the host bytes instead.
+fn ext_icon_name(ext: &Extension) -> String {
+    feather::normalize(&ext.icon)
+        .unwrap_or_else(|| feather::category_fallback(&ext.category).to_string())
 }
 
 /// .widget-btn: padding 8px, rgba(cyan,0.06) fill, 1px rgba(cyan,0.15)
@@ -841,7 +1034,7 @@ fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
         (alpha(ACCENT_CYAN, 15), alpha(ACCENT_CYAN, 38))
     };
     p.rect_filled(rect, 2.0, fill);
-    p.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, border),
+    p.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, border),
                   egui::StrokeKind::Inside);
     let font = mono(11.0);
     let w = text_width(p, label, font.clone(), 1.0);
@@ -859,7 +1052,17 @@ fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
 enum IconStyle { Topbar, Scene, SceneAdd, Card, Meta }
 
 fn icon_button(ui: &mut egui::Ui, rect: egui::Rect, icon: Icon, id: &str,
-               active: bool, style: IconStyle) -> bool {
+               active: bool, style: IconStyle) -> egui::Response {
+    icon_button_name(ui, rect, icon.name(), id, active, style, None)
+}
+
+/// Same button painted with any feather name, or with a host image
+/// texture (.scene-btn-img: 20px, cover, radius 2px) when the scene has
+/// an uploaded image. Returns the Response so callers can take the
+/// right-click (scene context menu) as well as the click.
+fn icon_button_name(ui: &mut egui::Ui, rect: egui::Rect, icon_name: &str,
+                    id: &str, active: bool, style: IconStyle,
+                    image: Option<&egui::TextureHandle>) -> egui::Response {
     let resp = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
     let p = ui.painter();
     let hovered = resp.hovered();
@@ -869,7 +1072,7 @@ fn icon_button(ui: &mut egui::Ui, rect: egui::Rect, icon: Icon, id: &str,
             p.rect_filled(rect.expand(i as f32 * 2.0), 2.0, alpha(ACCENT_CYAN, 18));
         }
         p.rect_filled(rect, 2.0, alpha(ACCENT_CYAN, 64));
-        p.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, ACCENT_CYAN),
+        p.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, ACCENT_CYAN),
                       egui::StrokeKind::Inside);
         let bar = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + 4.0, rect.max.y - 2.0),
@@ -900,22 +1103,22 @@ fn icon_button(ui: &mut egui::Ui, rect: egui::Rect, icon: Icon, id: &str,
             while x < rect.max.x {
                 let x2 = (x + 4.0).min(rect.max.x);
                 p.line_segment([egui::pos2(x, rect.min.y), egui::pos2(x2, rect.min.y)],
-                               egui::Stroke::new(1.0, BORDER_COLOR));
+                               egui::Stroke::new(1.0_f32, BORDER_COLOR));
                 p.line_segment([egui::pos2(x, rect.max.y), egui::pos2(x2, rect.max.y)],
-                               egui::Stroke::new(1.0, BORDER_COLOR));
+                               egui::Stroke::new(1.0_f32, BORDER_COLOR));
                 x += 7.0;
             }
             let mut y = rect.min.y;
             while y < rect.max.y {
                 let y2 = (y + 4.0).min(rect.max.y);
                 p.line_segment([egui::pos2(rect.min.x, y), egui::pos2(rect.min.x, y2)],
-                               egui::Stroke::new(1.0, BORDER_COLOR));
+                               egui::Stroke::new(1.0_f32, BORDER_COLOR));
                 p.line_segment([egui::pos2(rect.max.x, y), egui::pos2(rect.max.x, y2)],
-                               egui::Stroke::new(1.0, BORDER_COLOR));
+                               egui::Stroke::new(1.0_f32, BORDER_COLOR));
                 y += 7.0;
             }
         } else {
-            p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, border),
+            p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border),
                           egui::StrokeKind::Inside);
         }
     }
@@ -933,22 +1136,44 @@ fn icon_button(ui: &mut egui::Ui, rect: egui::Rect, icon: Icon, id: &str,
         IconStyle::Scene | IconStyle::SceneAdd => 18.0,
         _ => 16.0,
     };
-    draw_icon(p, icon, rect.center(), icon_size, color);
-    resp.clicked()
+    if let Some(tex) = image {
+        // .scene-btn-img 20x20 object-fit cover: centre-crop via UV.
+        let img_rect = egui::Rect::from_center_size(
+            rect.center(), egui::vec2(20.0, 20.0));
+        let [tw, th] = tex.size();
+        let (mut u0, mut v0, mut u1, mut v1) = (0.0, 0.0, 1.0, 1.0);
+        if tw > th {
+            let crop = (1.0 - th as f32 / tw as f32) / 2.0;
+            u0 = crop; u1 = 1.0 - crop;
+        } else if th > tw {
+            let crop = (1.0 - tw as f32 / th as f32) / 2.0;
+            v0 = crop; v1 = 1.0 - crop;
+        }
+        p.image(tex.id(), img_rect,
+                egui::Rect::from_min_max(egui::pos2(u0, v0),
+                                         egui::pos2(u1, v1)),
+                egui::Color32::WHITE);
+    } else {
+        feather::draw(p, icon_name, rect.center(), icon_size, color);
+    }
+    resp
 }
 
 /// Text input styled as .widget-input / reset.css input.
 fn text_input(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
-              hint: &str, password: bool) -> egui::Response {
+              hint: &str, password: bool, id: &str) -> egui::Response {
     ui.scope(|ui| {
         let v = &mut ui.style_mut().visuals;
         v.extreme_bg_color = BG_PRIMARY;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_COLOR);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, BORDER_COLOR);
-        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT_CYAN);
-        v.selection.stroke = egui::Stroke::new(1.0, ACCENT_CYAN);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_COLOR);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_COLOR);
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
+        v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
         ui.style_mut().spacing.button_padding = egui::vec2(8.0, 5.0);
+        // Explicit id: auto ids clash when generic cards shift layout
+        // as values arrive (egui paints the red ID-clash warning).
         let mut edit = egui::TextEdit::singleline(text)
+            .id_salt(id.to_string())
             .hint_text(egui::RichText::new(hint).font(mono(11.0))
                        .color(alpha(TEXT_SECONDARY, 160)))
             .font(mono(11.0))
@@ -990,7 +1215,9 @@ impl eframe::App for App {
 
         // Screenshot mode for visual QA / measurement.
         if let Some(path) = &self.screenshot_path {
-            if (self.frames >= 30 && self.host_checked && !self.simulate_drag_done
+            let values_pending = self.values.values().any(|v| v.inflight);
+            if (self.frames >= 30 && self.host_checked && !values_pending
+                    && !self.simulate_drag_done
                     && self.simulate_drag.is_none()
                     && (self.view != View::Marketplace
                         || self.marketplace.is_some()
@@ -1042,6 +1269,16 @@ impl eframe::App for App {
                 self.topbar(ui, full);
                 let main = egui::Rect::from_min_max(
                     egui::pos2(full.min.x, full.min.y + 40.0), full.max);
+                // Empty-area right-click (04-init.js contextmenu): cards
+                // register later, on top, and override with their menu.
+                let bg = ui.interact(main, egui::Id::new("bg-ctx"),
+                                     egui::Sense::click());
+                if bg.secondary_clicked() {
+                    if let Some(pos) = bg.interact_pointer_pos() {
+                        self.ctx_menu = Some(CtxMenu {
+                            pos, kind: MenuKind::Empty });
+                    }
+                }
                 match self.view {
                     View::Dashboard => self.dashboard(ui, main),
                     View::Marketplace => self.marketplace(ui, main),
@@ -1053,6 +1290,12 @@ impl eframe::App for App {
         if self.palette { self.palette_window(ctx); }
         self.status_pill(ctx);
         self.confirm_install_window(ctx);
+        self.context_menu(ctx);
+        self.icon_picker_window(ctx);
+        self.size_editor_window(ctx);
+        self.confirm_delete_scene_window(ctx);
+        self.hidden_panel_window(ctx);
+        self.result_panel_window(ctx);
     }
 }
 
@@ -1084,7 +1327,7 @@ impl App {
         let mut y = full.min.y + 2.0;
         while y < full.max.y {
             p.line_segment([egui::pos2(full.min.x, y), egui::pos2(full.max.x, y)],
-                           egui::Stroke::new(2.0, color));
+                           egui::Stroke::new(2.0_f32, color));
             y += 4.0;
         }
     }
@@ -1097,7 +1340,7 @@ impl App {
         p.rect_filled(bar, 0.0, BG_SECONDARY);
         p.line_segment([egui::pos2(bar.min.x, bar.max.y - 0.5),
                         egui::pos2(bar.max.x, bar.max.y - 0.5)],
-                       egui::Stroke::new(1.0, BORDER_COLOR));
+                       egui::Stroke::new(1.0_f32, BORDER_COLOR));
 
         // Brand: 28px logo + title 14px mono 600 letter-spacing 3px cyan glow.
         let logo_rect = egui::Rect::from_min_size(
@@ -1121,27 +1364,39 @@ impl App {
         // Scene bar: 32px buttons, active scene + dashed add (layout.css).
         let scene_x = bar.min.x + 54.0
             + text_width(&p, "COREFRAME", mono(14.0), 3.0) + 24.0;
-        let scene_list: Vec<(String, String, String)> = self.scenes.iter()
-            .map(|sc| (sc.id.clone(), sc.name.clone(), sc.label.clone()))
-            .collect();
-        for (i, (id, name, label)) in scene_list.iter().enumerate() {
+        let scene_list: Vec<(String, String, String, Option<String>)> =
+            self.scenes.iter()
+                .map(|sc| (sc.id.clone(), sc.name.clone(),
+                           sc.label.clone(), sc.image.clone()))
+                .collect();
+        for (i, (id, name, label, image)) in scene_list.iter().enumerate() {
             let r = egui::Rect::from_min_size(
                 egui::pos2(scene_x + i as f32 * 36.0, bar.min.y + 4.0),
                 egui::vec2(32.0, 32.0));
             let active = *id == self.active_scene
                 && self.view == View::Dashboard;
-            if icon_button(ui, r, scene_icon(label),
-                           &format!("scene-{id}"), active, IconStyle::Scene) {
+            // Uploaded image wins over the feather label (renderSceneBar).
+            let texture = image.as_deref()
+                .and_then(|path| self.host_image(path));
+            let resp = icon_button_name(
+                ui, r, &scene_icon_name(label), &format!("scene-{id}"),
+                active, IconStyle::Scene, texture.as_ref());
+            if resp.clicked() {
                 self.switch_scene(id);
             }
-            ui.interact(r, egui::Id::new(format!("scene-tip-{id}")),
-                        egui::Sense::hover()).on_hover_text(name);
+            if resp.secondary_clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    self.ctx_menu = Some(CtxMenu {
+                        pos, kind: MenuKind::Scene(id.clone()) });
+                }
+            }
+            resp.on_hover_text(name);
         }
         let add_r = egui::Rect::from_min_size(
             egui::pos2(scene_x + scene_list.len() as f32 * 36.0, bar.min.y + 4.0),
             egui::vec2(32.0, 32.0));
         if icon_button(ui, add_r, Icon::Plus, "scene-add", false,
-                       IconStyle::SceneAdd) {
+                       IconStyle::SceneAdd).clicked() {
             self.add_scene();
         }
 
@@ -1151,7 +1406,7 @@ impl App {
             *x -= 28.0;
             let r = egui::Rect::from_min_size(
                 egui::pos2(*x, bar.min.y + 6.0), egui::vec2(28.0, 28.0));
-            let clicked = icon_button(ui, r, icon, id, false, IconStyle::Topbar);
+            let clicked = icon_button(ui, r, icon, id, false, IconStyle::Topbar).clicked();
             *x -= 12.0;
             clicked
         };
@@ -1180,18 +1435,22 @@ impl App {
         let dot = egui::pos2(x - 16.0, bar.center().y);
         p.circle_filled(dot, 7.0, alpha(dot_color, 36));
         p.circle_filled(dot, 4.0, dot_color);
-        p.circle_stroke(dot, 4.0, egui::Stroke::new(2.0,
+        p.circle_stroke(dot, 4.0, egui::Stroke::new(2.0_f32,
                         egui::Color32::from_rgb(0x0d, 0x0d, 0x1a)));
     }
 
-    /// Grid geometry: #main padding 8px 24px, 12 cols, gap 8px, 6 rows.
+    /// Grid geometry: #main padding 8px 24px, gap 8px, scene cols/rows
+    /// (12x6 default; the Size editor changes them per scene).
     fn grid(&self, main: egui::Rect) -> (f32, f32, f32, f32) {
+        let (cols, rows) = self.active()
+            .map(|sc| (sc.cols.clamp(1, 24), sc.rows.clamp(1, 24)))
+            .unwrap_or((12, 6));
         let gx = main.min.x + 24.0;
         let gy = main.min.y + 8.0;
         let gw = main.width() - 48.0;
         let gh = main.height() - 16.0;
-        let col = (gw - 11.0 * 8.0) / 12.0;
-        let row = (gh - 5.0 * 8.0) / 6.0;
+        let col = (gw - (cols - 1) as f32 * 8.0) / cols as f32;
+        let row = (gh - (rows - 1) as f32 * 8.0) / rows as f32;
         (gx, gy, col, row)
     }
     fn cell(&self, main: egui::Rect, c: usize, r: usize,
@@ -1240,7 +1499,7 @@ impl App {
                 let p = ui.painter();
                 p.rect_filled(target, 4.0, alpha(ACCENT_CYAN, 26));
                 p.rect_stroke(target, 4.0,
-                              egui::Stroke::new(1.5, ACCENT_CYAN),
+                              egui::Stroke::new(1.5_f32, ACCENT_CYAN),
                               egui::StrokeKind::Inside);
             }
         }
@@ -1255,6 +1514,23 @@ impl App {
                 egui::Rect::from_min_size(d.pointer - d.grab, rect.size())
             } else { rect };
 
+            // Card right-click menu. Read the pointer directly, not via
+            // an interact: buttons/inputs inside the card sit on top and
+            // would swallow the secondary click, while the web menu
+            // opens from anywhere on the widget (contextmenu bubbles).
+            let secondary = ui.input(|i| {
+                if i.pointer.button_pressed(egui::PointerButton::Secondary) {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            });
+            if let Some(pos) = secondary {
+                if rect.contains(pos) {
+                    self.ctx_menu = Some(CtxMenu {
+                        pos, kind: MenuKind::Card(ext_id.clone()) });
+                }
+            }
             // Header drag handle (registered before card contents so
             // buttons/inputs inside the card keep priority).
             let header = egui::Rect::from_min_size(
@@ -1288,7 +1564,7 @@ impl App {
             self.card_by_id(ui, ext_id, draw_rect);
             if dragging_this {
                 ui.painter().rect_stroke(draw_rect, 4.0,
-                    egui::Stroke::new(1.5, alpha(ACCENT_CYAN, 200)),
+                    egui::Stroke::new(1.5_f32, alpha(ACCENT_CYAN, 200)),
                     egui::StrokeKind::Inside);
             }
         }
@@ -1346,56 +1622,738 @@ impl App {
     }
 
     fn card_by_id(&mut self, ui: &mut egui::Ui, ext_id: &str, rect: egui::Rect) {
+        // Specialized cards with real data behind them.
+        match ext_id {
+            "system_monitor" => return self.card_system(ui, rect),
+            "process_manager" => return self.card_processes(ui, rect),
+            "fortune_cookie" => return self.card_fortune(ui, rect),
+            _ => {}
+        }
+        // A connected extension with declarative widgets/menu items gets
+        // the generic native card (real values/actions) instead of the
+        // offline parity mock for its id.
+        if self.connected {
+            if let Some(ext) = self.ext(ext_id) {
+                if !ext.widgets.is_empty() || !ext.menu_items.is_empty()
+                    || ext.load_error.is_some() || ext.disabled {
+                    return self.card_generic(ui, ext_id, rect);
+                }
+            }
+        }
         match ext_id {
             "console" => self.card_console(ui, rect),
             "image_gallery" => self.card_gallery(ui, rect),
-            "process_manager" => self.card_processes(ui, rect),
             "ideas_canvas" => self.card_ideas(ui, rect),
             "metadata_stripper" => self.card_metadata(ui, rect),
             "notes" => self.card_notes(ui, rect),
             "vault_manager" => self.card_vault(ui, rect),
-            "system_monitor" => self.card_system(ui, rect),
             "spotify_downloader" => self.card_spotify(ui, rect),
-            "fortune_cookie" => self.card_fortune(ui, rect),
             "network_monitor" => self.card_network(ui, rect),
             other => self.card_generic(ui, other, rect),
         }
     }
 
-    /// Any extension without a native card yet: real name/version/status
-    /// from the host instead of invented content.
+    /// Declarative generic card: renders extension.json widgets[] with
+    /// live action values (docs/EXTENSIONS.md types), menu_items and
+    /// click_action as real buttons, and a dignified fallback
+    /// (description/status/meta/actions) when there is nothing to fetch.
+    /// No card ever says "native card not built yet".
     fn card_generic(&mut self, ui: &mut egui::Ui, ext_id: &str, rect: egui::Rect) {
         let hovered = self.hover(ui, rect, &format!("card-{ext_id}"));
         let p = ui.painter().clone();
         paint_card(&p, rect, hovered);
-        let (name, version, status, color) = match self.ext(ext_id) {
-            Some(e) => {
-                let (status, color) = if let Some(err) = &e.load_error {
-                    (format!("load error: {err}"), ACCENT_RED)
-                } else if e.disabled {
-                    ("disabled".to_string(), TEXT_SECONDARY)
-                } else if e.pending {
-                    ("loading\u{2026}".to_string(), ACCENT_YELLOW)
-                } else {
-                    ("running".to_string(), ACCENT_GREEN)
-                };
-                (e.name.clone(), e.version.clone(), status, color)
-            }
-            None => (ext_id.to_string(), String::new(),
-                     if self.connected { "not installed".into() }
-                     else { "offline".into() }, TEXT_SECONDARY),
+        let ext = self.ext(ext_id).cloned();
+        let (name, version) = match &ext {
+            Some(e) => (e.name.clone(), e.version.clone()),
+            None => (ext_id.to_string(), String::new()),
         };
-        card_header(&p, rect, &name.to_uppercase());
-        p.circle_filled(rect.min + egui::vec2(16.0, 44.0), 4.0, color);
-        p.text(rect.min + egui::vec2(26.0, 38.0), egui::Align2::LEFT_TOP,
-               &status, sans(11.0), TEXT_SECONDARY);
-        if !version.is_empty() {
-            p.text(rect.min + egui::vec2(12.0, 58.0), egui::Align2::LEFT_TOP,
-                   format!("v{version}"), mono(11.0), ACCENT_CYAN);
+        // Header: extension icon (feather or host image) + name + version.
+        let mut title_x = rect.min.x + 10.0;
+        if let Some(e) = &ext {
+            if e.icon.starts_with('/') {
+                if let Some(tex) = self.host_image(&e.icon.clone()) {
+                    let img_rect = egui::Rect::from_min_size(
+                        egui::pos2(title_x, rect.min.y + 7.0),
+                        egui::vec2(16.0, 16.0));
+                    p.image(tex.id(), img_rect,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE);
+                    title_x += 22.0;
+                }
+            } else {
+                feather::draw(&p, &ext_icon_name(e),
+                              egui::pos2(title_x + 7.0, rect.min.y + 15.0),
+                              14.0, ACCENT_CYAN);
+                title_x += 22.0;
+            }
         }
-        p.text(rect.min + egui::vec2(12.0, rect.height() - 26.0),
-               egui::Align2::LEFT_TOP,
-               "native card not built yet", sans(10.5), TEXT_SECONDARY);
+        draw_spaced(&p, egui::pos2(title_x, rect.min.y + 9.0),
+                    &name.to_uppercase(), mono(9.0), TEXT_MUTED, 1.5);
+        if !version.is_empty() {
+            p.text(egui::pos2(rect.max.x - 10.0, rect.min.y + 9.0),
+                   egui::Align2::RIGHT_TOP, format!("v{version}"),
+                   mono(9.0), TEXT_SECONDARY);
+        }
+
+        let inner = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x + 10.0, rect.min.y + 30.0),
+            egui::pos2(rect.max.x - 10.0, rect.max.y - 8.0));
+        let clip = p.with_clip_rect(inner);
+
+        // States with nothing to fetch: say so plainly, with the
+        // description and whatever actions still make sense.
+        let blocked: Option<(String, egui::Color32)> = match &ext {
+            None => Some((
+                if self.connected {
+                    "not installed".to_string()
+                } else {
+                    "offline: start the CoreFrame host".to_string()
+                },
+                TEXT_SECONDARY)),
+            Some(e) if e.load_error.is_some() => Some((
+                format!("load error: {}", e.load_error.clone().unwrap()),
+                ACCENT_RED)),
+            Some(e) if e.disabled => Some(("disabled".into(), TEXT_SECONDARY)),
+            Some(e) if e.pending => Some(("loading\u{2026}".into(), ACCENT_YELLOW)),
+            _ => None,
+        };
+        if let Some((status, color)) = blocked {
+            let mut y = inner.min.y;
+            clip.circle_filled(egui::pos2(inner.min.x + 4.0, y + 6.0),
+                               4.0, color);
+            for line in wrap_text(&status, 44) {
+                clip.text(egui::pos2(inner.min.x + 14.0, y),
+                          egui::Align2::LEFT_TOP, &line,
+                          sans(11.0), TEXT_SECONDARY);
+                y += 15.0;
+            }
+            if let Some(e) = &ext {
+                self.paint_description(&clip, inner, y + 4.0, e);
+            }
+            return;
+        }
+        let ext = ext.unwrap();
+
+        if ext.widgets.is_empty() {
+            // No declarative widgets: description + meta + menu actions.
+            let mut y = self.paint_description(&clip, inner, inner.min.y, &ext);
+            y += 2.0;
+            for (label, value) in [
+                ("category", ext.category.clone()),
+                ("author", ext.author.clone()),
+                ("status", "running".to_string()),
+            ] {
+                if value.is_empty() || y > inner.max.y - 30.0 {
+                    continue;
+                }
+                clip.text(egui::pos2(inner.min.x, y),
+                          egui::Align2::LEFT_TOP, label,
+                          mono(10.0), TEXT_SECONDARY);
+                clip.text(egui::pos2(inner.max.x, y),
+                          egui::Align2::RIGHT_TOP, &value,
+                          mono(10.0), ACCENT_CYAN);
+                y += 16.0;
+            }
+            y += 4.0;
+            for mi in &ext.menu_items {
+                if y > inner.max.y - 26.0 {
+                    break;
+                }
+                let btn = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width(), 24.0));
+                if widget_button(ui, btn, &mi.label,
+                                 &format!("gen-menu-{ext_id}-{}", mi.action)) {
+                    self.run_action(ext_id, &mi.action, None,
+                                    &mi.label, true, None);
+                }
+                y += 30.0;
+            }
+            return;
+        }
+
+        // Declarative widgets, stacked; each fetches its action value
+        // on the manifest cadence through the action worker.
+        let mut y = inner.min.y;
+        for widget in &ext.widgets {
+            if y > inner.max.y - 18.0 {
+                clip.text(egui::pos2(inner.min.x, inner.max.y - 14.0),
+                          egui::Align2::LEFT_TOP, "+ more (resize the card)",
+                          mono(9.0), TEXT_SECONDARY);
+                break;
+            }
+            let top = y;
+            if !widget.label.is_empty() {
+                // .widget-sub-label (uppercase in the web shell)
+                clip.text(egui::pos2(inner.min.x, y),
+                          egui::Align2::LEFT_TOP,
+                          &widget.label.to_uppercase(),
+                          mono(10.0), TEXT_SECONDARY);
+                y += 15.0;
+            }
+            y = self.paint_widget(ui, &clip, inner, y, &ext, widget);
+            // click_action: whole sub-widget runs the menu action
+            // (04-subwidget.js), except interactive kinds that own
+            // their clicks.
+            if let Some(click) = &widget.click_action {
+                if !matches!(widget.kind.as_str(),
+                             "button" | "input" | "form" | "dropdown") {
+                    let block = egui::Rect::from_min_max(
+                        egui::pos2(inner.min.x, top),
+                        egui::pos2(inner.max.x, y.max(top + 18.0)));
+                    let resp = ui.interact(
+                        block,
+                        egui::Id::new(format!(
+                            "gen-click-{ext_id}-{}", widget.id)),
+                        egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        let label = ext.menu_items.iter()
+                            .find(|m| &m.action == click)
+                            .map(|m| m.label.clone())
+                            .unwrap_or_else(|| click.clone());
+                        self.run_action(ext_id, click, None,
+                                        &label, true, None);
+                    }
+                }
+            }
+            y += 8.0;
+        }
+    }
+
+    fn paint_description(&self, p: &egui::Painter, inner: egui::Rect,
+                         mut y: f32, ext: &Extension) -> f32 {
+        if ext.description.is_empty() {
+            return y;
+        }
+        let chars = (inner.width() / 5.6) as usize;
+        for line in wrap_text(&ext.description, chars.max(20)) {
+            if y > inner.max.y - 14.0 {
+                break;
+            }
+            p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+                   &line, sans(11.0), TEXT_SECONDARY);
+            y += 15.0;
+        }
+        y + 4.0
+    }
+
+    /// Paint one sub-widget at `y`, return the y below it.
+    fn paint_widget(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
+                    inner: egui::Rect, y: f32, ext: &Extension,
+                    widget: &WidgetDef) -> f32 {
+        let ext_id = &ext.id;
+        // Fetch cadence per kind: button/dropdown/input actions are
+        // commands, not data; form reads its config once.
+        match widget.kind.as_str() {
+            "button" | "dropdown" | "input" => {}
+            "form" => {
+                if !widget.config_action.is_empty() {
+                    self.ensure_value(ext, &widget.config_action, Some(0));
+                }
+            }
+            _ => self.ensure_value(ext, &widget.action,
+                                   widget.poll_interval_ms),
+        }
+        let state = if widget.kind == "form" {
+            self.value_of(ext_id, &widget.config_action)
+        } else {
+            self.value_of(ext_id, &widget.action)
+        };
+        let value = state.and_then(|s| s.value.clone());
+        let error = state.and_then(|s| s.error.clone());
+        let loading = state.map(|s| s.value.is_none() && s.error.is_none())
+            .unwrap_or(true);
+
+        match widget.kind.as_str() {
+            "button" => {
+                let label = if widget.label.is_empty() {
+                    widget.action.clone()
+                } else {
+                    widget.label.clone()
+                };
+                let btn = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width(), 26.0));
+                if widget_button(ui, btn, &label,
+                                 &format!("gen-btn-{ext_id}-{}", widget.id)) {
+                    // GET like menu/dropdown actions: actions.py passes a
+                    // data dict only on POST, which no-arg methods reject.
+                    self.run_action(ext_id, &widget.action, None,
+                                    &label, false, None);
+                }
+                y + 26.0
+            }
+            "input" => {
+                let key = format!("{ext_id}/{}", widget.id);
+                let btn_w = 76.0;
+                let input_rect = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2((inner.width() - btn_w - 6.0).max(60.0), 26.0));
+                let mut text = self.inputs.get(&key).cloned()
+                    .unwrap_or_default();
+                let resp = text_input(
+                    ui, input_rect, &mut text, &widget.placeholder,
+                    widget.input_type == "password",
+                    &format!("gen-input-text-{ext_id}-{}", widget.id));
+                self.inputs.insert(key.clone(), text.clone());
+                let btn = egui::Rect::from_min_size(
+                    egui::pos2(inner.max.x - btn_w, y),
+                    egui::vec2(btn_w, 26.0));
+                let submit = widget_button(
+                    ui, btn, &widget.button_label,
+                    &format!("gen-input-{ext_id}-{}", widget.id))
+                    || (resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if submit {
+                    let body = serde_json::json!({
+                        widget.input_name.clone(): text });
+                    self.run_action(ext_id, &widget.action, Some(body),
+                                    &widget.button_label, false,
+                                    Some(key.clone()));
+                }
+                let mut below = y + 26.0;
+                if let Some(result) = self.input_results.get(&key).cloned() {
+                    for line in wrap_text(&result, 48).iter().take(3) {
+                        below += 4.0;
+                        p.text(egui::pos2(inner.center().x, below),
+                               egui::Align2::CENTER_TOP, line,
+                               mono(10.0), TEXT_SECONDARY);
+                        below += 13.0;
+                    }
+                }
+                below
+            }
+            "dropdown" => {
+                let label = if widget.label.is_empty() {
+                    "Menu".to_string()
+                } else {
+                    widget.label.clone()
+                };
+                let btn = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width().min(180.0), 26.0));
+                let resp = icon_button_name(
+                    ui, egui::Rect::from_min_size(btn.min, egui::vec2(28.0, 26.0)),
+                    &feather::normalize(&widget.icon)
+                        .unwrap_or_else(|| "settings".to_string()),
+                    &format!("gen-dd-{ext_id}-{}", widget.id),
+                    false, IconStyle::Card, None);
+                if widget.label.is_empty() {
+                    p.text(egui::pos2(btn.min.x + 34.0, y + 6.0),
+                           egui::Align2::LEFT_TOP, &label,
+                           mono(11.0), TEXT_SECONDARY);
+                }
+                if resp.clicked() {
+                    self.ctx_menu = Some(CtxMenu {
+                        pos: egui::pos2(btn.min.x, btn.max.y + 2.0),
+                        kind: MenuKind::Dropdown(
+                            ext_id.clone(), widget.items.clone()) });
+                }
+                y + 26.0
+            }
+            "form" => self.paint_form(ui, p, inner, y, ext, widget, value,
+                                      error.as_deref()),
+            "badge" => {
+                let (status, text) = match &value {
+                    Some(serde_json::Value::Object(obj)) => (
+                        obj.get("status").and_then(|s| s.as_str())
+                            .unwrap_or("warn").to_string(),
+                        obj.get("text").and_then(|s| s.as_str())
+                            .or_else(|| obj.get("status")
+                                .and_then(|s| s.as_str()))
+                            .unwrap_or("--").to_string()),
+                    Some(v) => ("warn".to_string(), scalar_text(v)),
+                    None => ("warn".to_string(),
+                             if loading { "Loading...".into() }
+                             else { "--".into() }),
+                };
+                let color = match status.as_str() {
+                    "ok" => ACCENT_GREEN,
+                    "error" => ACCENT_RED,
+                    _ => ACCENT_YELLOW,
+                };
+                p.circle_filled(egui::pos2(inner.min.x + 4.0, y + 8.0),
+                                5.0, alpha(color, 70));
+                p.circle_filled(egui::pos2(inner.min.x + 4.0, y + 8.0),
+                                4.0, color);
+                p.text(egui::pos2(inner.min.x + 16.0, y),
+                       egui::Align2::LEFT_TOP, &text,
+                       mono(13.0), TEXT_SECONDARY);
+                y + 18.0
+            }
+            "list" => {
+                let rows = list_rows(value.as_ref());
+                if rows.is_empty() {
+                    return self.paint_value_placeholder(
+                        p, inner, y, loading, error.as_deref());
+                }
+                let mut yy = y;
+                for (label, val) in rows.iter() {
+                    if yy > inner.max.y - 16.0 {
+                        p.text(egui::pos2(inner.min.x, yy),
+                               egui::Align2::LEFT_TOP,
+                               format!("+{} more", rows.len()
+                                   - ((yy - y) / 21.0) as usize),
+                               mono(10.0), TEXT_SECONDARY);
+                        yy += 16.0;
+                        break;
+                    }
+                    if !label.is_empty() {
+                        p.text(egui::pos2(inner.min.x, yy),
+                               egui::Align2::LEFT_TOP, label,
+                               mono(11.0), TEXT_SECONDARY);
+                    }
+                    p.text(egui::pos2(inner.max.x, yy),
+                           egui::Align2::RIGHT_TOP, val,
+                           mono(11.0), ACCENT_CYAN);
+                    p.line_segment(
+                        [egui::pos2(inner.min.x, yy + 17.0),
+                         egui::pos2(inner.max.x, yy + 17.0)],
+                        egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 13)));
+                    yy += 21.0;
+                }
+                yy
+            }
+            "chart" => {
+                let chart_h = 64.0f32.min((inner.max.y - y).max(30.0));
+                let chart = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width(), chart_h));
+                let color = match widget.id.as_str() {
+                    "cpu" => ACCENT_CYAN,
+                    "ram" => ACCENT_PURPLE,
+                    "disk" => ACCENT_GREEN,
+                    "gpu" => ACCENT_YELLOW,
+                    _ => ACCENT_BLUE,
+                };
+                let key = format!("{ext_id}\0{}", widget.action);
+                if let Some(hist) = self.chart_hist.get(&key) {
+                    if hist.len() > 1 {
+                        let pts: Vec<egui::Pos2> = hist.iter().enumerate()
+                            .map(|(i, v)| egui::pos2(
+                                chart.min.x + chart.width() * i as f32
+                                    / (hist.len() - 1) as f32,
+                                chart.max.y - 2.0
+                                    - (v.clamp(0.0, 100.0) / 100.0)
+                                        * (chart.height() - 8.0)))
+                            .collect();
+                        for w in pts.windows(2) {
+                            p.line_segment([w[0], w[1]],
+                                           egui::Stroke::new(1.6_f32, color));
+                        }
+                    }
+                }
+                let text = match &value {
+                    Some(v) => match sysinfo::parse_percent(v) {
+                        Some(n) => format!("{n:.1}%"),
+                        None => scalar_text(v),
+                    },
+                    None => "--".to_string(),
+                };
+                p.text(chart.center(), egui::Align2::CENTER_CENTER,
+                       &text, mono(20.0), ACCENT_CYAN);
+                y + chart_h
+            }
+            "terminal" => {
+                let text = match &value {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(v) => format_action_value(v),
+                    None => if loading {
+                        "waiting for data...".to_string()
+                    } else {
+                        String::new()
+                    },
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                let max_lines = (((inner.max.y - y) / 16.0) as usize)
+                    .clamp(1, 12);
+                let start = lines.len().saturating_sub(max_lines);
+                let mut yy = y;
+                for line in &lines[start..] {
+                    p.text(egui::pos2(inner.min.x, yy),
+                           egui::Align2::LEFT_TOP, line,
+                           mono(11.0), ACCENT_GREEN);
+                    yy += 16.0;
+                }
+                yy.max(y + 16.0)
+            }
+            "progress" => {
+                let obj = value.as_ref()
+                    .and_then(|v| v.as_object()).cloned()
+                    .unwrap_or_default();
+                let progress = obj.get("progress")
+                    .and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let total = obj.get("total")
+                    .and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let status = obj.get("status").and_then(|s| s.as_str())
+                    .unwrap_or(if loading { "loading" } else { "idle" });
+                let current = obj.get("current").and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let frac = if total > 0.0 {
+                    (progress / total).clamp(0.0, 1.0)
+                } else if status == "completed" {
+                    1.0
+                } else {
+                    0.0
+                };
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width(), 8.0));
+                p.rect_filled(bar, 4.0, BG_PRIMARY);
+                p.rect_stroke(bar, 4.0,
+                              egui::Stroke::new(1.0_f32, BORDER_COLOR),
+                              egui::StrokeKind::Inside);
+                if frac > 0.0 {
+                    let fill = egui::Rect::from_min_size(
+                        bar.min, egui::vec2(bar.width() * frac, 8.0));
+                    p.rect_filled(fill, 3.0, ACCENT_CYAN);
+                }
+                let label = if total > 0.0 {
+                    format!("{progress:.0} / {total:.0}")
+                } else {
+                    status.to_string()
+                };
+                p.text(egui::pos2(inner.center().x, y + 12.0),
+                       egui::Align2::CENTER_TOP, &label,
+                       mono(10.0), ACCENT_CYAN);
+                if current.is_empty() {
+                    y + 28.0
+                } else {
+                    p.text(egui::pos2(inner.center().x, y + 26.0),
+                           egui::Align2::CENTER_TOP, current,
+                           mono(10.0), TEXT_SECONDARY);
+                    y + 42.0
+                }
+            }
+            // text and anything unknown: scalar big, object as rows.
+            _ => {
+                match &value {
+                    None => self.paint_value_placeholder(
+                        p, inner, y, loading, error.as_deref()),
+                    Some(serde_json::Value::Object(obj)) => {
+                        if let Some(text) = obj.get("text")
+                            .or_else(|| obj.get("label"))
+                            .and_then(|t| t.as_str()) {
+                            p.text(egui::pos2(inner.min.x, y),
+                                   egui::Align2::LEFT_TOP, text,
+                                   mono(20.0), ACCENT_CYAN);
+                            return y + 26.0;
+                        }
+                        let rows: Vec<(String, String)> = obj.iter()
+                            .take(12)
+                            .map(|(k, v)| (k.clone(), scalar_text(v)))
+                            .collect();
+                        let mut yy = y;
+                        for (label, val) in &rows {
+                            if yy > inner.max.y - 16.0 {
+                                break;
+                            }
+                            p.text(egui::pos2(inner.min.x, yy),
+                                   egui::Align2::LEFT_TOP, label,
+                                   mono(11.0), TEXT_SECONDARY);
+                            p.text(egui::pos2(inner.max.x, yy),
+                                   egui::Align2::RIGHT_TOP, val,
+                                   mono(11.0), ACCENT_CYAN);
+                            yy += 18.0;
+                        }
+                        if obj.len() > 12 {
+                            p.text(egui::pos2(inner.min.x, yy),
+                                   egui::Align2::LEFT_TOP,
+                                   format!("+{} more", obj.len() - 12),
+                                   mono(10.0), TEXT_SECONDARY);
+                            yy += 16.0;
+                        }
+                        yy
+                    }
+                    Some(serde_json::Value::Array(_)) => {
+                        // A list value in a text widget: rows, not JSON.
+                        let rows = list_rows(value.as_ref());
+                        let mut yy = y;
+                        for (label, val) in rows.iter().take(8) {
+                            if yy > inner.max.y - 16.0 {
+                                break;
+                            }
+                            p.text(egui::pos2(inner.min.x, yy),
+                                   egui::Align2::LEFT_TOP,
+                                   if label.is_empty() { val } else { label },
+                                   mono(11.0), TEXT_SECONDARY);
+                            if !label.is_empty() {
+                                p.text(egui::pos2(inner.max.x, yy),
+                                       egui::Align2::RIGHT_TOP, val,
+                                       mono(11.0), ACCENT_CYAN);
+                            }
+                            yy += 18.0;
+                        }
+                        yy
+                    }
+                    Some(v) => {
+                        let text = scalar_text(v);
+                        if text.len() <= 24 && !text.contains('\n') {
+                            // .widget-text .widget-value: 22px cyan mono
+                            p.text(egui::pos2(inner.min.x, y),
+                                   egui::Align2::LEFT_TOP, &text,
+                                   mono(20.0), ACCENT_CYAN);
+                            return y + 26.0;
+                        }
+                        let chars = (inner.width() / 7.0) as usize;
+                        let mut yy = y;
+                        for line in wrap_text(&text, chars.max(16))
+                            .iter().take(4) {
+                            p.text(egui::pos2(inner.min.x, yy),
+                                   egui::Align2::LEFT_TOP, line,
+                                   sans(13.0), TEXT_PRIMARY);
+                            yy += 17.0;
+                        }
+                        yy
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_value_placeholder(&self, p: &egui::Painter, inner: egui::Rect,
+                               y: f32, loading: bool,
+                               error: Option<&str>) -> f32 {
+        if let Some(err) = error {
+            let mut yy = y;
+            for line in wrap_text(err, 46).iter().take(3) {
+                p.text(egui::pos2(inner.min.x, yy),
+                       egui::Align2::LEFT_TOP, line,
+                       mono(10.5), ACCENT_YELLOW);
+                yy += 14.0;
+            }
+            yy
+        } else {
+            p.text(egui::pos2(inner.min.x, y),
+                   egui::Align2::LEFT_TOP,
+                   if loading { "--" } else { "(no data)" },
+                   mono(16.0), TEXT_SECONDARY);
+            y + 22.0
+        }
+    }
+
+    /// Form widget: fields from the manifest, initial values from the
+    /// config action, Save POSTs the whole object (04-subwidget.js).
+    fn paint_form(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
+                  inner: egui::Rect, mut y: f32, ext: &Extension,
+                  widget: &WidgetDef,
+                  config: Option<serde_json::Value>,
+                  config_error: Option<&str>) -> f32 {
+        let ext_id = &ext.id;
+        let key = format!("{ext_id}/{}", widget.id);
+        if !self.form_values.contains_key(&key)
+            && config.is_none()
+            && !widget.config_action.is_empty()
+            && config_error.is_none() {
+            // Config still in flight: seeding defaults now would pin
+            // empty values and ignore the real config when it lands.
+            p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+                   "loading config...", mono(11.0), TEXT_SECONDARY);
+            return y + 18.0;
+        }
+        if !self.form_values.contains_key(&key) {
+            // Web: config = data.value; tolerate a bare config object.
+            let config = config.as_ref().map(|c| {
+                c.get("value").filter(|v| v.is_object())
+                    .cloned().unwrap_or_else(|| c.clone())
+            });
+            let mut obj = serde_json::Map::new();
+            for field in &widget.fields {
+                let initial = config.as_ref()
+                    .and_then(|c| c.get(&field.id)).cloned()
+                    .unwrap_or_else(|| field.default.clone());
+                obj.insert(field.id.clone(), initial);
+            }
+            self.form_values.insert(
+                key.clone(), serde_json::Value::Object(obj));
+        }
+        let mut values = self.form_values.get(&key).cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        for field in &widget.fields {
+            if y > inner.max.y - 52.0 {
+                break;
+            }
+            p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+                   &field.label, mono(10.0), TEXT_SECONDARY);
+            y += 15.0;
+            match field.kind.as_str() {
+                "checkbox" => {
+                    let checked = values.get(&field.id)
+                        .and_then(|v| v.as_bool()).unwrap_or(false);
+                    let box_rect = egui::Rect::from_min_size(
+                        egui::pos2(inner.min.x, y), egui::vec2(20.0, 20.0));
+                    let resp = ui.interact(
+                        box_rect,
+                        egui::Id::new(format!(
+                            "gen-form-{ext_id}-{}-{}", widget.id, field.id)),
+                        egui::Sense::click());
+                    p.rect_stroke(box_rect, 2.0,
+                                  egui::Stroke::new(1.0_f32, BORDER_COLOR),
+                                  egui::StrokeKind::Inside);
+                    if checked {
+                        feather::draw(p, "check", box_rect.center(),
+                                      14.0, ACCENT_CYAN);
+                    }
+                    if resp.clicked() {
+                        values[&field.id] =
+                            serde_json::Value::Bool(!checked);
+                    }
+                    y += 24.0;
+                }
+                "select" => {
+                    let current = values.get(&field.id).cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    let label = field.options.iter()
+                        .find(|(_, v)| v == &current)
+                        .map(|(l, _)| l.clone())
+                        .unwrap_or_else(|| scalar_text(&current));
+                    let btn = egui::Rect::from_min_size(
+                        egui::pos2(inner.min.x, y),
+                        egui::vec2(inner.width(), 26.0));
+                    if widget_button(ui, btn, &format!("{label} \u{25be}"),
+                                     &format!("gen-form-{ext_id}-{}-{}",
+                                              widget.id, field.id)) {
+                        // Cycle options (native select without a popup).
+                        let idx = field.options.iter()
+                            .position(|(_, v)| v == &current)
+                            .map(|i| (i + 1) % field.options.len().max(1))
+                            .unwrap_or(0);
+                        if let Some((_, v)) = field.options.get(idx) {
+                            values[&field.id] = v.clone();
+                        }
+                    }
+                    y += 30.0;
+                }
+                _ => {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(inner.min.x, y),
+                        egui::vec2(inner.width(), 26.0));
+                    let mut text = values.get(&field.id)
+                        .map(scalar_text).unwrap_or_default();
+                    text_input(ui, rect, &mut text, "", false,
+                               &format!("gen-form-text-{ext_id}-{}-{}",
+                                        widget.id, field.id));
+                    values[&field.id] = serde_json::Value::String(text);
+                    y += 30.0;
+                }
+            }
+        }
+        self.form_values.insert(key, values.clone());
+        if !widget.save_action.is_empty() && y <= inner.max.y - 26.0 {
+            let btn = egui::Rect::from_min_size(
+                egui::pos2(inner.min.x, y), egui::vec2(110.0, 26.0));
+            if widget_button(ui, btn, "Save",
+                             &format!("gen-form-save-{ext_id}-{}", widget.id)) {
+                self.run_action(ext_id, &widget.save_action, Some(values),
+                                "Save", false, None);
+            }
+            y += 26.0;
+        }
+        y
     }
 
     fn hover(&self, ui: &mut egui::Ui, rect: egui::Rect, id: &str) -> bool {
@@ -1406,7 +2364,7 @@ impl App {
         let p = ui.painter().clone();
         // .widget-terminal: rgba(0,0,0,0.6), border rgba(green,0.15)
         p.rect_filled(rect, 4.0, egui::Color32::from_rgb(5, 7, 10));
-        p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, alpha(ACCENT_GREEN, 38)),
+        p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, alpha(ACCENT_GREEN, 38)),
                       egui::StrokeKind::Inside);
         let host = std::fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string()).ok()
@@ -1452,10 +2410,11 @@ impl App {
             egui::pos2(inner.min.x, rect.min.y + 26.0),
             egui::vec2(inner.width() - 64.0, 24.0));
         let mut filter = std::mem::take(&mut self.filter);
-        text_input(ui, filter_rect, &mut filter, "Filter processes...", false);
+        text_input(ui, filter_rect, &mut filter, "Filter processes...",
+                   false, "process-filter");
         self.filter = filter;
         p.text(egui::pos2(filter_rect.max.x + 8.0, filter_rect.min.y + 5.0),
-               egui::Align2::LEFT_TOP, format!("{}", self.proc_count),
+               egui::Align2::LEFT_TOP, format!("{}", self.sample.proc_count),
                mono(11.0), TEXT_SECONDARY);
         let exp = egui::Rect::from_min_size(
             egui::pos2(rect.max.x - 34.0, rect.min.y + 26.0), egui::vec2(24.0, 24.0));
@@ -1465,27 +2424,42 @@ impl App {
         let cols = [inner.min.x + 22.0, inner.min.x + inner.width() * 0.52,
                     inner.min.x + inner.width() * 0.70, inner.min.x + inner.width() * 0.90];
         let head_y = rect.min.y + 60.0;
-        let ram_pct = if self.ram_total_gb > 0.0 {
-            100.0 * self.ram_used_gb / self.ram_total_gb } else { 0.0 };
+        let cpu_text = self.sample.cpu_pct
+            .map(|v| format!("{v:.1}%")).unwrap_or_else(|| "N/A".into());
+        let ram_text = match (self.sample.ram_pct(),
+                              self.sample.ram_used_gb,
+                              self.sample.ram_total_gb) {
+            (Some(pct), Some(used), Some(total)) =>
+                format!("{pct:.1}% ({used:.1}/{total:.1} GB)"),
+            _ => "N/A".to_string(),
+        };
         p.text(egui::pos2(cols[0], head_y), egui::Align2::LEFT_TOP,
                "NAME", mono(9.0), TEXT_SECONDARY);
         p.text(egui::pos2(cols[1], head_y - 12.0), egui::Align2::LEFT_TOP,
-               format!("{:.1}%", self.cpu_pct), mono(9.0), ACCENT_CYAN);
+               cpu_text, mono(9.0), ACCENT_CYAN);
         draw_spaced(&p, egui::pos2(cols[1], head_y), "CPU%", mono(9.0),
                     ACCENT_CYAN, 0.5);
         p.text(egui::pos2(cols[2], head_y - 12.0), egui::Align2::LEFT_TOP,
-               format!("{ram_pct:.1}% ({:.1}/{:.1} GB)",
-                       self.ram_used_gb, self.ram_total_gb),
-               mono(8.0), TEXT_SECONDARY);
+               ram_text, mono(8.0), TEXT_SECONDARY);
         draw_spaced(&p, egui::pos2(cols[2], head_y), "MEM%", mono(9.0),
                     TEXT_SECONDARY, 0.5);
         draw_spaced(&p, egui::pos2(cols[3], head_y), "DISK", mono(9.0),
                     TEXT_SECONDARY, 0.5);
 
-        let procs: Vec<(String, f32, f32)> = self.procs.iter()
+        let procs: Vec<(String, f32, f32)> = self.sample.procs.iter()
             .filter(|pr| self.filter.is_empty()
                 || pr.name.to_lowercase().contains(&self.filter.to_lowercase()))
             .take(11).map(|pr| (pr.name.clone(), pr.cpu, pr.mem)).collect();
+        if procs.is_empty() {
+            p.text(egui::pos2(inner.min.x, head_y + 22.0),
+                   egui::Align2::LEFT_TOP,
+                   if self.sample.proc_count == 0 {
+                       "no process data on this platform"
+                   } else {
+                       "no processes match the filter"
+                   },
+                   mono(11.0), TEXT_SECONDARY);
+        }
         for (i, (name, cpu, mem)) in procs.iter().enumerate() {
             let y = head_y + 22.0 + i as f32 * 26.0;
             if y > rect.max.y - 16.0 { break; }
@@ -1577,7 +2551,7 @@ impl App {
         // Locked badge: orange outline pill
         let badge = egui::Rect::from_min_size(
             egui::pos2(rect.max.x - 58.0, rect.min.y + 24.0), egui::vec2(48.0, 18.0));
-        p.rect_stroke(badge, 9.0, egui::Stroke::new(1.0, alpha(ACCENT_ORANGE, 160)),
+        p.rect_stroke(badge, 9.0, egui::Stroke::new(1.0_f32, alpha(ACCENT_ORANGE, 160)),
                       egui::StrokeKind::Inside);
         p.text(badge.center(), egui::Align2::CENTER_CENTER, "Locked",
                sans(10.0), ACCENT_ORANGE);
@@ -1593,8 +2567,8 @@ impl App {
         let pw2 = pw1.translate(egui::vec2(0.0, 34.0));
         let mut a = std::mem::take(&mut self.vault_pw);
         let mut b = std::mem::take(&mut self.vault_pw2);
-        text_input(ui, pw1, &mut a, "Password", true);
-        text_input(ui, pw2, &mut b, "Repeat password", true);
+        text_input(ui, pw1, &mut a, "Password", true, "vault-pw1");
+        text_input(ui, pw2, &mut b, "Repeat password", true, "vault-pw2");
         self.vault_pw = a; self.vault_pw2 = b;
         let create = egui::Rect::from_min_size(
             egui::pos2(rect.center().x - 52.0, rect.max.y - 44.0),
@@ -1617,16 +2591,16 @@ impl App {
         ];
         for (origin, label) in cells {
             let cell = egui::Rect::from_min_size(origin, egui::vec2(half_w, half_h));
-            p.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, alpha(BORDER_COLOR, 160)),
+            p.rect_stroke(cell, 0.0, egui::Stroke::new(1.0_f32, alpha(BORDER_COLOR, 160)),
                           egui::StrokeKind::Inside);
             // faint chart grid
             for i in 1..4 {
                 let x = cell.min.x + cell.width() * i as f32 / 4.0;
                 let y = cell.min.y + cell.height() * i as f32 / 4.0;
                 p.line_segment([egui::pos2(x, cell.min.y), egui::pos2(x, cell.max.y)],
-                               egui::Stroke::new(1.0, alpha(BORDER_COLOR, 70)));
+                               egui::Stroke::new(1.0_f32, alpha(BORDER_COLOR, 70)));
                 p.line_segment([egui::pos2(cell.min.x, y), egui::pos2(cell.max.x, y)],
-                               egui::Stroke::new(1.0, alpha(BORDER_COLOR, 70)));
+                               egui::Stroke::new(1.0_f32, alpha(BORDER_COLOR, 70)));
             }
             p.text(cell.min + egui::vec2(5.0, 4.0), egui::Align2::LEFT_TOP,
                    label, mono(8.0), TEXT_SECONDARY);
@@ -1646,7 +2620,7 @@ impl App {
                                                   egui::Stroke::NONE));
             }
             for w in pts.windows(2) {
-                p.line_segment([w[0], w[1]], egui::Stroke::new(1.4, color));
+                p.line_segment([w[0], w[1]], egui::Stroke::new(1.4_f32, color));
             }
         };
         let cpu_cell = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, half_h));
@@ -1654,21 +2628,31 @@ impl App {
             egui::pos2(rect.min.x + half_w, rect.min.y), egui::vec2(half_w, half_h));
         chart(&self.cpu_hist, cpu_cell, egui::Color32::from_rgb(0xff, 0x44, 0x22), false);
         chart(&self.ram_hist, ram_cell, ACCENT_PURPLE, true);
-        let ram_pct = if self.ram_total_gb > 0.0 {
-            100.0 * self.ram_used_gb / self.ram_total_gb } else { 0.0 };
+        // Real values only: host system_monitor actions overlaid on
+        // local sampling (sysinfo.rs); "N/A" when neither has a reading,
+        // never an invented zero (disk used to be a hardcoded 3.2%).
+        let pct_or_na = |v: Option<f32>| v
+            .map(|n| format!("{n:.1}%")).unwrap_or_else(|| "N/A".into());
         p.text(cpu_cell.center() + egui::vec2(0.0, 6.0), egui::Align2::CENTER_CENTER,
-               format!("{:.1}%", self.cpu_pct), mono(12.0), ACCENT_CYAN);
+               pct_or_na(self.sample.cpu_pct), mono(12.0), ACCENT_CYAN);
         p.text(egui::pos2(ram_cell.min.x + 22.0, ram_cell.min.y + 30.0),
-               egui::Align2::LEFT_TOP, format!("{ram_pct:.0}%"), mono(11.0), ACCENT_CYAN);
-        p.text(egui::pos2(ram_cell.min.x + 22.0, ram_cell.min.y + 46.0),
                egui::Align2::LEFT_TOP,
-               format!("{:.1}/{:.1}G", self.ram_used_gb, self.ram_total_gb),
-               mono(10.0), ACCENT_CYAN);
-        p.text(egui::pos2(rect.min.x + half_w / 2.0, rect.min.y + half_h + 38.0),
-               egui::Align2::CENTER_CENTER, "N/A", mono(11.0), ACCENT_CYAN);
-        p.text(egui::pos2(rect.min.x + half_w * 1.5, rect.min.y + half_h + 38.0),
-               egui::Align2::CENTER_CENTER, format!("{:.1}%", self.disk_pct),
+               self.sample.ram_pct().map(|n| format!("{n:.0}%"))
+                   .unwrap_or_else(|| "N/A".into()),
                mono(11.0), ACCENT_CYAN);
+        if let (Some(used), Some(total)) =
+            (self.sample.ram_used_gb, self.sample.ram_total_gb) {
+            p.text(egui::pos2(ram_cell.min.x + 22.0, ram_cell.min.y + 46.0),
+                   egui::Align2::LEFT_TOP,
+                   format!("{used:.1}/{total:.1}G"),
+                   mono(10.0), ACCENT_CYAN);
+        }
+        p.text(egui::pos2(rect.min.x + half_w / 2.0, rect.min.y + half_h + 38.0),
+               egui::Align2::CENTER_CENTER,
+               pct_or_na(self.sample.gpu_pct), mono(11.0), ACCENT_CYAN);
+        p.text(egui::pos2(rect.min.x + half_w * 1.5, rect.min.y + half_h + 38.0),
+               egui::Align2::CENTER_CENTER,
+               pct_or_na(self.sample.disk_pct), mono(11.0), ACCENT_CYAN);
     }
 
     fn card_spotify(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -1680,7 +2664,8 @@ impl App {
             egui::pos2(inner.min.x, rect.min.y + 52.0),
             egui::vec2(inner.width(), 26.0));
         let mut url = std::mem::take(&mut self.spotify_url);
-        text_input(ui, input, &mut url, "Spotify URL...", false);
+        text_input(ui, input, &mut url, "Spotify URL...", false,
+                   "spotify-url");
         self.spotify_url = url;
         let dl = egui::Rect::from_min_size(
             egui::pos2(inner.min.x, rect.min.y + 86.0),
@@ -1747,6 +2732,807 @@ impl App {
                "No VPN", mono(11.0), TEXT_SECONDARY);
         draw_spaced(&p, rect.min + egui::vec2(10.0, 116.0), "OPEN PORTS",
                     mono(9.0), TEXT_SECONDARY, 1.0);
+    }
+
+    // ---- context menus (widget-control/03-menus-styles.js + 01-scenes.js)
+    // .ctx-menu: bg-tertiary, border, radius-md, min-width 180, mono 11px;
+    // item padding 8px 14px, text-secondary, hover rgba(cyan,0.08)/cyan.
+
+    fn hidden_cards(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(scene) = self.active() {
+            for (id, pos) in &scene.widgets {
+                if pos.hidden && !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+            // Installed but not placed on this scene counts as hidden
+            // (getHidden in 02-layout.js); Show places it.
+            for ext in &self.extensions {
+                if !scene.widgets.iter().any(|(id, _)| id == &ext.id)
+                    && !out.contains(&ext.id) {
+                    out.push(ext.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn hide_card(&mut self, ext_id: &str) {
+        let active_id = self.active_scene.clone();
+        if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == active_id) {
+            if let Some(slot) = sc.widgets.iter_mut()
+                .find(|(id, _)| id == ext_id) {
+                slot.1.hidden = true;
+            }
+        }
+        self.persist_layout();
+        // hideWidget: kill the process when hidden in every scene.
+        let visible_somewhere = self.scenes.iter().any(|sc| {
+            sc.widgets.iter().any(|(id, p)| id == ext_id && !p.hidden)
+        });
+        if !visible_somewhere && self.connected {
+            let _ = self.cmd_tx.send(Cmd::Unload(ext_id.to_string()));
+        }
+        self.toast(format!("{ext_id} hidden (right-click empty space to show)"));
+    }
+
+    fn show_card(&mut self, ext_id: &str) {
+        let active_id = self.active_scene.clone();
+        let (gw, gh) = self.ext(ext_id)
+            .map(|e| (e.grid_w.max(1), e.grid_h.max(1))).unwrap_or((2, 2));
+        let mut placed = false;
+        if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == active_id) {
+            if let Some(slot) = sc.widgets.iter_mut()
+                .find(|(id, _)| id == ext_id) {
+                slot.1.hidden = false;
+                placed = true;
+            } else {
+                // First free rectangle at the manifest grid size.
+                'outer: for row in 0..sc.rows {
+                    for col in 0..sc.cols {
+                        if col + gw > sc.cols || row + gh > sc.rows {
+                            continue;
+                        }
+                        let cand = WidgetPos {
+                            col, row, w: gw, h: gh, hidden: false };
+                        let blocked = sc.widgets.iter().any(|(_, p)| {
+                            !p.hidden
+                                && cand.col < p.col + p.w
+                                && p.col < cand.col + cand.w
+                                && cand.row < p.row + p.h
+                                && p.row < cand.row + cand.h
+                        });
+                        if !blocked {
+                            sc.widgets.push((ext_id.to_string(), cand));
+                            placed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if placed {
+            self.persist_layout();
+            self.toast(format!("{ext_id} shown"));
+        } else {
+            self.toast(format!("no free space for {ext_id} on this scene"));
+        }
+    }
+
+    /// Edit widget: cycle width/height, refusing overlaps (the web edit
+    /// mode drags edges; cycling reaches the same layouts).
+    fn resize_card(&mut self, ext_id: &str, wider: bool) {
+        let active_id = self.active_scene.clone();
+        let mut message = String::new();
+        if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == active_id) {
+            if let Some(cur) = sc.pos_of(ext_id) {
+                let max_w = sc.cols.saturating_sub(cur.col).max(1);
+                let max_h = sc.rows.saturating_sub(cur.row).max(1);
+                let mut next = cur;
+                if wider {
+                    next.w = if cur.w >= max_w { 1 } else { cur.w + 1 };
+                } else {
+                    next.h = if cur.h >= max_h { 1 } else { cur.h + 1 };
+                }
+                let blocked = sc.widgets.iter().any(|(id, p)| {
+                    id != ext_id && !p.hidden
+                        && next.col < p.col + p.w && p.col < next.col + next.w
+                        && next.row < p.row + p.h && p.row < next.row + next.h
+                });
+                if blocked {
+                    message = format!("cannot resize {ext_id}: occupied");
+                } else if let Some(slot) = sc.widgets.iter_mut()
+                    .find(|(id, _)| id == ext_id) {
+                    slot.1 = next;
+                    message = format!("{ext_id} now {}x{}", next.w, next.h);
+                }
+            }
+        }
+        if message.starts_with("cannot") {
+            self.toast(message);
+        } else if !message.is_empty() {
+            self.persist_layout();
+            self.toast(message);
+        }
+    }
+
+    fn set_scene_icon(&mut self, scene_id: &str, icon: &str) {
+        if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == scene_id) {
+            sc.label = icon.to_string();
+            sc.image = None;
+        }
+        self.last_local_edit = Instant::now();
+        if self.connected {
+            let _ = self.cmd_tx.send(Cmd::UpdateScene(
+                scene_id.to_string(),
+                serde_json::json!({ "label": icon, "image": null }),
+                format!("scene icon: {icon}")));
+        } else {
+            let _ = layout::save_local(&self.scenes, &self.active_scene);
+            self.toast(format!("offline: scene icon {icon} saved locally"));
+        }
+    }
+
+    fn set_scene_size(&mut self, scene_id: &str, cols: usize, rows: usize) {
+        if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == scene_id) {
+            sc.cols = cols;
+            sc.rows = rows;
+        }
+        self.last_local_edit = Instant::now();
+        if self.connected {
+            let _ = self.cmd_tx.send(Cmd::UpdateScene(
+                scene_id.to_string(),
+                serde_json::json!({ "cols": cols, "rows": rows }),
+                format!("scene grid {cols}x{rows}")));
+        } else {
+            let _ = layout::save_local(&self.scenes, &self.active_scene);
+            self.toast(format!("offline: scene grid {cols}x{rows} saved"));
+        }
+    }
+
+    fn delete_scene(&mut self, scene_id: &str) {
+        if scene_id == "default" || self.scenes.len() <= 1 {
+            self.toast("cannot delete this scene".into());
+            return;
+        }
+        if self.connected {
+            let _ = self.cmd_tx.send(Cmd::DeleteScene(scene_id.to_string()));
+        } else {
+            self.scenes.retain(|sc| sc.id != scene_id);
+            if self.active_scene == scene_id {
+                self.active_scene = self.scenes.first()
+                    .map(|sc| sc.id.clone()).unwrap_or_default();
+            }
+            let _ = layout::save_local(&self.scenes, &self.active_scene);
+            self.toast(format!("scene {scene_id} deleted (offline)"));
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        self.poll();
+        for entry in self.values.values_mut() {
+            entry.fetched = Instant::now() - Duration::from_secs(3600);
+        }
+        self.last_snapshot = Instant::now() - Duration::from_secs(60);
+        self.toast("refreshing\u{2026}".into());
+    }
+
+    fn open_marketplace(&mut self) {
+        self.view = View::Marketplace;
+        if self.marketplace.is_none() {
+            self.request_marketplace();
+        }
+    }
+
+    /// Build + paint the open context menu; returns after handling a
+    /// click (menu closes, action runs).
+    fn context_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = &self.ctx_menu else { return };
+        let (pos, kind) = (menu.pos, menu.kind.clone());
+
+        // (icon, label, danger, action-id) rows; None label = separator,
+        // action-id starting with '#' = header (label is "name\0version").
+        let mut rows: Vec<(Option<String>, String, bool, String)> = Vec::new();
+        let item = |rows: &mut Vec<(Option<String>, String, bool, String)>,
+                    icon: &str, label: String, danger: bool, action: &str| {
+            rows.push((Some(icon.to_string()), label, danger,
+                       action.to_string()));
+        };
+        match &kind {
+            MenuKind::Scene(id) => {
+                item(&mut rows, "camera", "Change icon".into(), false, "icon");
+                item(&mut rows, "maximize-2", "Size".into(), false, "size");
+                if self.scenes.len() > 1 && id != "default" {
+                    rows.push((None, String::new(), false, String::new()));
+                    item(&mut rows, "trash-2", "Delete scene".into(), true,
+                         "delete");
+                }
+            }
+            MenuKind::Card(ext_id) => {
+                let (name, version, menu_items, icon) = match self.ext(ext_id) {
+                    Some(e) => (e.name.clone(), e.version.clone(),
+                                e.menu_items.clone(), ext_icon_name(e)),
+                    None => (ext_id.clone(), String::new(), Vec::new(),
+                             "box".to_string()),
+                };
+                rows.push((None, format!("{name}\0v{version}"), false,
+                           "#header".to_string()));
+                for mi in &menu_items {
+                    rows.push((Some(icon.clone()), mi.label.clone(), false,
+                               format!("menu:{}", mi.action)));
+                }
+                if !menu_items.is_empty() {
+                    rows.push((None, String::new(), false, String::new()));
+                }
+                item(&mut rows, "refresh-cw", "Refresh".into(), false,
+                     "refresh");
+                let (w, h) = self.active()
+                    .and_then(|sc| sc.pos_of(ext_id))
+                    .map(|p| (p.w, p.h)).unwrap_or((2, 2));
+                item(&mut rows, "edit",
+                     format!("Edit width ({w})"), false, "resize-w");
+                item(&mut rows, "edit",
+                     format!("Edit height ({h})"), false, "resize-h");
+                item(&mut rows, "trash-2", "Hide widget".into(), false,
+                     "hide");
+                rows.push((None, String::new(), false, String::new()));
+                if !self.hidden_cards().is_empty() {
+                    item(&mut rows, "eye", "Show hidden widgets...".into(),
+                         false, "show-hidden");
+                }
+                item(&mut rows, "download", "Install extension...".into(),
+                     false, "marketplace");
+                item(&mut rows, "settings", "Settings".into(), false,
+                     "settings");
+            }
+            MenuKind::Empty => {
+                if !self.hidden_cards().is_empty() {
+                    item(&mut rows, "eye", "Show hidden widgets...".into(),
+                         false, "show-hidden");
+                }
+                item(&mut rows, "plus", "New scene".into(), false,
+                     "new-scene");
+                item(&mut rows, "refresh-cw", "Refresh".into(), false,
+                     "refresh-all");
+                rows.push((None, String::new(), false, String::new()));
+                item(&mut rows, "download", "Install extension...".into(),
+                     false, "marketplace");
+                item(&mut rows, "settings", "Settings".into(), false,
+                     "settings");
+            }
+            MenuKind::Dropdown(_, items) => {
+                for (i, it) in items.iter().enumerate() {
+                    if it.separator {
+                        rows.push((None, String::new(), false, String::new()));
+                    } else {
+                        rows.push((None, it.label.clone(), false,
+                                   format!("dropdown:{i}")));
+                    }
+                }
+            }
+        }
+
+        let width = 230.0f32;
+        let height: f32 = rows.iter().map(|(_, _, _, action)| {
+            if action == "#header" { 34.0 }
+            else if action.is_empty() { 9.0 }
+            else { 32.0 }
+        }).sum::<f32>() + 8.0;
+        let screen = ctx.screen_rect();
+        let origin = egui::pos2(
+            pos.x.min(screen.max.x - width - 4.0).max(screen.min.x + 4.0),
+            pos.y.min(screen.max.y - height - 4.0).max(screen.min.y + 4.0));
+        let rect = egui::Rect::from_min_size(origin, egui::vec2(width, height));
+
+        // Close on Escape or a press outside (the opening right-click
+        // lands on the menu origin, i.e. inside, so it cannot self-close).
+        let pressed_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos()
+                    .map(|p| !rect.contains(p)).unwrap_or(false)
+        });
+        if pressed_outside
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ctx_menu = None;
+            return;
+        }
+
+        let mut chosen: Option<String> = None;
+        egui::Area::new(egui::Id::new("ctx-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .show(ctx, |ui| {
+                let p = ui.painter().clone();
+                for i in 1..=3 {
+                    p.rect_filled(rect.expand(i as f32 * 3.0), 4.0,
+                                  alpha(egui::Color32::BLACK, 60));
+                }
+                p.rect_filled(rect, 4.0, BG_TERTIARY);
+                p.rect_stroke(rect, 4.0,
+                              egui::Stroke::new(1.0_f32, BORDER_COLOR),
+                              egui::StrokeKind::Inside);
+                let mut y = rect.min.y + 4.0;
+                for (icon, label, danger, action) in &rows {
+                    if action == "#header" {
+                        let (name, version) = label.split_once('\0')
+                            .unwrap_or((label.as_str(), ""));
+                        p.text(egui::pos2(rect.min.x + 14.0, y + 8.0),
+                               egui::Align2::LEFT_TOP, name,
+                               mono(11.0), TEXT_PRIMARY);
+                        p.text(egui::pos2(rect.max.x - 14.0, y + 8.0),
+                               egui::Align2::RIGHT_TOP, version,
+                               mono(10.0), TEXT_MUTED);
+                        p.line_segment(
+                            [egui::pos2(rect.min.x, y + 30.0),
+                             egui::pos2(rect.max.x, y + 30.0)],
+                            egui::Stroke::new(1.0_f32, BORDER_COLOR));
+                        y += 34.0;
+                    } else if action.is_empty() {
+                        p.line_segment(
+                            [egui::pos2(rect.min.x + 8.0, y + 4.0),
+                             egui::pos2(rect.max.x - 8.0, y + 4.0)],
+                            egui::Stroke::new(1.0_f32, BORDER_COLOR));
+                        y += 9.0;
+                    } else {
+                        let row = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x, y),
+                            egui::vec2(width, 32.0));
+                        let resp = ui.interact(
+                            row, egui::Id::new(format!("ctx-{action}")),
+                            egui::Sense::click());
+                        if resp.hovered() {
+                            p.rect_filled(row, 0.0, alpha(ACCENT_CYAN, 20));
+                        }
+                        let color = if *danger {
+                            ACCENT_RED
+                        } else if resp.hovered() {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        let mut text_x = rect.min.x + 14.0;
+                        if let Some(icon) = icon {
+                            feather::draw(&p, icon,
+                                          egui::pos2(text_x + 8.0, y + 16.0),
+                                          16.0, color);
+                            text_x += 24.0;
+                        }
+                        p.text(egui::pos2(text_x, y + 9.0),
+                               egui::Align2::LEFT_TOP, label,
+                               mono(11.0), color);
+                        if resp.clicked() {
+                            chosen = Some(action.clone());
+                        }
+                        y += 32.0;
+                    }
+                }
+                ui.allocate_rect(rect, egui::Sense::hover());
+            });
+
+        let Some(action) = chosen else { return };
+        self.ctx_menu = None;
+        match (&kind, action.as_str()) {
+            (MenuKind::Scene(id), "icon") => {
+                self.icon_picker = Some(id.clone());
+                self.picker_query.clear();
+                self.picker_scroll = 0.0;
+            }
+            (MenuKind::Scene(id), "size") => {
+                let (cols, rows) = self.scenes.iter()
+                    .find(|sc| &sc.id == id)
+                    .map(|sc| (sc.cols, sc.rows)).unwrap_or((12, 6));
+                self.size_editor = Some((id.clone(), cols, rows));
+            }
+            (MenuKind::Scene(id), "delete") => {
+                self.confirm_delete_scene = Some(id.clone());
+            }
+            (MenuKind::Card(ext_id), "refresh") => {
+                self.refresh_extension(ext_id);
+            }
+            (MenuKind::Card(ext_id), "hide") => self.hide_card(ext_id),
+            (MenuKind::Card(ext_id), "resize-w") =>
+                self.resize_card(ext_id, true),
+            (MenuKind::Card(ext_id), "resize-h") =>
+                self.resize_card(ext_id, false),
+            (_, "show-hidden") => self.hidden_panel = true,
+            (_, "marketplace") => self.open_marketplace(),
+            (_, "settings") => self.view = View::Settings,
+            (_, "new-scene") => self.add_scene(),
+            (_, "refresh-all") => self.refresh_all(),
+            (MenuKind::Card(ext_id), a) if a.starts_with("menu:") => {
+                let act = &a["menu:".len()..];
+                let label = self.ext(ext_id)
+                    .and_then(|e| e.menu_items.iter()
+                        .find(|m| m.action == act)
+                        .map(|m| m.label.clone()))
+                    .unwrap_or_else(|| act.to_string());
+                self.run_action(ext_id, act, None, &label, true, None);
+            }
+            (MenuKind::Dropdown(ext_id, items), a)
+                if a.starts_with("dropdown:") => {
+                if let Ok(i) = a["dropdown:".len()..].parse::<usize>() {
+                    if let Some(it) = items.get(i) {
+                        if it.action == "toggle" {
+                            self.toast(
+                                "toggle is a web-card effect; nothing to run"
+                                    .into());
+                        } else {
+                            let body = if it.method == "POST" {
+                                Some(if it.data.is_null() {
+                                    serde_json::json!({})
+                                } else {
+                                    it.data.clone()
+                                })
+                            } else {
+                                None
+                            };
+                            self.run_action(ext_id, &it.action, body,
+                                            &it.label, false, None);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Icon picker (showIconPicker): search + full feather grid; click
+    /// persists {label, image: null} through the scenes API.
+    fn icon_picker_window(&mut self, ctx: &egui::Context) {
+        let Some(scene_id) = self.icon_picker.clone() else { return };
+        let current = self.scenes.iter().find(|sc| sc.id == scene_id)
+            .map(|sc| (sc.label.clone(), sc.image.clone()))
+            .unwrap_or_default();
+        let mut close = false;
+        let mut picked: Option<String> = None;
+        egui::Window::new("icon-picker").title_bar(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(520.0, 470.0))
+            .frame(egui::Frame::new().fill(BG_SECONDARY)
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
+                .corner_radius(4.0).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(egui::vec2(488.0, 438.0), egui::Sense::hover());
+                let origin = ui.min_rect().min;
+                let p = ui.painter().clone();
+                draw_spaced(&p, origin,
+                            &format!("CHANGE ICON - {}", scene_id.to_uppercase()),
+                            mono(12.0), TEXT_PRIMARY, 1.5);
+                let search = egui::Rect::from_min_size(
+                    origin + egui::vec2(0.0, 26.0), egui::vec2(488.0, 26.0));
+                let mut q = std::mem::take(&mut self.picker_query);
+                text_input(ui, search, &mut q, "Search icons...", false,
+                           "icon-search");
+                self.picker_query = q;
+                if current.1.is_some() {
+                    p.text(origin + egui::vec2(0.0, 58.0),
+                           egui::Align2::LEFT_TOP,
+                           "This scene uses an uploaded image; picking an icon replaces it.",
+                           sans(11.0), ACCENT_YELLOW);
+                }
+                let query = self.picker_query.to_lowercase();
+                let names: Vec<&str> = feather::names()
+                    .filter(|n| query.is_empty() || n.contains(&query))
+                    .collect();
+                let grid_top = origin.y + 82.0;
+                let grid_rect = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, grid_top), egui::vec2(488.0, 320.0));
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if ui.rect_contains_pointer(grid_rect) {
+                    self.picker_scroll =
+                        (self.picker_scroll - scroll).max(0.0);
+                }
+                let cols = 12usize;
+                let cell = 40.0f32;
+                let rows = names.len().div_ceil(cols);
+                let max_scroll =
+                    (rows as f32 * cell - grid_rect.height()).max(0.0);
+                self.picker_scroll = self.picker_scroll.min(max_scroll);
+                let clip = ui.painter().with_clip_rect(grid_rect);
+                for (i, name) in names.iter().enumerate() {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(grid_rect.min.x + (i % cols) as f32 * cell,
+                                   grid_rect.min.y + (i / cols) as f32 * cell
+                                       - self.picker_scroll),
+                        egui::vec2(cell - 4.0, cell - 4.0));
+                    if r.max.y < grid_rect.min.y || r.min.y > grid_rect.max.y {
+                        continue;
+                    }
+                    let resp = ui.interact(
+                        r, egui::Id::new(format!("pick-{name}")),
+                        egui::Sense::click());
+                    let is_current = current.1.is_none() && current.0 == *name;
+                    if is_current {
+                        clip.rect_filled(r, 2.0, alpha(ACCENT_CYAN, 64));
+                        clip.rect_stroke(r, 2.0,
+                                         egui::Stroke::new(1.0_f32, ACCENT_CYAN),
+                                         egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        clip.rect_filled(r, 2.0, alpha(ACCENT_CYAN, 20));
+                    }
+                    feather::draw(&clip, name, r.center(), 18.0,
+                                  if is_current || resp.hovered() {
+                                      ACCENT_CYAN
+                                  } else {
+                                      TEXT_PRIMARY
+                                  });
+                    if resp.hovered() {
+                        resp.clone().on_hover_text(*name);
+                    }
+                    if resp.clicked() {
+                        picked = Some(name.to_string());
+                    }
+                }
+                p.text(origin + egui::vec2(0.0, 410.0),
+                       egui::Align2::LEFT_TOP,
+                       format!("{} icons \u{00b7} scroll for more", names.len()),
+                       mono(10.0), TEXT_SECONDARY);
+                let cancel = egui::Rect::from_min_size(
+                    origin + egui::vec2(488.0 - 96.0, 404.0),
+                    egui::vec2(96.0, 28.0));
+                if widget_button(ui, cancel, "Cancel", "picker-cancel") {
+                    close = true;
+                }
+            });
+        if let Some(icon) = picked {
+            self.set_scene_icon(&scene_id, &icon);
+            close = true;
+        }
+        if close
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.icon_picker = None;
+        }
+    }
+
+    /// Grid size editor (showSizeEditor): cols 4-24, rows 1-24,
+    /// cramped warning above 16, persisted through the scenes API.
+    fn size_editor_window(&mut self, ctx: &egui::Context) {
+        let Some((scene_id, mut cols, mut rows)) = self.size_editor.clone()
+            else { return };
+        let mut close = false;
+        let mut save = false;
+        egui::Window::new("size-editor").title_bar(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(360.0, 250.0))
+            .frame(egui::Frame::new().fill(BG_SECONDARY)
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
+                .corner_radius(4.0).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(egui::vec2(328.0, 218.0), egui::Sense::hover());
+                let origin = ui.min_rect().min;
+                let p = ui.painter().clone();
+                draw_spaced(&p, origin,
+                            &format!("GRID SIZE - {}", scene_id.to_uppercase()),
+                            mono(12.0), TEXT_PRIMARY, 1.5);
+                for (i, (label, value, min, max)) in [
+                    ("Columns", &mut cols, 4usize, 24usize),
+                    ("Rows", &mut rows, 1usize, 24usize),
+                ].into_iter().enumerate() {
+                    let y = origin.y + 36.0 + i as f32 * 52.0;
+                    p.text(egui::pos2(origin.x, y), egui::Align2::LEFT_TOP,
+                           label, mono(10.0), TEXT_MUTED);
+                    let minus = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, y + 16.0), egui::vec2(32.0, 28.0));
+                    let plus = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + 120.0, y + 16.0),
+                        egui::vec2(32.0, 28.0));
+                    if icon_button(ui, minus, Icon::Minus,
+                                   &format!("size-minus-{i}"), false,
+                                   IconStyle::Card).clicked() {
+                        *value = value.saturating_sub(1).max(min);
+                    }
+                    p.text(egui::pos2(origin.x + 76.0, y + 20.0),
+                           egui::Align2::CENTER_TOP, format!("{value}"),
+                           mono(16.0), ACCENT_CYAN);
+                    if icon_button(ui, plus, Icon::Plus,
+                                   &format!("size-plus-{i}"), false,
+                                   IconStyle::Card).clicked() {
+                        *value = (*value + 1).min(max);
+                    }
+                }
+                if cols > 16 || rows > 16 {
+                    p.text(origin + egui::vec2(0.0, 146.0),
+                           egui::Align2::LEFT_TOP,
+                           "Values above 16 may look cramped or overflow.",
+                           sans(11.0), ACCENT_YELLOW);
+                }
+                let cancel = egui::Rect::from_min_size(
+                    origin + egui::vec2(328.0 - 208.0, 182.0),
+                    egui::vec2(96.0, 28.0));
+                let go = egui::Rect::from_min_size(
+                    origin + egui::vec2(328.0 - 100.0, 182.0),
+                    egui::vec2(100.0, 28.0));
+                if widget_button(ui, cancel, "Cancel", "size-cancel") {
+                    close = true;
+                }
+                if widget_button(ui, go, "Save", "size-save") {
+                    save = true;
+                }
+            });
+        self.size_editor = Some((scene_id.clone(), cols, rows));
+        if save {
+            self.set_scene_size(&scene_id, cols, rows);
+            close = true;
+        }
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.size_editor = None;
+        }
+    }
+
+    fn confirm_delete_scene_window(&mut self, ctx: &egui::Context) {
+        let Some(scene_id) = self.confirm_delete_scene.clone() else { return };
+        let name = self.scenes.iter().find(|sc| sc.id == scene_id)
+            .map(|sc| sc.name.clone()).unwrap_or_else(|| scene_id.clone());
+        let mut close = false;
+        let mut go = false;
+        egui::Window::new("confirm-delete-scene").title_bar(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(420.0, 170.0))
+            .frame(egui::Frame::new().fill(BG_SECONDARY)
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_RED, 120)))
+                .corner_radius(4.0).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(egui::vec2(388.0, 138.0), egui::Sense::hover());
+                let origin = ui.min_rect().min;
+                let p = ui.painter().clone();
+                draw_spaced(&p, origin, "DELETE SCENE",
+                            mono(12.0), TEXT_PRIMARY, 1.5);
+                p.text(origin + egui::vec2(0.0, 30.0),
+                       egui::Align2::LEFT_TOP,
+                       format!("Are you sure you want to delete scene \u{201c}{name}\u{201d}?"),
+                       sans(12.5), TEXT_SECONDARY);
+                let cancel = egui::Rect::from_min_size(
+                    origin + egui::vec2(388.0 - 208.0, 104.0),
+                    egui::vec2(96.0, 28.0));
+                let del = egui::Rect::from_min_size(
+                    origin + egui::vec2(388.0 - 100.0, 104.0),
+                    egui::vec2(100.0, 28.0));
+                if widget_button(ui, cancel, "Cancel", "del-scene-cancel") {
+                    close = true;
+                }
+                if widget_button(ui, del, "Delete", "del-scene-go") {
+                    go = true;
+                }
+            });
+        if go {
+            self.delete_scene(&scene_id);
+            close = true;
+        }
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_delete_scene = None;
+        }
+    }
+
+    /// Hidden widgets panel (showHiddenPanel): Show unhides/places.
+    fn hidden_panel_window(&mut self, ctx: &egui::Context) {
+        if !self.hidden_panel {
+            return;
+        }
+        let hidden = self.hidden_cards();
+        let mut close = false;
+        let mut show: Option<String> = None;
+        egui::Window::new("hidden-panel").title_bar(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(460.0, 420.0))
+            .frame(egui::Frame::new().fill(BG_SECONDARY)
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
+                .corner_radius(4.0).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(egui::vec2(428.0, 388.0), egui::Sense::hover());
+                let origin = ui.min_rect().min;
+                let p = ui.painter().clone();
+                draw_spaced(&p, origin, "HIDDEN WIDGETS",
+                            mono(12.0), TEXT_PRIMARY, 1.5);
+                if hidden.is_empty() {
+                    p.text(origin + egui::vec2(0.0, 40.0),
+                           egui::Align2::LEFT_TOP, "No hidden widgets",
+                           mono(12.0), TEXT_SECONDARY);
+                }
+                for (i, ext_id) in hidden.iter().take(9).enumerate() {
+                    let y = origin.y + 36.0 + i as f32 * 38.0;
+                    let (name, version, icon) = match self.ext(ext_id) {
+                        Some(e) => (e.name.clone(), e.version.clone(),
+                                    ext_icon_name(e)),
+                        None => (ext_id.clone(), String::new(),
+                                 "box".to_string()),
+                    };
+                    feather::draw(&p, &icon,
+                                  egui::pos2(origin.x + 12.0, y + 12.0),
+                                  18.0, ACCENT_CYAN);
+                    p.text(egui::pos2(origin.x + 32.0, y),
+                           egui::Align2::LEFT_TOP, &name,
+                           sans(12.5), TEXT_PRIMARY);
+                    if !version.is_empty() {
+                        p.text(egui::pos2(origin.x + 32.0, y + 16.0),
+                               egui::Align2::LEFT_TOP,
+                               format!("v{version}"), mono(10.0),
+                               TEXT_SECONDARY);
+                    }
+                    let btn = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + 428.0 - 84.0, y),
+                        egui::vec2(84.0, 26.0));
+                    if widget_button(ui, btn, "Show",
+                                     &format!("show-{ext_id}")) {
+                        show = Some(ext_id.clone());
+                    }
+                }
+                if hidden.len() > 9 {
+                    p.text(origin + egui::vec2(0.0, 382.0),
+                           egui::Align2::LEFT_TOP,
+                           format!("+{} more", hidden.len() - 9),
+                           mono(10.0), TEXT_SECONDARY);
+                }
+                let close_btn = egui::Rect::from_min_size(
+                    origin + egui::vec2(428.0 - 96.0, 382.0),
+                    egui::vec2(96.0, 28.0));
+                if widget_button(ui, close_btn, "Close", "hidden-close") {
+                    close = true;
+                }
+            });
+        if let Some(ext_id) = show {
+            self.show_card(&ext_id);
+            if self.hidden_cards().is_empty() {
+                close = true;
+            }
+        }
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.hidden_panel = false;
+        }
+    }
+
+    /// Menu/click action result (menu.js result panel).
+    fn result_panel_window(&mut self, ctx: &egui::Context) {
+        let Some((title, body, is_error)) = self.result_panel.clone()
+            else { return };
+        let mut close = false;
+        egui::Window::new("result-panel").title_bar(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(520.0, 380.0))
+            .frame(egui::Frame::new().fill(BG_SECONDARY)
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
+                .corner_radius(4.0).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(egui::vec2(488.0, 348.0), egui::Sense::hover());
+                let origin = ui.min_rect().min;
+                let p = ui.painter().clone();
+                draw_spaced(&p, origin, &title.to_uppercase(),
+                            mono(12.0), TEXT_PRIMARY, 1.5);
+                let color = if is_error { ACCENT_RED } else { TEXT_PRIMARY };
+                // Wrap by characters to the panel width, cap the lines.
+                let mut lines: Vec<String> = Vec::new();
+                for raw in body.lines() {
+                    let mut line = String::new();
+                    for word in raw.split_whitespace() {
+                        if line.len() + word.len() > 72 && !line.is_empty() {
+                            lines.push(std::mem::take(&mut line));
+                        }
+                        if !line.is_empty() { line.push(' '); }
+                        line.push_str(word);
+                    }
+                    lines.push(line);
+                }
+                for (i, line) in lines.iter().take(18).enumerate() {
+                    p.text(origin + egui::vec2(0.0, 30.0 + i as f32 * 16.0),
+                           egui::Align2::LEFT_TOP, line, mono(11.0), color);
+                }
+                if lines.len() > 18 {
+                    p.text(origin + egui::vec2(0.0, 30.0 + 18.0 * 16.0),
+                           egui::Align2::LEFT_TOP,
+                           format!("+{} more lines", lines.len() - 18),
+                           mono(10.0), TEXT_SECONDARY);
+                }
+                let close_btn = egui::Rect::from_min_size(
+                    origin + egui::vec2(488.0 - 96.0, 332.0),
+                    egui::vec2(96.0, 28.0));
+                if widget_button(ui, close_btn, "Close", "result-close") {
+                    close = true;
+                }
+            });
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.result_panel = None;
+        }
     }
 
     fn marketplace(&mut self, ui: &mut egui::Ui, main: egui::Rect) {
@@ -1864,7 +3650,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(460.0, 190.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
-                .stroke(egui::Stroke::new(1.0, alpha(ACCENT_CYAN, 90)))
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
                 .corner_radius(4.0).inner_margin(16.0))
             .show(ctx, |ui| {
                 let origin = ui.min_rect().min;
@@ -1927,7 +3713,7 @@ impl App {
             egui::vec2(w, 20.0));
         painter.rect_filled(rect, 10.0, alpha(BG_SECONDARY, 220));
         painter.rect_stroke(rect, 10.0,
-                            egui::Stroke::new(1.0, alpha(color, 120)),
+                            egui::Stroke::new(1.0_f32, alpha(color, 120)),
                             egui::StrokeKind::Inside);
         painter.circle_filled(rect.min + egui::vec2(12.0, 10.0), 3.5, color);
         draw_spaced(&painter, rect.min + egui::vec2(21.0, 4.0), &text,
@@ -1954,7 +3740,7 @@ impl App {
                                 ACCENT_GREEN);
             } else {
                 p.circle_stroke(egui::pos2(rect.min.x + 18.0, y + 6.0), 4.0,
-                                egui::Stroke::new(1.0, TEXT_SECONDARY));
+                                egui::Stroke::new(1.0_f32, TEXT_SECONDARY));
             }
             p.text(egui::pos2(rect.min.x + 30.0, y), egui::Align2::LEFT_TOP,
                    *label, sans(12.0), *color);
@@ -1999,15 +3785,16 @@ impl App {
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
             .fixed_size(egui::vec2(560.0, 320.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
-                .stroke(egui::Stroke::new(1.0, alpha(ACCENT_CYAN, 90)))
+                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
                 .corner_radius(4.0).inner_margin(14.0))
             .show(ctx, |ui| {
                 let rect = egui::Rect::from_min_size(ui.min_rect().min,
                                                      egui::vec2(532.0, 28.0));
                 let mut q = std::mem::take(&mut self.palette_query);
-                let resp = text_input(ui, rect, &mut q,
-                           "Search actions, workspaces, clipboard, snippets...",
-                           false);
+                let resp = text_input(
+                    ui, rect, &mut q,
+                    "Search actions, workspaces, clipboard, snippets...",
+                    false, "palette-search");
                 if !resp.has_focus() { resp.request_focus(); }
                 self.palette_query = q;
                 ui.add_space(44.0);
@@ -2098,10 +3885,22 @@ fn main() -> eframe::Result {
     });
     let start_scene = opt("--scene");
     let open_palette = args.iter().any(|a| a == "--palette");
+    // Window icon from the embedded logo (taskbar / Alt-Tab / title bar);
+    // title CoreFrame like the web shell window.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1600.0, 1000.0])
+        .with_title("CoreFrame")
+        .with_app_id("coreframe");
+    if let Ok(img) = image::load_from_memory(
+        include_bytes!("../assets/logo.png")) {
+        let rgba = img.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: rgba.into_raw(), width, height,
+        }));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1600.0, 1000.0])
-            .with_title("CoreFrame"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native("CoreFrame", options, Box::new(move |_cc| {

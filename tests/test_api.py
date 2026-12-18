@@ -53,6 +53,36 @@ def test_scene_roundtrip(client):
     assert scenes['active'] in scenes['scenes']
 
 
+def test_extension_payload_carries_description():
+    """The native shell's generic card renders the manifest description,
+    so the one payload builder must not drop it."""
+    from coreframe.routes.api.status import _ext_payload
+    payload = _ext_payload('demo', {'name': 'Demo', 'description': 'Does things',
+                                    'icon': 'cpu', 'widgets': [],
+                                    'menu_items': [{'label': 'Go', 'action': 'go'}]},
+                           {'level': 0})
+    assert payload['description'] == 'Does things'
+    assert payload['icon'] == 'cpu'
+    assert payload['menu_items'][0]['action'] == 'go'
+
+
+def test_scene_icon_size_and_delete(client):
+    """The native context menu drives exactly these three calls."""
+    created = client.post('/api/scenes').get_json()
+    sid = created['id']
+    assert client.put(f'/api/scenes/{sid}',
+                      json={'label': 'cpu', 'image': None}).status_code == 200
+    assert client.put(f'/api/scenes/{sid}',
+                      json={'cols': 8, 'rows': 4}).status_code == 200
+    scene = client.get('/api/scenes').get_json()['scenes'][sid]
+    assert scene['label'] == 'cpu'
+    assert (scene['cols'], scene['rows']) == (8, 4)
+    assert client.delete(f'/api/scenes/{sid}').status_code == 200
+    assert sid not in client.get('/api/scenes').get_json()['scenes']
+    # The default scene is never deletable.
+    assert client.delete('/api/scenes/default').status_code == 400
+
+
 def test_widget_state_roundtrip(client):
     payload = {
         'scenes': {'only': {'label': 'home', 'name': 'Only', 'cols': 12, 'rows': 6, 'widgets': {}}},
