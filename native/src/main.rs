@@ -29,6 +29,7 @@
 mod feather;
 mod feather_table;
 mod host;
+mod toolmenu;
 mod hotkey;
 mod layout;
 mod sysinfo;
@@ -67,8 +68,10 @@ fn widget_border(hovered: bool) -> egui::Color32 {
     if hovered { alpha(ACCENT_CYAN, 64) } else { alpha(ACCENT_CYAN, 26) }
 }
 
+/// The dashboard is the only full-screen view; Settings, Marketplace
+/// and friends are toolmenus over it (toolmenu.rs), like the web shell.
 #[derive(PartialEq, Clone, Copy)]
-enum View { Dashboard, Marketplace, Settings }
+enum View { Dashboard }
 
 /// One fetched widget action value, keyed "ext_id\0action".
 struct WidgetValue {
@@ -133,10 +136,10 @@ struct App {
     status_line: String,
     status_until: Instant,
     drag: Option<Drag>,
+    edit_mode: bool,
     marketplace: Option<Vec<MarketItem>>,
     marketplace_error: Option<String>,
     marketplace_loading: bool,
-    mkt_scroll: f32,
     confirm_install: Option<MarketItem>,
     hotkey: hotkey::HotkeyListener,
     hotkey_combo: hotkey::Combo,
@@ -163,6 +166,23 @@ struct App {
     images: HashMap<String, Option<egui::TextureHandle>>,
     act_tx: Sender<ActCmd>,
     act_rx: Receiver<ActMsg>,
+    // Toolmenus (settings dropdown + panels over the dashboard).
+    toolmenu: Option<toolmenu::ToolMenu>,
+    tool_anchor: egui::Pos2,
+    tool_scroll: f32,
+    tool_query: String,
+    tool_input: String,
+    tool_pending: bool,
+    engine_info: Option<serde_json::Value>,
+    autostart_info: Option<serde_json::Value>,
+    window_mode: String,
+    providers: Option<Vec<(String, String)>>,
+    provider_items: Option<Vec<MarketItem>>,
+    provider_error: Option<String>,
+    confirm_provider_install: Option<(String, MarketItem)>,
+    confirm_ext: Option<(String, String)>,
+    label_editor: Option<(String, String)>,
+    restarting: bool,
 }
 
 struct Drag {
@@ -183,6 +203,7 @@ enum Cmd {
     Marketplace,
     Install(String),
     Fortune,
+    Tool(toolmenu::ToolCmd),
 }
 
 enum Msg {
@@ -195,6 +216,7 @@ enum Msg {
     Marketplace(Result<Vec<MarketItem>, String>),
     Installed(Result<String, String>),
     Fortune(Result<String, String>),
+    Tool(toolmenu::ToolMsg),
 }
 
 /// Extension-action worker: a second HostClient so a slow action (30 s
@@ -275,6 +297,7 @@ fn spawn_host_worker(host: String, port: u16) -> (Sender<Cmd>, Receiver<Msg>) {
                 Cmd::Fortune => Msg::Fortune(
                     client.action_value("fortune_cookie", "get_fortune")
                         .map(|v| v.as_str().unwrap_or_default().to_string())),
+                Cmd::Tool(cmd) => Msg::Tool(cmd.execute(&mut client)),
             };
             if msg_tx.send(msg).is_err() { break; }
         }
@@ -323,9 +346,8 @@ impl App {
             last_snapshot: Instant::now() - Duration::from_secs(60),
             last_local_edit: Instant::now() - Duration::from_secs(60),
             status_line: String::new(), status_until: Instant::now(),
-            drag: None, marketplace: None, marketplace_error: None,
-            marketplace_loading: false, mkt_scroll: 0.0,
-            confirm_install: None,
+            drag: None, edit_mode: false, marketplace: None, marketplace_error: None,
+            marketplace_loading: false, confirm_install: None,
             hotkey: hotkey::spawn(hotkey_combo.clone()),
             hotkey_combo, hotkey_status: "registering".into(),
             simulate_drag, simulate_drag_done: false,
@@ -337,6 +359,14 @@ impl App {
             form_values: HashMap::new(), chart_hist: HashMap::new(),
             images: HashMap::new(),
             act_tx: channel().0, act_rx: channel().1,
+            toolmenu: None, tool_anchor: egui::pos2(1560.0, 40.0),
+            tool_scroll: 0.0, tool_query: String::new(),
+            tool_input: String::new(), tool_pending: false,
+            engine_info: None, autostart_info: None,
+            window_mode: "windowed".into(), providers: None,
+            provider_items: None, provider_error: None,
+            confirm_provider_install: None, confirm_ext: None,
+            label_editor: None, restarting: false,
         };
         // Offline first paint: local state file (host widget_state shape)
         // or the reference layout. The host snapshot replaces it on connect.
@@ -397,9 +427,19 @@ impl App {
     }
 
     fn switch_scene(&mut self, id: &str) {
-        if id == self.active_scene || !self.scenes.iter().any(|s| s.id == id) {
+        if !self.scenes.iter().any(|s| s.id == id) {
             return;
         }
+        // Clicking the active scene still returns to the dashboard and
+        // closes any toolmenu: Settings opened from a non-default scene
+        // used to trap the user there (only another scene responded).
+        self.close_toolmenu();
+        if id == self.active_scene {
+            self.view = View::Dashboard;
+            return;
+        }
+        self.edit_mode = false;
+        self.drag = None;
         self.active_scene = id.to_string();
         self.view = View::Dashboard;
         self.last_local_edit = Instant::now();
@@ -469,7 +509,14 @@ impl App {
                     if first || idle {
                         if !snap.scenes.is_empty() {
                             self.scenes = snap.scenes;
-                            self.active_scene = snap.active;
+                            // Adopt the host active scene only on first
+                            // connect (or if ours vanished): a 5 s poll
+                            // must never yank the user to another scene.
+                            if first
+                                || !self.scenes.iter()
+                                    .any(|s| s.id == self.active_scene) {
+                                self.active_scene = snap.active;
+                            }
                         }
                     }
                     if first {
@@ -479,7 +526,8 @@ impl App {
                         if self.ext("fortune_cookie").is_some() {
                             let _ = self.cmd_tx.send(Cmd::Fortune);
                         }
-                        if self.view == View::Marketplace
+                        if self.toolmenu
+                            == Some(toolmenu::ToolMenu::Marketplace)
                             && self.marketplace.is_none() {
                             self.request_marketplace();
                         }
@@ -543,6 +591,7 @@ impl App {
                 }
                 Msg::SceneDeleted(_, Err(e)) =>
                     self.toast(format!("scene not deleted: {e}")),
+                Msg::Tool(msg) => self.handle_tool_msg(msg),
             }
         }
         self.pump_actions(ctx);
@@ -581,6 +630,7 @@ impl App {
                         Ok(v) => {
                             let value = v.get("value").cloned().unwrap_or(v);
                             if show_result {
+                                self.tool_scroll = 0.0;
                                 self.result_panel = Some((
                                     label.clone(),
                                     format_action_value(&value), false));
@@ -595,6 +645,7 @@ impl App {
                         }
                         Err(e) => {
                             if show_result {
+                                self.tool_scroll = 0.0;
                                 self.result_panel =
                                     Some((label.clone(), e, true));
                             } else if let Some(key) = &input_key {
@@ -895,8 +946,11 @@ fn list_rows(v: Option<&serde_json::Value>) -> Vec<(String, String)> {
         serde_json::Value::String(s) => (String::new(), s.clone()),
         serde_json::Value::Object(obj) => (
             obj.get("label").or_else(|| obj.get("key"))
+                .or_else(|| obj.get("title"))
+                .or_else(|| obj.get("name"))
                 .map(scalar_text).unwrap_or_default(),
-            obj.get("value").map(scalar_text).unwrap_or_default()),
+            obj.get("value").or_else(|| obj.get("body"))
+                .map(scalar_text).unwrap_or_default()),
         other => (String::new(), scalar_text(other)),
     }).collect()
 }
@@ -1215,11 +1269,13 @@ impl eframe::App for App {
 
         // Screenshot mode for visual QA / measurement.
         if let Some(path) = &self.screenshot_path {
-            let values_pending = self.values.values().any(|v| v.inflight);
+            let values_pending = self.values.values().any(|v| v.inflight)
+                || self.tool_pending;
             if (self.frames >= 30 && self.host_checked && !values_pending
                     && !self.simulate_drag_done
                     && self.simulate_drag.is_none()
-                    && (self.view != View::Marketplace
+                    && (self.toolmenu
+                            != Some(toolmenu::ToolMenu::Marketplace)
                         || self.marketplace.is_some()
                         || !self.connected))
                 || (self.frames >= 60 && self.host_checked
@@ -1266,28 +1322,26 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 self.paint_background(ui.painter(), full);
-                self.topbar(ui, full);
                 let main = egui::Rect::from_min_max(
                     egui::pos2(full.min.x, full.min.y + 40.0), full.max);
-                // Empty-area right-click (04-init.js contextmenu): cards
-                // register later, on top, and override with their menu.
-                let bg = ui.interact(main, egui::Id::new("bg-ctx"),
-                                     egui::Sense::click());
-                if bg.secondary_clicked() {
-                    if let Some(pos) = bg.interact_pointer_pos() {
-                        self.ctx_menu = Some(CtxMenu {
-                            pos, kind: MenuKind::Empty });
-                    }
-                }
+                // Z-order (web CSS): cards 11 / overlayable 5 under the
+                // topbar 10 in their own grid area; painting the topbar
+                // after the dashboard keeps it above any card that
+                // overlaps it. The dragged card (9999) paints last,
+                // inside dashboard(). Right-click is resolved in
+                // dashboard() in one place: the old split (background
+                // secondary_clicked on release overwriting the card
+                // menu opened on press) showed the empty menu on cards.
                 match self.view {
                     View::Dashboard => self.dashboard(ui, main),
-                    View::Marketplace => self.marketplace(ui, main),
-                    View::Settings => self.settings(ui, main),
                 }
+                self.topbar(ui, full);
                 self.paint_scanlines(ui.painter(), full);
             });
 
+        if self.edit_mode { self.edit_mode_bar(ctx); }
         if self.palette { self.palette_window(ctx); }
+        self.toolmenu_window(ctx);
         self.status_pill(ctx);
         self.confirm_install_window(ctx);
         self.context_menu(ctx);
@@ -1373,8 +1427,7 @@ impl App {
             let r = egui::Rect::from_min_size(
                 egui::pos2(scene_x + i as f32 * 36.0, bar.min.y + 4.0),
                 egui::vec2(32.0, 32.0));
-            let active = *id == self.active_scene
-                && self.view == View::Dashboard;
+            let active = *id == self.active_scene;
             // Uploaded image wins over the feather label (renderSceneBar).
             let texture = image.as_deref()
                 .and_then(|path| self.host_image(path));
@@ -1401,28 +1454,53 @@ impl App {
         }
 
         // Right info: hud dot, clock, install/package/reload/settings/minimize.
+        // Every tool opens its toolmenu over the dashboard (web shell:
+        // install choice, package dialog, settings dropdown); reload is
+        // Restart server, minimize really minimizes.
         let mut x = bar.max.x - 16.0;
-        let btn = |ui: &mut egui::Ui, x: &mut f32, icon: Icon, id: &str| -> bool {
-            *x -= 28.0;
+        let mut btn = |ui: &mut egui::Ui, icon: Icon, id: &str,
+                       active: bool| -> (bool, egui::Pos2) {
+            x -= 28.0;
             let r = egui::Rect::from_min_size(
-                egui::pos2(*x, bar.min.y + 6.0), egui::vec2(28.0, 28.0));
-            let clicked = icon_button(ui, r, icon, id, false, IconStyle::Topbar).clicked();
-            *x -= 12.0;
-            clicked
+                egui::pos2(x, bar.min.y + 6.0), egui::vec2(28.0, 28.0));
+            let clicked = icon_button(ui, r, icon, id, active,
+                                      IconStyle::Topbar).clicked();
+            x -= 12.0;
+            (clicked, egui::pos2(r.max.x, r.max.y))
         };
-        if btn(ui, &mut x, Icon::Minus, "btn-min") {}
-        if btn(ui, &mut x, Icon::Gear, "btn-settings") { self.view = View::Settings; }
-        if btn(ui, &mut x, Icon::Refresh, "btn-reload") {
-            self.poll();
-            self.last_snapshot = Instant::now() - Duration::from_secs(60);
+        let settings_open = matches!(self.toolmenu,
+            Some(toolmenu::ToolMenu::Settings)
+            | Some(toolmenu::ToolMenu::Window)
+            | Some(toolmenu::ToolMenu::Engine)
+            | Some(toolmenu::ToolMenu::Autostart));
+        if btn(ui, Icon::Minus, "btn-min", false).0 {
+            ui.ctx().send_viewport_cmd(
+                egui::ViewportCommand::Minimized(true));
         }
-        if btn(ui, &mut x, Icon::Package, "btn-package") {
-            self.view = View::Marketplace;
-            if self.marketplace.is_none() { self.request_marketplace(); }
+        let (clicked, anchor) = btn(ui, Icon::Gear, "btn-settings",
+                                    settings_open);
+        if clicked {
+            if settings_open {
+                self.close_toolmenu();
+            } else {
+                self.open_toolmenu(toolmenu::ToolMenu::Settings, anchor);
+            }
         }
-        if btn(ui, &mut x, Icon::Plus, "btn-install") {
-            self.view = View::Marketplace;
-            if self.marketplace.is_none() { self.request_marketplace(); }
+        if btn(ui, Icon::Refresh, "btn-reload", self.restarting).0 {
+            self.restart_host();
+        }
+        let (clicked, anchor) = btn(ui, Icon::Package, "btn-package",
+            self.toolmenu == Some(toolmenu::ToolMenu::Package));
+        if clicked {
+            self.tool_input.clear();
+            self.open_toolmenu(toolmenu::ToolMenu::Package, anchor);
+        }
+        let (clicked, anchor) = btn(ui, Icon::Plus, "btn-install",
+            matches!(self.toolmenu, Some(toolmenu::ToolMenu::Install)
+                | Some(toolmenu::ToolMenu::Marketplace)
+                | Some(toolmenu::ToolMenu::Providers)));
+        if clicked {
+            self.open_toolmenu(toolmenu::ToolMenu::Install, anchor);
         }
 
         let clock = self.clock();
@@ -1467,8 +1545,22 @@ impl App {
     /// the target cells light up, drop moves/swaps and persists.
     fn dashboard(&mut self, ui: &mut egui::Ui, main: egui::Rect) {
         let Some(scene) = self.active().cloned() else { return };
-        let widgets: Vec<(String, WidgetPos)> = scene.widgets.iter()
+        // Z-order: overlayable 5, normal 11, overlayable in edit 50,
+        // dragged 9999 (widget-control.css). Stable within a layer.
+        let mut widgets: Vec<(String, WidgetPos)> = scene.widgets.iter()
             .filter(|(_, w)| !w.hidden).cloned().collect();
+        let edit_mode = self.edit_mode;
+        let drag_id = self.drag.as_ref().map(|d| d.ext_id.clone());
+        let z_of = |id: &str| -> i32 {
+            if drag_id.as_deref() == Some(id) {
+                9999
+            } else if self.ext(id).map(|e| e.overlayable).unwrap_or(false) {
+                if edit_mode { 50 } else { 5 }
+            } else {
+                11
+            }
+        };
+        widgets.sort_by_key(|(id, _)| z_of(id));
 
         if widgets.is_empty() {
             let p = ui.painter().clone();
@@ -1488,6 +1580,19 @@ impl App {
                 main.center() + egui::vec2(0.0, 28.0), egui::vec2(220.0, 28.0));
             if widget_button(ui, btn, "Place cards", "seed-scene") {
                 self.seed_scene();
+            }
+            let secondary = ui.input(|i| {
+                if i.pointer.button_pressed(egui::PointerButton::Secondary) {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            });
+            if let Some(pos) = secondary {
+                if main.contains(pos) {
+                    self.ctx_menu = Some(CtxMenu {
+                        pos, kind: MenuKind::Empty });
+                }
             }
             return;
         }
@@ -1514,29 +1619,17 @@ impl App {
                 egui::Rect::from_min_size(d.pointer - d.grab, rect.size())
             } else { rect };
 
-            // Card right-click menu. Read the pointer directly, not via
-            // an interact: buttons/inputs inside the card sit on top and
-            // would swallow the secondary click, while the web menu
-            // opens from anywhere on the widget (contextmenu bubbles).
-            let secondary = ui.input(|i| {
-                if i.pointer.button_pressed(egui::PointerButton::Secondary) {
-                    i.pointer.interact_pos()
-                } else {
-                    None
-                }
-            });
-            if let Some(pos) = secondary {
-                if rect.contains(pos) {
-                    self.ctx_menu = Some(CtxMenu {
-                        pos, kind: MenuKind::Card(ext_id.clone()) });
-                }
+            // Drag exists only in edit mode (web: Edit widget in the
+            // card menu); outside it the card is inert to dragging and
+            // its contents keep every click. In edit mode the whole
+            // card is the handle and contents are inert, registered
+            // after painting so it wins the hit test.
+            self.card_by_id(ui, ext_id, draw_rect);
+            if !edit_mode {
+                continue;
             }
-            // Header drag handle (registered before card contents so
-            // buttons/inputs inside the card keep priority).
-            let header = egui::Rect::from_min_size(
-                rect.min, egui::vec2(rect.width(), 26.0));
-            let resp = ui.interact(header, egui::Id::new(format!("drag-{ext_id}")),
-                                   egui::Sense::drag());
+            let resp = ui.interact(draw_rect,
+                egui::Id::new(format!("drag-{ext_id}")), egui::Sense::drag());
             if resp.drag_started() {
                 if let Some(pointer) = resp.interact_pointer_pos() {
                     self.drag = Some(Drag {
@@ -1561,11 +1654,36 @@ impl App {
             if resp.hovered() || dragging_this {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
-            self.card_by_id(ui, ext_id, draw_rect);
             if dragging_this {
                 ui.painter().rect_stroke(draw_rect, 4.0,
                     egui::Stroke::new(1.5_f32, alpha(ACCENT_CYAN, 200)),
                     egui::StrokeKind::Inside);
+            }
+        }
+
+        // Right-click, resolved once on press against the topmost card
+        // in z-order; empty dashboard area gets the empty menu.
+        let secondary = ui.input(|i| {
+            if i.pointer.button_pressed(egui::PointerButton::Secondary) {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = secondary {
+            if main.contains(pos) {
+                let hit = widgets.iter().rev().find(|(_, wpos)| {
+                    self.cell(main, wpos.col, wpos.row, wpos.w, wpos.h)
+                        .contains(pos)
+                }).map(|(id, _)| id.clone());
+                self.tool_scroll = 0.0;
+                self.ctx_menu = Some(CtxMenu {
+                    pos,
+                    kind: match hit {
+                        Some(id) => MenuKind::Card(id),
+                        None => MenuKind::Empty,
+                    },
+                });
             }
         }
 
@@ -1735,14 +1853,24 @@ impl App {
         }
         let ext = ext.unwrap();
 
-        if ext.widgets.is_empty() {
+        // Custom-JS cards declare a placeholder text widget with no
+        // action (spotify_downloader, meshy_downloader): there is no
+        // value to fetch, so show description + status + menu actions
+        // instead of a permanent "--".
+        let custom_only = is_custom_only(&ext.widgets);
+        if ext.widgets.is_empty() || custom_only {
             // No declarative widgets: description + meta + menu actions.
             let mut y = self.paint_description(&clip, inner, inner.min.y, &ext);
             y += 2.0;
+            let status = if custom_only || ext.has_custom_ui {
+                "custom interface (web shell)".to_string()
+            } else {
+                "running".to_string()
+            };
             for (label, value) in [
                 ("category", ext.category.clone()),
                 ("author", ext.author.clone()),
-                ("status", "running".to_string()),
+                ("status", status),
             ] {
                 if value.is_empty() || y > inner.max.y - 30.0 {
                     continue;
@@ -1821,6 +1949,22 @@ impl App {
                 }
             }
             y += 8.0;
+        }
+        // Menu actions belong on the card too (notes/ideas declare
+        // widgets AND menu_items; the web card shows both).
+        for mi in &ext.menu_items {
+            if y > inner.max.y - 26.0 {
+                break;
+            }
+            let btn = egui::Rect::from_min_size(
+                egui::pos2(inner.min.x, y),
+                egui::vec2(inner.width(), 24.0));
+            if widget_button(ui, btn, &mi.label,
+                             &format!("gen-menu-{ext_id}-{}", mi.action)) {
+                self.run_action(ext_id, &mi.action, None,
+                                &mi.label, true, None);
+            }
+            y += 30.0;
         }
     }
 
@@ -1969,7 +2113,7 @@ impl App {
                     Some(v) => ("warn".to_string(), scalar_text(v)),
                     None => ("warn".to_string(),
                              if loading { "Loading...".into() }
-                             else { "--".into() }),
+                             else { "(no data)".into() }),
                 };
                 let color = match status.as_str() {
                     "ok" => ACCENT_GREEN,
@@ -1988,6 +2132,12 @@ impl App {
             "list" => {
                 let rows = list_rows(value.as_ref());
                 if rows.is_empty() {
+                    if value.is_some() && error.is_none() {
+                        p.text(egui::pos2(inner.min.x, y),
+                               egui::Align2::LEFT_TOP, "(no items yet)",
+                               mono(12.0), TEXT_SECONDARY);
+                        return y + 20.0;
+                    }
                     return self.paint_value_placeholder(
                         p, inner, y, loading, error.as_deref());
                 }
@@ -2052,7 +2202,11 @@ impl App {
                         Some(n) => format!("{n:.1}%"),
                         None => scalar_text(v),
                     },
-                    None => "--".to_string(),
+                    None => if loading {
+                        "loading\u{2026}".to_string()
+                    } else {
+                        "N/A".to_string()
+                    },
                 };
                 p.text(chart.center(), egui::Align2::CENTER_CENTER,
                        &text, mono(20.0), ACCENT_CYAN);
@@ -2143,6 +2297,13 @@ impl App {
                                    mono(20.0), ACCENT_CYAN);
                             return y + 26.0;
                         }
+                        if obj.is_empty() {
+                            p.text(egui::pos2(inner.min.x, y),
+                                   egui::Align2::LEFT_TOP,
+                                   "(no data yet)",
+                                   mono(12.0), TEXT_SECONDARY);
+                            return y + 20.0;
+                        }
                         let rows: Vec<(String, String)> = obj.iter()
                             .take(12)
                             .map(|(k, v)| (k.clone(), scalar_text(v)))
@@ -2171,7 +2332,16 @@ impl App {
                     }
                     Some(serde_json::Value::Array(_)) => {
                         // A list value in a text widget: rows, not JSON.
+                        // An empty list (no notes/projects yet) is a
+                        // state to say, not a blank card.
                         let rows = list_rows(value.as_ref());
+                        if rows.is_empty() {
+                            p.text(egui::pos2(inner.min.x, y),
+                                   egui::Align2::LEFT_TOP,
+                                   "(no items yet)",
+                                   mono(12.0), TEXT_SECONDARY);
+                            return y + 20.0;
+                        }
                         let mut yy = y;
                         for (label, val) in rows.iter().take(8) {
                             if yy > inner.max.y - 16.0 {
@@ -2192,6 +2362,13 @@ impl App {
                     }
                     Some(v) => {
                         let text = scalar_text(v);
+                        if text.is_empty() {
+                            p.text(egui::pos2(inner.min.x, y),
+                                   egui::Align2::LEFT_TOP,
+                                   "(no data yet)",
+                                   mono(12.0), TEXT_SECONDARY);
+                            return y + 20.0;
+                        }
                         if text.len() <= 24 && !text.contains('\n') {
                             // .widget-text .widget-value: 22px cyan mono
                             p.text(egui::pos2(inner.min.x, y),
@@ -2230,8 +2407,8 @@ impl App {
         } else {
             p.text(egui::pos2(inner.min.x, y),
                    egui::Align2::LEFT_TOP,
-                   if loading { "--" } else { "(no data)" },
-                   mono(16.0), TEXT_SECONDARY);
+                   if loading { "loading\u{2026}" } else { "(no data)" },
+                   mono(13.0), TEXT_SECONDARY);
             y + 22.0
         }
     }
@@ -2919,9 +3096,52 @@ impl App {
     }
 
     fn open_marketplace(&mut self) {
-        self.view = View::Marketplace;
-        if self.marketplace.is_none() {
-            self.request_marketplace();
+        let anchor = self.tool_anchor;
+        self.open_toolmenu(toolmenu::ToolMenu::Marketplace, anchor);
+    }
+
+    fn open_settings(&mut self) {
+        let anchor = self.tool_anchor;
+        self.open_toolmenu(toolmenu::ToolMenu::Settings, anchor);
+    }
+
+    /// Web .mode-indicator (z 500): EDIT bar with Exit, Escape exits.
+    fn edit_mode_bar(&mut self, ctx: &egui::Context) {
+        if self.ctx_menu.is_none() && self.toolmenu.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.edit_mode = false;
+            self.drag = None;
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let bar = egui::Rect::from_min_size(screen.min,
+            egui::vec2(screen.width(), 36.0));
+        let mut exit = false;
+        egui::Area::new(egui::Id::new("edit-mode-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar.min)
+            .show(ctx, |ui| {
+                let p = ui.painter().clone();
+                p.rect_filled(bar, 0.0, alpha(ACCENT_CYAN, 31));
+                p.line_segment(
+                    [egui::pos2(bar.min.x, bar.max.y - 0.5),
+                     egui::pos2(bar.max.x, bar.max.y - 0.5)],
+                    egui::Stroke::new(1.0_f32, ACCENT_CYAN));
+                let label = "EDIT \u{2014} Drag to move, right-click a widget for size";
+                p.text(bar.center() + egui::vec2(-40.0, 0.0),
+                       egui::Align2::CENTER_CENTER, label,
+                       mono(11.0), ACCENT_CYAN);
+                let btn = egui::Rect::from_center_size(
+                    bar.center() + egui::vec2(230.0, 0.0),
+                    egui::vec2(76.0, 24.0));
+                if widget_button(ui, btn, "Exit", "edit-exit") {
+                    exit = true;
+                }
+                ui.allocate_rect(bar, egui::Sense::hover());
+            });
+        if exit {
+            self.edit_mode = false;
+            self.drag = None;
         }
     }
 
@@ -2971,6 +3191,9 @@ impl App {
                     .and_then(|sc| sc.pos_of(ext_id))
                     .map(|p| (p.w, p.h)).unwrap_or((2, 2));
                 item(&mut rows, "edit",
+                     if self.edit_mode { "Exit edit mode".into() }
+                     else { "Edit widget".into() }, false, "edit-mode");
+                item(&mut rows, "edit",
                      format!("Edit width ({w})"), false, "resize-w");
                 item(&mut rows, "edit",
                      format!("Edit height ({h})"), false, "resize-h");
@@ -3014,11 +3237,13 @@ impl App {
         }
 
         let width = 230.0f32;
-        let height: f32 = rows.iter().map(|(_, _, _, action)| {
+        let content_h: f32 = rows.iter().map(|(_, _, _, action)| {
             if action == "#header" { 34.0 }
             else if action.is_empty() { 9.0 }
             else { 32.0 }
         }).sum::<f32>() + 8.0;
+        // Long menu_items lists scroll instead of running off screen.
+        let height = content_h.min(ctx.screen_rect().height() - 16.0);
         let screen = ctx.screen_rect();
         let origin = egui::pos2(
             pos.x.min(screen.max.x - width - 4.0).max(screen.min.x + 4.0),
@@ -3043,7 +3268,7 @@ impl App {
             .order(egui::Order::Foreground)
             .fixed_pos(origin)
             .show(ctx, |ui| {
-                let p = ui.painter().clone();
+                let p = ui.painter().with_clip_rect(rect.expand(10.0));
                 for i in 1..=3 {
                     p.rect_filled(rect.expand(i as f32 * 3.0), 4.0,
                                   alpha(egui::Color32::BLACK, 60));
@@ -3052,7 +3277,9 @@ impl App {
                 p.rect_stroke(rect, 4.0,
                               egui::Stroke::new(1.0_f32, BORDER_COLOR),
                               egui::StrokeKind::Inside);
-                let mut y = rect.min.y + 4.0;
+                let offset = toolmenu::scroll_offset(
+                    ui, rect, content_h, &mut self.tool_scroll, "ctx");
+                let mut y = rect.min.y + 4.0 - offset;
                 for (icon, label, danger, action) in &rows {
                     if action == "#header" {
                         let (name, version) = label.split_once('\0')
@@ -3131,13 +3358,22 @@ impl App {
                 self.refresh_extension(ext_id);
             }
             (MenuKind::Card(ext_id), "hide") => self.hide_card(ext_id),
+            (MenuKind::Card(_), "edit-mode") => {
+                self.edit_mode = !self.edit_mode;
+                if !self.edit_mode {
+                    self.drag = None;
+                }
+            }
             (MenuKind::Card(ext_id), "resize-w") =>
                 self.resize_card(ext_id, true),
             (MenuKind::Card(ext_id), "resize-h") =>
                 self.resize_card(ext_id, false),
-            (_, "show-hidden") => self.hidden_panel = true,
+            (_, "show-hidden") => {
+                self.tool_scroll = 0.0;
+                self.hidden_panel = true;
+            }
             (_, "marketplace") => self.open_marketplace(),
-            (_, "settings") => self.view = View::Settings,
+            (_, "settings") => self.open_settings(),
             (_, "new-scene") => self.add_scene(),
             (_, "refresh-all") => self.refresh_all(),
             (MenuKind::Card(ext_id), a) if a.starts_with("menu:") => {
@@ -3186,7 +3422,7 @@ impl App {
             .unwrap_or_default();
         let mut close = false;
         let mut picked: Option<String> = None;
-        egui::Window::new("icon-picker").title_bar(false).resizable(false)
+        egui::Window::new("icon-picker").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(520.0, 470.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3292,7 +3528,7 @@ impl App {
             else { return };
         let mut close = false;
         let mut save = false;
-        egui::Window::new("size-editor").title_bar(false).resizable(false)
+        egui::Window::new("size-editor").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(360.0, 250.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3366,7 +3602,7 @@ impl App {
             .map(|sc| sc.name.clone()).unwrap_or_else(|| scene_id.clone());
         let mut close = false;
         let mut go = false;
-        egui::Window::new("confirm-delete-scene").title_bar(false)
+        egui::Window::new("confirm-delete-scene").title_bar(false).order(egui::Order::Foreground)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(420.0, 170.0))
@@ -3413,7 +3649,7 @@ impl App {
         let hidden = self.hidden_cards();
         let mut close = false;
         let mut show: Option<String> = None;
-        egui::Window::new("hidden-panel").title_bar(false).resizable(false)
+        egui::Window::new("hidden-panel").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(460.0, 420.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3430,22 +3666,32 @@ impl App {
                            egui::Align2::LEFT_TOP, "No hidden widgets",
                            mono(12.0), TEXT_SECONDARY);
                 }
-                for (i, ext_id) in hidden.iter().take(9).enumerate() {
-                    let y = origin.y + 36.0 + i as f32 * 38.0;
+                let list = egui::Rect::from_min_max(
+                    origin + egui::vec2(0.0, 32.0),
+                    origin + egui::vec2(428.0, 374.0));
+                let offset = toolmenu::scroll_offset(
+                    ui, list, hidden.len() as f32 * 38.0,
+                    &mut self.tool_scroll, "hidden");
+                let clip = ui.painter().with_clip_rect(list);
+                for (i, ext_id) in hidden.iter().enumerate() {
+                    let y = origin.y + 36.0 + i as f32 * 38.0 - offset;
+                    if y + 34.0 < list.min.y || y > list.max.y {
+                        continue;
+                    }
                     let (name, version, icon) = match self.ext(ext_id) {
                         Some(e) => (e.name.clone(), e.version.clone(),
                                     ext_icon_name(e)),
                         None => (ext_id.clone(), String::new(),
                                  "box".to_string()),
                     };
-                    feather::draw(&p, &icon,
+                    feather::draw(&clip, &icon,
                                   egui::pos2(origin.x + 12.0, y + 12.0),
                                   18.0, ACCENT_CYAN);
-                    p.text(egui::pos2(origin.x + 32.0, y),
+                    clip.text(egui::pos2(origin.x + 32.0, y),
                            egui::Align2::LEFT_TOP, &name,
                            sans(12.5), TEXT_PRIMARY);
                     if !version.is_empty() {
-                        p.text(egui::pos2(origin.x + 32.0, y + 16.0),
+                        clip.text(egui::pos2(origin.x + 32.0, y + 16.0),
                                egui::Align2::LEFT_TOP,
                                format!("v{version}"), mono(10.0),
                                TEXT_SECONDARY);
@@ -3461,7 +3707,7 @@ impl App {
                 if hidden.len() > 9 {
                     p.text(origin + egui::vec2(0.0, 382.0),
                            egui::Align2::LEFT_TOP,
-                           format!("+{} more", hidden.len() - 9),
+                           format!("{} hidden \u{00b7} scroll", hidden.len()),
                            mono(10.0), TEXT_SECONDARY);
                 }
                 let close_btn = egui::Rect::from_min_size(
@@ -3487,7 +3733,7 @@ impl App {
         let Some((title, body, is_error)) = self.result_panel.clone()
             else { return };
         let mut close = false;
-        egui::Window::new("result-panel").title_bar(false).resizable(false)
+        egui::Window::new("result-panel").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(520.0, 380.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3513,15 +3759,21 @@ impl App {
                     }
                     lines.push(line);
                 }
-                for (i, line) in lines.iter().take(18).enumerate() {
-                    p.text(origin + egui::vec2(0.0, 30.0 + i as f32 * 16.0),
-                           egui::Align2::LEFT_TOP, line, mono(11.0), color);
-                }
-                if lines.len() > 18 {
-                    p.text(origin + egui::vec2(0.0, 30.0 + 18.0 * 16.0),
-                           egui::Align2::LEFT_TOP,
-                           format!("+{} more lines", lines.len() - 18),
-                           mono(10.0), TEXT_SECONDARY);
+                let list = egui::Rect::from_min_max(
+                    origin + egui::vec2(0.0, 28.0),
+                    origin + egui::vec2(488.0, 324.0));
+                let offset = toolmenu::scroll_offset(
+                    ui, list, lines.len() as f32 * 16.0,
+                    &mut self.tool_scroll, "result");
+                let clip = ui.painter().with_clip_rect(list);
+                for (i, line) in lines.iter().enumerate() {
+                    let y = origin.y + 30.0 + i as f32 * 16.0 - offset;
+                    if y + 16.0 < list.min.y || y > list.max.y {
+                        continue;
+                    }
+                    clip.text(egui::pos2(origin.x, y),
+                              egui::Align2::LEFT_TOP, line,
+                              mono(11.0), color);
                 }
                 let close_btn = egui::Rect::from_min_size(
                     origin + egui::vec2(488.0 - 96.0, 332.0),
@@ -3535,118 +3787,17 @@ impl App {
         }
     }
 
-    fn marketplace(&mut self, ui: &mut egui::Ui, main: egui::Rect) {
-        let p = ui.painter().clone();
-        draw_spaced(&p, main.min + egui::vec2(24.0, 18.0), "MARKETPLACE",
-                    mono(16.0), TEXT_PRIMARY, 2.0);
-        let subtitle = if self.connected {
-            format!("Real registry via host {}:{} \u{00b7} {} installed",
-                    self.host_addr, self.host_port, self.extensions.len())
-        } else {
-            "Host offline: the registry is served by the CoreFrame host."
-                .to_string()
-        };
-        p.text(main.min + egui::vec2(24.0, 44.0), egui::Align2::LEFT_TOP,
-               subtitle, sans(12.0), TEXT_SECONDARY);
-        let refresh = egui::Rect::from_min_size(
-            egui::pos2(main.max.x - 124.0, main.min.y + 16.0),
-            egui::vec2(100.0, 26.0));
-        if widget_button(ui, refresh, "Refresh", "mkt-refresh") {
-            self.request_marketplace();
-        }
-
-        if self.marketplace_loading {
-            p.text(main.center(), egui::Align2::CENTER_CENTER,
-                   "loading registry\u{2026}", sans(13.0), TEXT_SECONDARY);
-            return;
-        }
-        if let Some(err) = &self.marketplace_error {
-            p.text(main.min + egui::vec2(24.0, 84.0),
-                   egui::Align2::LEFT_TOP, err, sans(12.0), ACCENT_YELLOW);
-            return;
-        }
-        let Some(items) = self.marketplace.clone() else {
-            p.text(main.min + egui::vec2(24.0, 84.0),
-                   egui::Align2::LEFT_TOP,
-                   "Press Refresh to load the registry.",
-                   sans(12.0), TEXT_SECONDARY);
-            return;
-        };
-
-        // Wheel scroll over the grid.
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if ui.rect_contains_pointer(main) {
-            self.mkt_scroll = (self.mkt_scroll - scroll).max(0.0);
-        }
-        let gx = main.min.x + 24.0;
-        let gw = main.width() - 48.0;
-        let cw = (gw - 24.0) / 3.0;
-        let rows = (items.len() + 2) / 3;
-        let max_scroll = (rows as f32 * 132.0 - (main.height() - 100.0)).max(0.0);
-        self.mkt_scroll = self.mkt_scroll.min(max_scroll);
-
-        for (i, item) in items.iter().enumerate() {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(gx + (i % 3) as f32 * (cw + 12.0),
-                           main.min.y + 84.0 + (i / 3) as f32 * 132.0
-                               - self.mkt_scroll),
-                egui::vec2(cw, 120.0));
-            if rect.max.y < main.min.y + 76.0 || rect.min.y > main.max.y {
-                continue;
-            }
-            let hovered = self.hover(ui, rect, &format!("mkt-{}", item.id));
-            paint_card(&p, rect, hovered);
-            p.text(rect.min + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP,
-                   &item.name, sans(13.0), TEXT_PRIMARY);
-            // Description wrapped by hand to the card width.
-            let mut line = String::new();
-            let mut y = rect.min.y + 34.0;
-            for word in item.description.split_whitespace() {
-                if line.len() + word.len() > 52 && !line.is_empty() {
-                    p.text(egui::pos2(rect.min.x + 12.0, y),
-                           egui::Align2::LEFT_TOP, &line,
-                           sans(11.0), TEXT_SECONDARY);
-                    y += 15.0;
-                    line = String::new();
-                    if y > rect.min.y + 64.0 { break; }
-                }
-                if !line.is_empty() { line.push(' '); }
-                line.push_str(word);
-            }
-            if !line.is_empty() && y <= rect.min.y + 64.0 {
-                p.text(egui::pos2(rect.min.x + 12.0, y),
-                       egui::Align2::LEFT_TOP, &line,
-                       sans(11.0), TEXT_SECONDARY);
-            }
-            p.text(rect.min + egui::vec2(12.0, rect.height() - 30.0),
-                   egui::Align2::LEFT_TOP,
-                   format!("v{} \u{00b7} {} \u{00b7} {}",
-                           item.version, item.author, item.category),
-                   mono(11.0), ACCENT_CYAN);
-            let installed = self.ext(&item.id);
-            let btn = egui::Rect::from_min_size(
-                egui::pos2(rect.max.x - 108.0, rect.max.y - 38.0),
-                egui::vec2(96.0, 26.0));
-            if let Some(ext) = installed {
-                p.text(btn.center(), egui::Align2::CENTER_CENTER,
-                       format!("installed v{}", ext.version),
-                       mono(10.0), ACCENT_GREEN);
-            } else if !item.platform_compatible {
-                p.text(btn.center(), egui::Align2::CENTER_CENTER,
-                       "other platform", mono(10.0), TEXT_SECONDARY);
-            } else if widget_button(ui, btn, "Install",
-                                    &format!("mkt-install-{}", item.id)) {
-                self.confirm_install = Some(item.clone());
-            }
-        }
-    }
-
     /// Install confirmation: nothing is installed without this click.
     fn confirm_install_window(&mut self, ctx: &egui::Context) {
-        let Some(item) = self.confirm_install.clone() else { return };
+        let (item, provider_url) = match (&self.confirm_install,
+                                          &self.confirm_provider_install) {
+            (Some(item), _) => (item.clone(), None),
+            (None, Some((url, item))) => (item.clone(), Some(url.clone())),
+            (None, None) => return,
+        };
         let mut close = false;
         let mut install = false;
-        egui::Window::new("confirm-install").title_bar(false).resizable(false)
+        egui::Window::new("confirm-install").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(460.0, 190.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3680,11 +3831,23 @@ impl App {
                 }
             });
         if install {
-            let _ = self.cmd_tx.send(Cmd::Install(item.id.clone()));
+            match &provider_url {
+                Some(url) => {
+                    let _ = self.cmd_tx.send(Cmd::Tool(
+                        toolmenu::ToolCmd::ProviderInstall(
+                            url.clone(), item.id.clone())));
+                }
+                None => {
+                    let _ = self.cmd_tx.send(Cmd::Install(item.id.clone()));
+                }
+            }
             self.toast(format!("installing {} via host\u{2026}", item.name));
             close = true;
         }
-        if close { self.confirm_install = None; }
+        if close {
+            self.confirm_install = None;
+            self.confirm_provider_install = None;
+        }
     }
 
     /// Bottom-left connection/status pill (the one new chrome element;
@@ -3720,68 +3883,8 @@ impl App {
                     font, TEXT_SECONDARY, 0.5);
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui, main: egui::Rect) {
-        let p = ui.painter().clone();
-        draw_spaced(&p, main.min + egui::vec2(24.0, 18.0), "SETTINGS",
-                    mono(16.0), TEXT_PRIMARY, 2.0);
-        let rect = egui::Rect::from_min_size(main.min + egui::vec2(24.0, 60.0),
-                                             egui::vec2(560.0, 150.0));
-        paint_card(&p, rect, false);
-        card_header(&p, rect, "ENGINE");
-        let rows = [
-            ("Native shell (Rust) — this prototype", ACCENT_GREEN, true),
-            ("WebView2 / WebKitGTK — legacy web cards", TEXT_SECONDARY, false),
-            ("Servo cfview — archived source, not bundled", TEXT_SECONDARY, false),
-        ];
-        for (i, (label, color, active)) in rows.iter().enumerate() {
-            let y = rect.min.y + 36.0 + i as f32 * 24.0;
-            if *active {
-                p.circle_filled(egui::pos2(rect.min.x + 18.0, y + 6.0), 4.0,
-                                ACCENT_GREEN);
-            } else {
-                p.circle_stroke(egui::pos2(rect.min.x + 18.0, y + 6.0), 4.0,
-                                egui::Stroke::new(1.0_f32, TEXT_SECONDARY));
-            }
-            p.text(egui::pos2(rect.min.x + 30.0, y), egui::Align2::LEFT_TOP,
-                   *label, sans(12.0), *color);
-        }
-        p.text(rect.min + egui::vec2(12.0, 116.0), egui::Align2::LEFT_TOP,
-               "Web cards load only on demand; the dashboard never starts a web engine.",
-               sans(11.0), TEXT_SECONDARY);
-        let rect2 = egui::Rect::from_min_size(main.min + egui::vec2(24.0, 226.0),
-                                              egui::vec2(560.0, 70.0));
-        paint_card(&p, rect2, false);
-        card_header(&p, rect2, "HOTKEY");
-        p.text(rect2.min + egui::vec2(12.0, 34.0), egui::Align2::LEFT_TOP,
-               "Command palette (global)", sans(12.0), TEXT_PRIMARY);
-        p.text(egui::pos2(rect2.max.x - 12.0, rect2.min.y + 34.0),
-               egui::Align2::RIGHT_TOP,
-               format!("{} \u{00b7} {}", self.hotkey_combo.label(),
-                       self.hotkey_status),
-               mono(11.0), ACCENT_CYAN);
-        let rect3 = egui::Rect::from_min_size(main.min + egui::vec2(24.0, 312.0),
-                                              egui::vec2(560.0, 96.0));
-        paint_card(&p, rect3, false);
-        card_header(&p, rect3, "HOST");
-        let host_line = if self.connected {
-            format!("connected {}:{} \u{00b7} CoreFrame v{} \u{00b7} {} extensions",
-                    self.host_addr, self.host_port, self.host_version,
-                    self.extensions.len())
-        } else {
-            format!("offline \u{00b7} no host at {}:{} (retrying every 5 s)",
-                    self.host_addr, self.host_port)
-        };
-        p.text(rect3.min + egui::vec2(12.0, 34.0), egui::Align2::LEFT_TOP,
-               host_line, sans(12.0),
-               if self.connected { ACCENT_GREEN } else { ACCENT_YELLOW });
-        p.text(rect3.min + egui::vec2(12.0, 58.0), egui::Align2::LEFT_TOP,
-               format!("offline layout file: {}",
-                       layout::state_path().display()),
-               mono(10.0), TEXT_SECONDARY);
-    }
-
     fn palette_window(&mut self, ctx: &egui::Context) {
-        egui::Window::new("palette").title_bar(false).resizable(false)
+        egui::Window::new("palette").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
             .fixed_size(egui::vec2(560.0, 320.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
@@ -3826,20 +3929,60 @@ impl App {
                                 self.switch_scene(&id);
                             }
                         } else if a == "Open Marketplace" {
-                            self.view = View::Marketplace;
-                            if self.marketplace.is_none() {
-                                self.request_marketplace();
-                            }
+                            self.open_marketplace();
                         } else if a == "Open Settings" {
-                            self.view = View::Settings;
+                            self.open_settings();
                         } else if a == "Reload host data" {
-                            self.last_snapshot =
-                                Instant::now() - Duration::from_secs(60);
+                            self.refresh_all();
                         }
                     }
                 }
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { self.palette = false; }
+    }
+}
+
+
+/// Custom-JS placeholder card: every widget is a value widget with no
+/// action to fetch (the real UI is the extension's JS in the web shell).
+fn is_custom_only(widgets: &[WidgetDef]) -> bool {
+    !widgets.is_empty() && widgets.iter().all(|w| w.action.is_empty()
+        && w.config_action.is_empty()
+        && !matches!(w.kind.as_str(),
+                     "button" | "input" | "form" | "dropdown"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn widget(kind: &str, action: &str) -> WidgetDef {
+        WidgetDef {
+            kind: kind.to_string(), action: action.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_placeholder_widgets_have_nothing_to_fetch() {
+        assert!(is_custom_only(&[widget("text", "")]));
+        assert!(!is_custom_only(&[widget("text", "get_notes")]));
+        assert!(!is_custom_only(&[widget("button", "")]));
+        assert!(!is_custom_only(&[]));
+    }
+
+    #[test]
+    fn list_rows_read_notes_and_projects() {
+        let notes = serde_json::json!([
+            {"id": 1, "title": "Shopping", "body": "milk"},
+            {"id": 2, "name": "Project A"},
+            "plain",
+        ]);
+        let rows = list_rows(Some(&notes));
+        assert_eq!(rows[0], ("Shopping".into(), "milk".into()));
+        assert_eq!(rows[1].0, "Project A");
+        assert_eq!(rows[2], (String::new(), "plain".into()));
+        assert!(list_rows(Some(&serde_json::json!([]))).is_empty());
     }
 }
 
@@ -3855,6 +3998,8 @@ fn main() -> eframe::Result {
             \n                    env CF_NATIVE_HOTKEY; e.g. ctrl+k)\
             \n  --palette         open with the command palette shown\
             \n  --view <name>     dashboard|marketplace|settings|palette\
+            \n  --toolmenu <name> settings|window|engine|autostart|scenes|\
+            \n                    extensions|install|marketplace|providers|package\
             \n  --scene <id>      start on this scene (local view; host active\
             \n                    scene is adopted on connect)\
             \n  --screenshot <p>  save a PNG after connecting, then exit\
@@ -3864,6 +4009,7 @@ fn main() -> eframe::Result {
     }
     let screenshot = opt("--screenshot");
     let view_arg = opt("--view");
+    let toolmenu_arg = opt("--toolmenu");
     let host_addr = opt("--host")
         .or_else(|| std::env::var("CF_NATIVE_HOST").ok())
         .unwrap_or_else(|| "127.0.0.1".into());
@@ -3906,13 +4052,36 @@ fn main() -> eframe::Result {
     eframe::run_native("CoreFrame", options, Box::new(move |_cc| {
         let mut app = App::new(screenshot, host_addr, host_port, combo,
                                simulate_drag);
+        let anchor = egui::pos2(1560.0, 40.0);
         match view_arg.as_deref() {
-            Some("marketplace") => {
-                app.view = View::Marketplace;
-                app.request_marketplace();
-            }
-            Some("settings") => app.view = View::Settings,
+            Some("marketplace") => app.open_toolmenu(
+                toolmenu::ToolMenu::Marketplace, anchor),
+            Some("settings") => app.open_toolmenu(
+                toolmenu::ToolMenu::Settings, anchor),
             Some("palette") => app.palette = true,
+            _ => {}
+        }
+        match toolmenu_arg.as_deref() {
+            Some("settings") => app.open_toolmenu(
+                toolmenu::ToolMenu::Settings, anchor),
+            Some("window") => app.open_toolmenu(
+                toolmenu::ToolMenu::Window, anchor),
+            Some("engine") => app.open_toolmenu(
+                toolmenu::ToolMenu::Engine, anchor),
+            Some("autostart") => app.open_toolmenu(
+                toolmenu::ToolMenu::Autostart, anchor),
+            Some("scenes") => app.open_toolmenu(
+                toolmenu::ToolMenu::Scenes, anchor),
+            Some("extensions") => app.open_toolmenu(
+                toolmenu::ToolMenu::Extensions, anchor),
+            Some("install") => app.open_toolmenu(
+                toolmenu::ToolMenu::Install, anchor),
+            Some("marketplace") => app.open_toolmenu(
+                toolmenu::ToolMenu::Marketplace, anchor),
+            Some("providers") => app.open_toolmenu(
+                toolmenu::ToolMenu::Providers, anchor),
+            Some("package") => app.open_toolmenu(
+                toolmenu::ToolMenu::Package, anchor),
             _ => {}
         }
         if open_palette { app.palette = true; }
