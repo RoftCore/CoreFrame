@@ -63,19 +63,26 @@ def register_window_routes(app, socketio):
 
     @app.route('/api/engine', methods=['GET', 'POST'])
     def api_engine():
-        """GET: selected/active engine and servo availability. POST: select one."""
+        """GET: saved/active engine and native availability. POST: select one."""
         from coreframe import app as _host
         if request.method == 'POST':
             data = request.get_json(silent=True) or {}
             engine = data.get('engine')
-            if engine not in ('webview2', 'servo'):
+            if engine not in ('webview2', 'servo', 'native'):
                 return jsonify({'error': 'Invalid engine'}), 400
             cb = getattr(_host, '_engine_set_callback', None)
             if not cb:
                 return jsonify({'error': 'Engine switch not available'}), 503
-            cb(engine)
+            try:
+                cb(engine)
+            except Exception as exc:
+                return jsonify({'error': str(exc)}), 400
         get_cb = getattr(_host, '_engine_get_callback', None)
-        info = get_cb() if get_cb else {'engine': 'webview2', 'servo': {'available': False}}
+        info = get_cb() if get_cb else {
+            'engine': 'webview2', 'mode': 'webview2', 'active': 'webview2',
+            'active_mode': 'webview2', 'servo': {'available': False},
+            'native': {'available': False}, 'restart_required': False,
+        }
         return jsonify(info)
 
     @app.route('/api/window/keepalive', methods=['POST', 'DELETE'])

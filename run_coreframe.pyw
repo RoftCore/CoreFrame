@@ -929,7 +929,7 @@ if not IS_WIN:
         _trace(f'gi.overrides patch skipped: {_e}')
 
 def _engine_snapshot():
-    """What /api/engine reports: saved engine, active engine, servo install."""
+    """What /api/engine reports: saved selection, active UI, web engine and native availability."""
     from coreframe.host import servo as _servo
     try:
         cfg = load_config()
@@ -941,6 +941,15 @@ def _engine_snapshot():
         saved = 'webview2'
     else:
         saved = _boot.default_engine()
+    native_available = False
+    try:
+        from coreframe.host import native_shell as _native
+        native_available = bool(_native.find_native())
+    except Exception:
+        pass
+    saved_shell = 'native' if cfg.get('shell') == 'native' else 'web'
+    saved_mode = 'native' if saved_shell == 'native' else saved
+    active_mode = 'native' if NATIVE_SHELL else ACTIVE_ENGINE
     info = _servo.servo_info()
     try:
         from coreframe.host import servo_view as _servo_view
@@ -951,12 +960,32 @@ def _engine_snapshot():
     info['engine'] = saved
     info['active'] = ACTIVE_ENGINE
     info['shell'] = SERVO_SHELL_ACTIVE
-    info['restart_required'] = saved != ACTIVE_ENGINE
+    info['mode'] = saved_mode
+    info['active_mode'] = active_mode
+    info['shell_saved'] = saved_shell
+    info['native'] = {'available': native_available}
+    info['restart_required'] = (saved_mode != active_mode
+                                and not (saved_mode == 'native' and not native_available))
     return info
 
 
 def _engine_save(engine):
     cfg = load_config()
+    if engine == 'native':
+        try:
+            from coreframe.host import native_shell as _native
+            available = bool(_native.find_native())
+        except Exception:
+            available = False
+        if not available:
+            raise RuntimeError('cf-native binary not found')
+        cfg['shell'] = 'native'
+        save_config(cfg)
+        _trace('shell selected: native (restart required)')
+        return 'native'
+    if engine not in ('webview2', 'servo'):
+        raise ValueError('Invalid engine')
+    cfg.pop('shell', None)
     cfg['engine'] = 'servo' if engine == 'servo' else 'webview2'
     save_config(cfg)
     _trace(f'engine selected: {cfg["engine"]} (restart required)')
