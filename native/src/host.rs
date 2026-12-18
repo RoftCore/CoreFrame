@@ -11,7 +11,12 @@
 //!   GET  /api/marketplace/list                        coreframe/routes/marketplace.py
 //!   POST /api/marketplace/install/<id>                coreframe/routes/marketplace.py
 //!   GET  /api/settings/hotkey                         coreframe/routes/api/status.py
-//!   GET  /api/extension/<id>/<action>                 coreframe/routes/api/actions.py
+//!   GET|POST /api/extension/<id>/<action>             coreframe/routes/api/actions.py
+//!   PUT  /api/scenes/<id> {label|name|image|cols|rows}  (icon picker, size)
+//!   DELETE /api/scenes/<id>                           (not default / last one)
+//!   GET  /api/scenes/image/<file>                     (scene button image)
+//!   POST /api/extensions/<id>/wake                    (menu actions, menu.js)
+//!   POST /api/extensions/<id>/unload                  (hide in every scene)
 //! Every /api/* call except health/token needs header X-CoreFrame-Token
 //! (auth.py check_token), fetched from /api/token like the web shell and
 //! the host hotkey do. Plain HTTP/1.1 over TcpStream: the host is local,
@@ -26,6 +31,61 @@ use crate::layout::{Scene, WidgetPos};
 
 pub const DEFAULT_PORT: u16 = 8420;
 
+/// One declarative sub-widget from extension.json `widgets[]`
+/// (docs/EXTENSIONS.md "Widgets - Types"): the native shell renders these
+/// itself instead of running the extension's JS card.
+#[derive(Clone, Debug, Default)]
+pub struct WidgetDef {
+    pub id: String,
+    /// text|badge|list|chart|terminal|button|input|progress|form|dropdown
+    pub kind: String,
+    pub label: String,
+    pub action: String,
+    pub click_action: Option<String>,
+    pub placeholder: String,
+    pub button_label: String,
+    pub input_name: String,
+    pub input_type: String,
+    pub poll_interval_ms: Option<u64>,
+    pub items: Vec<DropdownItem>,
+    pub fields: Vec<FormField>,
+    pub config_action: String,
+    pub save_action: String,
+    /// Dropdown trigger icon / position (top-right default; the native
+    /// card paints the trigger in-flow, position kept for parity data).
+    pub icon: String,
+    #[allow(dead_code)]
+    pub position: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DropdownItem {
+    pub label: String,
+    pub action: String,
+    pub method: String,
+    pub data: Value,
+    pub separator: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FormField {
+    pub id: String,
+    pub label: String,
+    /// text|select|checkbox
+    pub kind: String,
+    pub default: Value,
+    pub options: Vec<(String, Value)>,
+}
+
+/// extension.json `menu_items[]`: label + backend action (menu.js runs a
+/// JS hook when one is registered, else GETs the action and shows the
+/// result; natively there are no hooks, so the action always runs).
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub label: String,
+    pub action: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Extension {
     pub id: String,
@@ -33,6 +93,14 @@ pub struct Extension {
     pub version: String,
     pub author: String,
     pub category: String,
+    /// Feather name (kebab or camelCase), image path, or empty.
+    pub icon: String,
+    pub description: String,
+    pub widgets: Vec<WidgetDef>,
+    pub menu_items: Vec<MenuItem>,
+    /// Manifest polling cadence; 0 = fetch once, no polling.
+    pub refresh_interval_ms: u64,
+    pub realtime: bool,
     pub pending: bool,
     pub disabled: bool,
     pub load_error: Option<String>,
@@ -75,6 +143,17 @@ impl HostClient {
     /// One HTTP request. Returns (status, parsed JSON body).
     fn request(&mut self, method: &str, path: &str, body: Option<&Value>,
                auth: bool) -> Result<(u16, Value), String> {
+        let (status, raw) = self.request_bytes(method, path, body, auth)?;
+        let text = String::from_utf8_lossy(&raw);
+        let value = serde_json::from_str(&text)
+            .unwrap_or_else(|_| json!({ "raw": text.into_owned() }));
+        Ok((status, value))
+    }
+
+    /// One HTTP request returning the raw body (scene button images).
+    fn request_bytes(&mut self, method: &str, path: &str,
+                     body: Option<&Value>, auth: bool)
+                     -> Result<(u16, Vec<u8>), String> {
         if auth && self.token.is_none() {
             let (_, v) = self.request("GET", "/api/token", None, false)?;
             self.token = v.get("token").and_then(|t| t.as_str())
@@ -105,15 +184,13 @@ impl HostClient {
         stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        let (status, text) = parse_http(&raw)?;
+        let (status, bytes) = parse_http_bytes(&raw)?;
         if status == 403 && auth {
             // Token rotated (host restarted): refetch once.
             self.token = None;
-            return self.request(method, path, body, auth);
+            return self.request_bytes(method, path, body, auth);
         }
-        let value = serde_json::from_str(&text)
-            .unwrap_or_else(|_| json!({ "raw": text }));
-        Ok((status, value))
+        Ok((status, bytes))
     }
 
     fn get(&mut self, path: &str) -> Result<Value, String> {
@@ -150,6 +227,53 @@ impl HostClient {
         let (status, v) = self.request("POST", "/api/scenes", Some(&json!({})), true)?;
         if status >= 400 { return Err(error_of(&v, status)); }
         Ok(v.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string())
+    }
+
+    /// PUT /api/scenes/<id> with a partial update ({label,image} from the
+    /// icon picker, {cols,rows} from the size editor, {name}).
+    pub fn update_scene(&mut self, id: &str, fields: &Value)
+                        -> Result<(), String> {
+        let path = format!("/api/scenes/{}", url_escape(id));
+        let (status, v) = self.request("PUT", &path, Some(fields), true)?;
+        if status >= 400 { return Err(error_of(&v, status)); }
+        Ok(())
+    }
+
+    /// DELETE /api/scenes/<id>. The host refuses the default scene and
+    /// the last remaining one (400), which the UI also hides.
+    pub fn delete_scene(&mut self, id: &str) -> Result<(), String> {
+        let path = format!("/api/scenes/{}", url_escape(id));
+        let (status, v) = self.request("DELETE", &path, None, true)?;
+        if status >= 400 { return Err(error_of(&v, status)); }
+        Ok(())
+    }
+
+    /// Scene button image bytes (GET /api/scenes/image/<file>, token
+    /// required like every /api route; the web shell's <img> rides the
+    /// same-origin session instead).
+    pub fn fetch_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        if !path.starts_with("/api/") {
+            return Err(format!("refusing non-API image path {path}"));
+        }
+        let (status, bytes) = self.request_bytes("GET", path, None, true)?;
+        if status >= 400 {
+            return Err(format!("image {path}: HTTP {status}"));
+        }
+        Ok(bytes)
+    }
+
+    /// POST /api/extensions/<id>/wake: thaw a scene-frozen extension
+    /// before running one of its menu actions (menu.js does the same).
+    pub fn wake(&mut self, ext_id: &str) {
+        let path = format!("/api/extensions/{}/wake", url_escape(ext_id));
+        let _ = self.request("POST", &path, Some(&json!({})), true);
+    }
+
+    /// POST /api/extensions/<id>/unload: hideWidget kills the process
+    /// when the card is hidden in every scene (02-layout.js).
+    pub fn unload(&mut self, ext_id: &str) {
+        let path = format!("/api/extensions/{}/unload", url_escape(ext_id));
+        let _ = self.request("POST", &path, Some(&json!({})), true);
     }
 
     /// Persist one scene's widget layout (PUT /api/scenes/<id>/widgets).
@@ -192,10 +316,30 @@ impl HostClient {
     /// GET /api/extension/<id>/<action> -> the action's `value` if present.
     pub fn action_value(&mut self, ext_id: &str, action: &str)
                         -> Result<Value, String> {
+        let v = self.action(ext_id, action, None)?;
+        Ok(v.get("value").cloned().unwrap_or(v))
+    }
+
+    /// Run one extension action: GET with no body, POST with a JSON body
+    /// (actions.py calls method() vs method(data)). An {"error": ...}
+    /// payload is an Err even on HTTP 200 (suspended/consent answers).
+    pub fn action(&mut self, ext_id: &str, action: &str,
+                  body: Option<&Value>) -> Result<Value, String> {
         let path = format!("/api/extension/{}/{}",
                            url_escape(ext_id), url_escape(action));
-        let v = self.get(&path)?;
-        Ok(v.get("value").cloned().unwrap_or(v))
+        let (status, v) = match body {
+            Some(b) => self.request("POST", &path, Some(b), true)?,
+            None => self.request("GET", &path, None, true)?,
+        };
+        if status >= 400 {
+            return Err(error_of(&v, status));
+        }
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+            if !err.is_empty() {
+                return Err(err.to_string());
+            }
+        }
+        Ok(v)
     }
 }
 
@@ -215,11 +359,17 @@ fn url_escape(s: &str) -> String {
 
 /// Split an HTTP/1.1 response into (status, body), decoding chunked bodies
 /// (Werkzeug answers Content-Length here, but proxies/versions may chunk).
+#[cfg(test)]
 pub fn parse_http(raw: &[u8]) -> Result<(u16, String), String> {
-    let text = String::from_utf8_lossy(raw);
-    let split = text.find("\r\n\r\n").ok_or("malformed HTTP response")?;
-    let (head, body) = text.split_at(split);
-    let body = &body[4..];
+    let (status, bytes) = parse_http_bytes(raw)?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+pub fn parse_http_bytes(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let body = &raw[split + 4..];
     let status: u16 = head.lines().next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
@@ -231,20 +381,22 @@ pub fn parse_http(raw: &[u8]) -> Result<(u16, String), String> {
     if chunked {
         Ok((status, decode_chunked(body)))
     } else {
-        Ok((status, body.to_string()))
+        Ok((status, body.to_vec()))
     }
 }
 
-fn decode_chunked(body: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let Some(nl) = rest.find("\r\n") else { break };
-        let size = usize::from_str_radix(rest[..nl].trim(), 16).unwrap_or(0);
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else { break };
+        let size = std::str::from_utf8(&rest[..nl]).ok()
+            .and_then(|t| usize::from_str_radix(t.trim(), 16).ok())
+            .unwrap_or(0);
         if size == 0 { break; }
         let start = nl + 2;
         let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
+        out.extend_from_slice(&rest[start..end]);
         rest = &rest[(end + 2).min(rest.len())..];
     }
     out
@@ -284,6 +436,8 @@ pub fn parse_scenes(v: &Value) -> (Vec<Scene>, String) {
                     .unwrap_or(id).to_string(),
                 label: sc.get("label").and_then(|n| n.as_str())
                     .unwrap_or("home").to_string(),
+                image: sc.get("image").and_then(|n| n.as_str())
+                    .filter(|p| !p.is_empty()).map(|p| p.to_string()),
                 cols: sc.get("cols").and_then(|c| c.as_u64()).unwrap_or(12) as usize,
                 rows: sc.get("rows").and_then(|c| c.as_u64()).unwrap_or(6) as usize,
                 widgets,
@@ -298,6 +452,75 @@ pub fn parse_scenes(v: &Value) -> (Vec<Scene>, String) {
     (scenes, active)
 }
 
+fn str_of(v: &Value, key: &str) -> String {
+    v.get(key).and_then(|n| n.as_str()).unwrap_or("").to_string()
+}
+
+fn parse_widget(w: &Value) -> WidgetDef {
+    let items = w.get("items").and_then(|i| i.as_array())
+        .map(|list| list.iter().map(|it| DropdownItem {
+            label: str_of(it, "label"),
+            action: str_of(it, "action"),
+            method: it.get("method").and_then(|m| m.as_str())
+                .unwrap_or("GET").to_string(),
+            data: it.get("data").cloned().unwrap_or(Value::Null),
+            separator: str_of(it, "type") == "separator",
+        }).collect()).unwrap_or_default();
+    let fields = w.get("fields").and_then(|f| f.as_array())
+        .map(|list| list.iter().map(|f| FormField {
+            // Web reads f.id; tolerate f.name from hand-written manifests
+            // (empty ids would also collide as egui widget ids).
+            id: {
+                let id = str_of(f, "id");
+                if id.is_empty() { str_of(f, "name") } else { id }
+            },
+            label: f.get("label").and_then(|l| l.as_str())
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| {
+                    let id = str_of(f, "id");
+                    if id.is_empty() { str_of(f, "name") } else { id }
+                }),
+            kind: f.get("type").and_then(|t| t.as_str())
+                .unwrap_or("text").to_string(),
+            default: f.get("default").cloned().unwrap_or(Value::Null),
+            options: f.get("options").and_then(|o| o.as_array())
+                .map(|opts| opts.iter().map(|o| (
+                    o.get("label").and_then(|l| l.as_str())
+                        .map(|l| l.to_string())
+                        .unwrap_or_else(|| o.get("value")
+                            .map(|v| v.to_string()).unwrap_or_default()),
+                    // Options are {label, value} in the web shell;
+                    // tolerate bare strings too.
+                    o.get("value").cloned().unwrap_or_else(|| o.clone()),
+                )).collect()).unwrap_or_default(),
+        }).collect()).unwrap_or_default();
+    WidgetDef {
+        id: str_of(w, "id"),
+        kind: w.get("type").and_then(|t| t.as_str())
+            .unwrap_or("text").to_string(),
+        label: str_of(w, "label"),
+        action: str_of(w, "action"),
+        click_action: w.get("click_action").and_then(|c| c.as_str())
+            .filter(|c| !c.is_empty()).map(|c| c.to_string()),
+        placeholder: str_of(w, "placeholder"),
+        button_label: w.get("button_label").and_then(|b| b.as_str())
+            .unwrap_or("Submit").to_string(),
+        input_name: w.get("input_name").and_then(|b| b.as_str())
+            .unwrap_or("value").to_string(),
+        input_type: w.get("input_type").and_then(|b| b.as_str())
+            .unwrap_or("text").to_string(),
+        poll_interval_ms: w.get("poll_interval").and_then(|p| p.as_u64()),
+        items,
+        fields,
+        config_action: str_of(w, "config_action"),
+        save_action: str_of(w, "save_action"),
+        icon: w.get("icon").and_then(|i| i.as_str())
+            .unwrap_or("settings").to_string(),
+        position: w.get("position").and_then(|i| i.as_str())
+            .unwrap_or("top-right").to_string(),
+    }
+}
+
 pub fn parse_extensions(v: &Value) -> Vec<Extension> {
     let mut out = Vec::new();
     if let Some(obj) = v.as_object() {
@@ -306,12 +529,28 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                 id: id.clone(),
                 name: e.get("name").and_then(|n| n.as_str())
                     .unwrap_or(id).to_string(),
-                version: e.get("version").and_then(|n| n.as_str())
-                    .unwrap_or("").to_string(),
-                author: e.get("author").and_then(|n| n.as_str())
-                    .unwrap_or("").to_string(),
+                version: str_of(e, "version"),
+                author: str_of(e, "author"),
                 category: e.get("category").and_then(|n| n.as_str())
                     .unwrap_or("general").to_string(),
+                icon: str_of(e, "icon"),
+                description: str_of(e, "description"),
+                widgets: e.get("widgets").and_then(|w| w.as_array())
+                    .map(|list| list.iter().map(parse_widget).collect())
+                    .unwrap_or_default(),
+                menu_items: e.get("menu_items").and_then(|m| m.as_array())
+                    .map(|list| list.iter()
+                        .filter(|m| !str_of(m, "action").is_empty())
+                        .map(|m| MenuItem {
+                            label: m.get("label").and_then(|l| l.as_str())
+                                .map(|l| l.to_string())
+                                .unwrap_or_else(|| str_of(m, "action")),
+                            action: str_of(m, "action"),
+                        }).collect()).unwrap_or_default(),
+                refresh_interval_ms: e.get("refresh_interval")
+                    .and_then(|n| n.as_u64()).unwrap_or(5000),
+                realtime: e.get("realtime").and_then(|n| n.as_bool())
+                    .unwrap_or(false),
                 pending: e.get("pending").and_then(|n| n.as_bool()).unwrap_or(false),
                 disabled: e.get("disabled").and_then(|n| n.as_bool()).unwrap_or(false),
                 load_error: e.get("loadError").and_then(|n| n.as_str())
@@ -383,9 +622,20 @@ mod tests {
     fn parses_extensions_and_marketplace() {
         let ext = parse_extensions(&json!({
             "fortune_cookie":{"name":"Fortune Cookie","version":"1.1",
-                "author":"RoftCore","category":"fun","pending":true}}));
+                "author":"RoftCore","category":"fun","pending":true,
+                "icon":"circle","description":"Random fortunes",
+                "refresh_interval":0,
+                "widgets":[{"id":"fortune","type":"text","label":"",
+                             "action":"get_fortune"}],
+                "menu_items":[{"label":"New fortune",
+                                "action":"get_fortune"}]}}));
         assert_eq!(ext.len(), 1);
         assert!(ext[0].pending);
+        assert_eq!(ext[0].icon, "circle");
+        assert_eq!(ext[0].description, "Random fortunes");
+        assert_eq!(ext[0].refresh_interval_ms, 0);
+        assert_eq!(ext[0].widgets[0].action, "get_fortune");
+        assert_eq!(ext[0].menu_items[0].label, "New fortune");
         let mkt = parse_marketplace(&json!({"extensions":[
             {"id":"console","name":"Console","version":"3.1",
              "description":"PTY","platform_compatible":false},
@@ -403,5 +653,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
               5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
         assert_eq!((s, b.as_str()), (200, "hello world"));
+        // Binary bodies (scene images) survive chunked decoding intact.
+        let (s, b) = parse_http_bytes(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              4\r\n\x89PNG\r\n0\r\n\r\n").unwrap();
+        assert_eq!((s, b.as_slice()), (200, b"\x89PNG".as_slice()));
     }
 }

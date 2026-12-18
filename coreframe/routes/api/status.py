@@ -10,6 +10,9 @@ def _ext_payload(ext_id, cfg, perm_info, **extra):
         'id': ext_id,
         'name': cfg.get('name', ext_id),
         'icon': cfg.get('icon', ''),
+        # The native shell's generic card shows this; the web card does not
+        # read it, but the manifest field belongs in the one payload builder.
+        'description': cfg.get('description', ''),
         'category': cfg.get('category', 'general'),
         'menu_items': cfg.get('menu_items', []),
         'widgets': cfg.get('widgets', []),

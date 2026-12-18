@@ -27,6 +27,9 @@ pub struct Scene {
     pub id: String,
     pub name: String,
     pub label: String,
+    /// Scene button image path (/api/scenes/image/...) when the user
+    /// uploaded one; wins over the feather `label` like renderSceneBar.
+    pub image: Option<String>,
     pub cols: usize,
     pub rows: usize,
     /// (extension id, position), sorted by row then col.
@@ -48,6 +51,7 @@ fn wp(col: usize, row: usize, w: usize, h: usize) -> WidgetPos {
 pub fn default_scene() -> Scene {
     Scene {
         id: "default".into(), name: "Main".into(), label: "home".into(),
+        image: None,
         cols: 12, rows: 6,
         widgets: vec![
             ("console".into(), wp(0, 0, 5, 4)),
@@ -140,7 +144,8 @@ pub fn to_widget_state(scenes: &[Scene], active: &str) -> Value {
             }));
         }
         scene_map.insert(sc.id.clone(), json!({
-            "name": sc.name, "label": sc.label, "image": null,
+            "name": sc.name, "label": sc.label,
+            "image": sc.image,
             "cols": sc.cols, "rows": sc.rows, "widgets": Value::Object(widgets),
         }));
     }
@@ -188,6 +193,7 @@ mod tests {
         // Clamped inside the 12x6 grid (notes is 2x1).
         let mut lone = Scene {
             id: "t".into(), name: "T".into(), label: "home".into(),
+            image: None,
             cols: 12, rows: 6,
             widgets: vec![("notes".into(), wp(0, 0, 2, 1))],
         };
@@ -217,7 +223,9 @@ mod tests {
 
     #[test]
     fn widget_state_round_trip_is_host_shaped() {
-        let scenes = vec![default_scene()];
+        let mut scene = default_scene();
+        scene.image = Some("/api/scenes/image/scene_img_1.png".into());
+        let scenes = vec![scene];
         let v = to_widget_state(&scenes, "default");
         // 1-based on disk, like the real widget_state.json.
         assert_eq!(v["scenes"]["default"]["widgets"]["console"]["col"], 1);
@@ -226,5 +234,9 @@ mod tests {
         assert_eq!(active, "default");
         assert_eq!(back[0].widgets.len(), 11);
         assert_eq!(back[0].pos_of("network_monitor").unwrap(), wp(6, 5, 2, 1));
+        // The uploaded button image survives an offline save (it used to
+        // be rewritten as null).
+        assert_eq!(back[0].image.as_deref(),
+                   Some("/api/scenes/image/scene_img_1.png"));
     }
 }
