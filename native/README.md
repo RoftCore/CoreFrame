@@ -32,7 +32,7 @@ native\target\release\cf-native.exe --screenshot out.png --hotkey ctrl+k
 ```
 
 Useful flags: `--host`, `--port`, `--hotkey`, `--palette`, `--view`,
-`--scene`, `--screenshot`, `--simulate-drag`. The environment equivalents are
+`--toolmenu`, `--scene`, `--screenshot`, `--simulate-drag`. The environment equivalents are
 `CF_NATIVE_HOST`, `CF_NATIVE_PORT`, `CF_NATIVE_HOTKEY`; offline layouts go to
 `CF_NATIVE_STATE` (default `%APPDATA%` on Windows, XDG data dir on Linux) and
 never to the host's `widget_state.json`.
@@ -57,7 +57,7 @@ startup path never breaks. The host hotkey listener is skipped in native mode
 because `cf-native` registers its own hotkey.
 
 The native binary is compiled by the `native-shell` CI job and uploaded as an
-artifact; it is not bundled into `host.zip` until SentinelGD validates the Windows
+artifact; it is not bundled into `host.zip` until RoftCore validates the Windows
 build. From a source checkout the launcher finds it directly in
 `native/target/release`.
 
@@ -84,3 +84,40 @@ build. From a source checkout the launcher finds it directly in
   system/process sampling with and without the real marketplace extensions,
   the global hotkey, and human drags. The native shell stays opt-in until
   that pass is done.
+
+## Toolmenus (0.4.0)
+
+The topbar tools open toolmenus over the dashboard, like the web shell;
+there is no full-screen Settings/Marketplace view, so opening Settings
+never loses the active scene:
+
+- **Settings (gear)** dropdown: Scene settings, Extensions, Window
+  settings, Engine, Start on boot, Restart server, version footer.
+  Window/Engine/Autostart are submenus with Back; Engine and Autostart
+  read and write the real host APIs (`/api/engine`, `/api/autostart`).
+- **Scene settings** panel: every scene with Open/Label/Icon/Size/Del
+  and New scene. **Extensions** panel: search, count, permission level,
+  Enable/Disable, Revoke and Delete with confirmation.
+- **Install (+)** menu: From file (.zip path, multipart
+  `/api/install_extension`), Marketplace (search + install with
+  confirmation), External Providers (add/remove, provider marketplace).
+- **Package** panel: package any installed extension; the zip lands in
+  the user's Downloads folder.
+- **Reload** is Restart server (`POST /api/restart`) with reconnect,
+  like the web shell; **minimize** really minimizes the window.
+- Every list panel scrolls (wheel + draggable scrollbar): scenes,
+  extensions, marketplace, providers, package, hidden widgets, action
+  results and long context menus.
+- Custom-JS cards whose placeholder widget has no action (for example
+  Spotify/Meshy downloaders) show description, status and their menu
+  actions instead of a permanent `--`; empty list values say
+  `(no items yet)` instead of painting a blank card.
+- Z-order follows the web CSS: overlayable cards (z 5) under normal
+  cards (11), overlayable above in edit mode (50), the dragged card on
+  top (9999), topbar above cards, toolmenus/context menus above all.
+- Dragging exists only in edit mode (right-click a widget > Edit
+  widget; EDIT bar with Exit, Escape exits, scene switch exits).
+  Outside edit mode cards cannot be dragged by their header.
+- Right-click resolves once against the topmost card in z-order, so a
+  card always gets its own menu (the empty-area menu only on empty
+  dashboard).

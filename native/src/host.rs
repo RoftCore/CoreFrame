@@ -17,6 +17,16 @@
 //!   GET  /api/scenes/image/<file>                     (scene button image)
 //!   POST /api/extensions/<id>/wake                    (menu actions, menu.js)
 //!   POST /api/extensions/<id>/unload                  (hide in every scene)
+//!   POST /api/restart {}                              coreframe/app.py
+//!   GET|POST /api/engine, POST /api/window/mode       routes/api/window.py
+//!   GET|POST /api/autostart                           coreframe/auth.py
+//!   POST /api/extensions/<id>/enable|disable          routes/api/permissions.py
+//!   POST /api/extensions/<id>/permissions/revoke      routes/api/permissions.py
+//!   DELETE /api/extensions/<id>                       routes/install.py
+//!   GET|POST /api/providers, DELETE /api/providers/<i>  routes/marketplace.py
+//!   GET /api/providers/extensions?url=, POST /api/providers/install
+//!   POST /api/install_extension (multipart "extension") routes/install.py
+//!   GET /api/package_extension/<id>?author=           routes/install.py
 //! Every /api/* call except health/token needs header X-CoreFrame-Token
 //! (auth.py check_token), fetched from /api/token like the web shell and
 //! the host hotkey do. Plain HTTP/1.1 over TcpStream: the host is local,
@@ -104,8 +114,20 @@ pub struct Extension {
     pub pending: bool,
     pub disabled: bool,
     pub load_error: Option<String>,
+    /// Manifest declares `js_modules`: the extension ships its own JS
+    /// card, which the native shell cannot run (declarative only).
+    pub has_custom_ui: bool,
+    /// User granted the permission consent (levels 3+ need it).
+    pub consent_granted: bool,
+    /// Declared permission level 0-5; -1 when the host reports none.
+    pub permission_level: i64,
+    /// Level name (`basic`..`admin`, `unknown`); empty when absent.
+    pub permission_name: String,
     pub grid_w: usize,
     pub grid_h: usize,
+    /// Manifest `overlayable`: z-index 5 under normal cards (11),
+    /// 50 in edit mode (widget-control.css).
+    pub overlayable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +176,16 @@ impl HostClient {
     fn request_bytes(&mut self, method: &str, path: &str,
                      body: Option<&Value>, auth: bool)
                      -> Result<(u16, Vec<u8>), String> {
+        let payload = body.map(|b| b.to_string().into_bytes());
+        self.request_raw(method, path,
+            payload.as_deref().map(|p| (p, "application/json")), auth)
+    }
+
+    /// One HTTP request with a binary body and its own Content-Type
+    /// (multipart zip upload); JSON callers go through `request_bytes`.
+    fn request_raw(&mut self, method: &str, path: &str,
+                   body: Option<(&[u8], &str)>, auth: bool)
+                   -> Result<(u16, Vec<u8>), String> {
         if auth && self.token.is_none() {
             let (_, v) = self.request("GET", "/api/token", None, false)?;
             self.token = v.get("token").and_then(|t| t.as_str())
@@ -162,7 +194,7 @@ impl HostClient {
                 return Err("host did not return a token".into());
             }
         }
-        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let payload: &[u8] = body.map(|(p, _)| p).unwrap_or(&[]);
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
             self.host, self.port);
@@ -171,10 +203,10 @@ impl HostClient {
                 req += &format!("X-CoreFrame-Token: {t}\r\n");
             }
         }
-        if body.is_some() {
-            req += "Content-Type: application/json\r\n";
+        if let Some((_, content_type)) = body {
+            req += &format!("Content-Type: {content_type}\r\n");
         }
-        req += &format!("Content-Length: {}\r\n\r\n{}", payload.len(), payload);
+        req += &format!("Content-Length: {}\r\n\r\n", payload.len());
 
         let addr = format!("{}:{}", self.host, self.port);
         let mut stream = TcpStream::connect(&addr)
@@ -182,23 +214,33 @@ impl HostClient {
         stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        stream.write_all(payload).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         let (status, bytes) = parse_http_bytes(&raw)?;
         if status == 403 && auth {
             // Token rotated (host restarted): refetch once.
             self.token = None;
-            return self.request_bytes(method, path, body, auth);
+            return self.request_raw(method, path, body, auth);
         }
         Ok((status, bytes))
     }
 
     fn get(&mut self, path: &str) -> Result<Value, String> {
         let (status, v) = self.request("GET", path, None, true)?;
-        if status >= 400 {
-            return Err(error_of(&v, status));
-        }
-        Ok(v)
+        checked(status, v)
+    }
+
+    /// JSON call whose HTTP >= 400 and `{"error": ...}` payloads (even
+    /// on 200) are Err, same rule as `action()`.
+    fn call(&mut self, method: &str, path: &str, body: Option<&Value>)
+            -> Result<Value, String> {
+        let (status, v) = self.request(method, path, body, true)?;
+        checked(status, v)
+    }
+
+    fn post(&mut self, path: &str, body: &Value) -> Result<Value, String> {
+        self.call("POST", path, Some(body))
     }
 
     /// Health + scenes + extensions + hotkey setting, in one snapshot.
@@ -331,15 +373,139 @@ impl HostClient {
             Some(b) => self.request("POST", &path, Some(b), true)?,
             None => self.request("GET", &path, None, true)?,
         };
+        checked(status, v)
+    }
+
+    /// POST /api/restart {}: fire-and-forget on the host (202 at once,
+    /// extensions reload on a daemon thread; pitfall 14 in AGENTS.md).
+    pub fn restart(&mut self) -> Result<Value, String> {
+        self.post("/api/restart", &json!({}))
+    }
+
+    /// GET /api/engine: {mode, active_mode, shell_saved, native, ...}.
+    pub fn engine_info(&mut self) -> Result<Value, String> {
+        self.get("/api/engine")
+    }
+
+    /// POST /api/engine {engine}: webview2|servo|native.
+    pub fn set_engine(&mut self, engine: &str) -> Result<Value, String> {
+        self.post("/api/engine", &json!({ "engine": engine }))
+    }
+
+    /// GET /api/autostart: current start-with-Windows mode.
+    pub fn autostart(&mut self) -> Result<Value, String> {
+        self.get("/api/autostart")
+    }
+
+    /// POST /api/autostart {mode}.
+    pub fn set_autostart(&mut self, mode: &str) -> Result<Value, String> {
+        self.post("/api/autostart", &json!({ "mode": mode }))
+    }
+
+    /// POST /api/window/mode {mode}: windowed|frameless|fullscreen.
+    pub fn set_window_mode(&mut self, mode: &str) -> Result<Value, String> {
+        self.post("/api/window/mode", &json!({ "mode": mode }))
+    }
+
+    /// POST /api/extensions/<id>/enable {}.
+    pub fn ext_enable(&mut self, id: &str) -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/enable", url_escape(id));
+        self.post(&path, &json!({}))
+    }
+
+    /// POST /api/extensions/<id>/disable {}.
+    pub fn ext_disable(&mut self, id: &str) -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/disable", url_escape(id));
+        self.post(&path, &json!({}))
+    }
+
+    /// POST /api/extensions/<id>/permissions/revoke {}: drop the stored
+    /// consent so the extension asks again on next start.
+    pub fn ext_revoke(&mut self, id: &str) -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/permissions/revoke",
+                           url_escape(id));
+        self.post(&path, &json!({}))
+    }
+
+    /// DELETE /api/extensions/<id>: uninstall from disk.
+    pub fn ext_delete(&mut self, id: &str) -> Result<Value, String> {
+        let path = format!("/api/extensions/{}", url_escape(id));
+        self.call("DELETE", &path, None)
+    }
+
+    /// GET /api/providers: configured marketplace provider URLs.
+    pub fn providers(&mut self) -> Result<Value, String> {
+        self.get("/api/providers")
+    }
+
+    /// POST /api/providers {url}.
+    pub fn provider_add(&mut self, url: &str) -> Result<Value, String> {
+        self.post("/api/providers", &json!({ "url": url }))
+    }
+
+    /// DELETE /api/providers/<idx> (index into the providers list).
+    pub fn provider_remove(&mut self, idx: usize) -> Result<Value, String> {
+        self.call("DELETE", &format!("/api/providers/{idx}"), None)
+    }
+
+    /// GET /api/providers/extensions?url=<escaped>: one provider's catalog.
+    pub fn provider_extensions(&mut self, url: &str)
+                               -> Result<Value, String> {
+        let path = format!("/api/providers/extensions?url={}",
+                           query_escape(url));
+        self.get(&path)
+    }
+
+    /// POST /api/providers/install {provider_url, ext_id}.
+    pub fn provider_install(&mut self, provider_url: &str, ext_id: &str)
+                            -> Result<Value, String> {
+        self.post("/api/providers/install",
+                  &json!({ "provider_url": provider_url, "ext_id": ext_id }))
+    }
+
+    /// POST /api/install_extension: upload a local extension .zip as
+    /// multipart/form-data, field "extension", filename = basename.
+    pub fn install_file(&mut self, path: &str) -> Result<Value, String> {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("read {path}: {e}"))?;
+        let filename = std::path::Path::new(path).file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "extension.zip".to_string());
+        let boundary = multipart_boundary();
+        let body = multipart_body(&boundary, &filename, &data);
+        let content_type =
+            format!("multipart/form-data; boundary={boundary}");
+        let (status, raw) = self.request_raw(
+            "POST", "/api/install_extension",
+            Some((&body, &content_type)), true)?;
+        let text = String::from_utf8_lossy(&raw);
+        let v = serde_json::from_str(&text)
+            .unwrap_or_else(|_| json!({ "raw": text.into_owned() }));
+        checked(status, v)
+    }
+
+    /// GET /api/package_extension/<id>?author=<escaped>: the packaged
+    /// extension .zip bytes for sharing/publishing.
+    pub fn package_extension(&mut self, id: &str, author: &str)
+                             -> Result<Vec<u8>, String> {
+        let path = format!("/api/package_extension/{}?author={}",
+                           url_escape(id), query_escape(author));
+        let (status, bytes) = self.request_bytes("GET", &path, None, true)?;
         if status >= 400 {
-            return Err(error_of(&v, status));
+            return Err(error_from_bytes(&bytes, status));
         }
-        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-            if !err.is_empty() {
-                return Err(err.to_string());
+        // A 200 carrying {"error": ...} instead of a zip is still an Err.
+        if bytes.first() == Some(&b'{') {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    if !err.is_empty() {
+                        return Err(err.to_string());
+                    }
+                }
             }
         }
-        Ok(v)
+        Ok(bytes)
     }
 }
 
@@ -349,12 +515,63 @@ fn error_of(v: &Value, status: u16) -> String {
         .unwrap_or_else(|| format!("host answered HTTP {status}"))
 }
 
+/// HTTP >= 400 or a non-empty `{"error": ...}` payload is an Err.
+fn checked(status: u16, v: Value) -> Result<Value, String> {
+    if status >= 400 {
+        return Err(error_of(&v, status));
+    }
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        if !err.is_empty() {
+            return Err(err.to_string());
+        }
+    }
+    Ok(v)
+}
+
+/// Error message from a raw (non-JSON-expecting) response body.
+fn error_from_bytes(bytes: &[u8], status: u16) -> String {
+    serde_json::from_slice::<Value>(bytes)
+        .map(|v| error_of(&v, status))
+        .unwrap_or_else(|_| format!("host answered HTTP {status}"))
+}
+
+/// Unique-enough multipart boundary (pid + clock); never appears in a zip
+/// header, and the payload is length-prefixed by Content-Length anyway.
+fn multipart_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!("----CoreFrameNative{}-{nanos}", std::process::id())
+}
+
+/// multipart/form-data body with one file field "extension"; the
+/// filename is stripped of quotes/CR/LF so it cannot break the header.
+fn multipart_body(boundary: &str, filename: &str, data: &[u8]) -> Vec<u8> {
+    let safe: String = filename.chars()
+        .map(|c| if matches!(c, '"' | '\\' | '\r' | '\n') { '_' } else { c })
+        .collect();
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; \
+         name=\"extension\"; filename=\"{safe}\"\r\n\
+         Content-Type: application/zip\r\n\r\n").into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
 fn url_escape(s: &str) -> String {
     s.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
             (b as char).to_string(),
         _ => format!("%{b:02X}"),
     }).collect()
+}
+
+/// Escape one query-string value: `url_escape` already percent-encodes
+/// every non-unreserved byte, so `/ ? & = +` and spaces in a provider
+/// URL or author name cannot split or corrupt the query.
+fn query_escape(s: &str) -> String {
+    url_escape(s)
 }
 
 /// Split an HTTP/1.1 response into (status, body), decoding chunked bodies
@@ -555,10 +772,25 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                 disabled: e.get("disabled").and_then(|n| n.as_bool()).unwrap_or(false),
                 load_error: e.get("loadError").and_then(|n| n.as_str())
                     .map(|s| s.to_string()),
+                has_custom_ui: match e.get("js_modules") {
+                    Some(Value::Array(modules)) => !modules.is_empty(),
+                    Some(Value::String(module)) => !module.is_empty(),
+                    _ => false,
+                },
+                consent_granted: e.get("consent_granted")
+                    .and_then(|n| n.as_bool()).unwrap_or(false),
+                permission_level: e.get("permissions")
+                    .and_then(|p| p.get("level"))
+                    .and_then(|n| n.as_i64()).unwrap_or(-1),
+                permission_name: e.get("permissions")
+                    .and_then(|p| p.get("level_name"))
+                    .and_then(|n| n.as_str()).unwrap_or("").to_string(),
                 grid_w: e.get("grid_size").and_then(|g| g.get("w"))
                     .and_then(|n| n.as_u64()).unwrap_or(2) as usize,
                 grid_h: e.get("grid_size").and_then(|g| g.get("h"))
                     .and_then(|n| n.as_u64()).unwrap_or(2) as usize,
+                overlayable: e.get("overlayable")
+                    .and_then(|n| n.as_bool()).unwrap_or(false),
             });
         }
     }
@@ -642,6 +874,81 @@ mod tests {
             {"name":"no id, skipped"}]}));
         assert_eq!(mkt.len(), 1);
         assert!(!mkt[0].platform_compatible);
+    }
+
+    #[test]
+    fn parses_custom_ui_consent_and_permissions() {
+        let ext = parse_extensions(&json!({
+            "with_ui":{"name":"With UI",
+                "js_modules":["static/main.js"],
+                "consent_granted":true,
+                "permissions":{"level":4,"level_name":"system"}},
+            "plain":{"name":"Plain","js_modules":[],
+                "permissions":{"level":-1,"level_name":"unknown"}},
+            "bare":{"name":"Bare"}}));
+        let by_id = |id: &str| ext.iter().find(|e| e.id == id).unwrap();
+        let with_ui = by_id("with_ui");
+        assert!(with_ui.has_custom_ui);
+        assert!(with_ui.consent_granted);
+        assert_eq!(with_ui.permission_level, 4);
+        assert_eq!(with_ui.permission_name, "system");
+        let plain = by_id("plain");
+        assert!(!plain.has_custom_ui);
+        assert!(!plain.consent_granted);
+        assert_eq!(plain.permission_level, -1);
+        assert_eq!(plain.permission_name, "unknown");
+        // Fields absent entirely: safe defaults, level -1.
+        let bare = by_id("bare");
+        assert!(!bare.has_custom_ui);
+        assert!(!bare.consent_granted);
+        assert_eq!(bare.permission_level, -1);
+        assert_eq!(bare.permission_name, "");
+    }
+
+    #[test]
+    fn query_escape_encodes_reserved_chars() {
+        assert_eq!(
+            query_escape("https://example.com/list.json?a=1&b=two words+x"),
+            "https%3A%2F%2Fexample.com%2Flist.json%3Fa%3D1%26b%3Dtwo%20words%2Bx");
+        // Unreserved characters pass through untouched (path ids too).
+        assert_eq!(query_escape("RoftCore-1.0_x~y"), "RoftCore-1.0_x~y");
+        assert_eq!(url_escape("a/b?c"), "a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn multipart_body_carries_zip_and_boundary() {
+        let zip: &[u8] = b"PK\x03\x04\x00\xffbinary\r\n--not-a-boundary";
+        let body = multipart_body("BOUNDARY", "my ext.zip", zip);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with(
+            "--BOUNDARY\r\nContent-Disposition: form-data; \
+             name=\"extension\"; filename=\"my ext.zip\"\r\n\
+             Content-Type: application/zip\r\n\r\n"));
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+        // Binary payload survives byte-for-byte between the headers.
+        let start = body.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        assert_eq!(&body[start..start + zip.len()], zip);
+        // A hostile filename cannot break out of the header.
+        let body = multipart_body("B", "a\"\r\nInjected: x.zip", b"");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("filename=\"a___Injected: x.zip\""));
+        assert!(!text.contains("\r\nInjected:"));
+        assert!(!multipart_boundary().is_empty());
+    }
+
+    #[test]
+    fn checked_rejects_error_payloads() {
+        assert!(checked(200, json!({"ok": true})).is_ok());
+        assert_eq!(checked(200, json!({"error": "nope"})).unwrap_err(),
+                   "nope");
+        assert_eq!(checked(500, json!({"error": "boom"})).unwrap_err(),
+                   "boom");
+        assert_eq!(checked(404, json!({})).unwrap_err(),
+                   "host answered HTTP 404");
+        assert_eq!(error_from_bytes(br#"{"error":"bad zip"}"#, 400),
+                   "bad zip");
+        assert_eq!(error_from_bytes(b"PK\x03\x04", 500),
+                   "host answered HTTP 500");
     }
 
     #[test]
