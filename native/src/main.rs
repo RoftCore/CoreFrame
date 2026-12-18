@@ -900,24 +900,6 @@ impl App {
 }
 
 
-/// Word-wrap to a character budget (cards paint with fixed metrics).
-fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let mut line = String::new();
-        for word in raw.split_whitespace() {
-            if line.len() + word.len() + 1 > max_chars && !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() { line.push(' '); }
-            line.push_str(word);
-        }
-        lines.push(line);
-    }
-    if lines.is_empty() { lines.push(String::new()); }
-    lines
-}
-
 /// Scalar action value as display text; containers summarize, not dump.
 fn scalar_text(v: &serde_json::Value) -> String {
     match v {
@@ -972,6 +954,169 @@ fn sans(size: f32) -> egui::FontId { egui::FontId::proportional(size) }
 fn text_width(p: &egui::Painter, s: &str, font: egui::FontId, spacing: f32) -> f32 {
     let g = p.layout_no_wrap(s.to_string(), font, egui::Color32::WHITE);
     g.size().x + spacing * s.chars().count().saturating_sub(1) as f32
+}
+
+/// Collapse newlines/runs of whitespace so a value fits a single row.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Single-line text trimmed with an ellipsis to fit `max_width`.
+fn fit_text(p: &egui::Painter, text: &str, font: &egui::FontId,
+            max_width: f32) -> String {
+    fit_line_raw(p, &one_line(text), font, max_width)
+}
+
+/// Same but keeps the line's own spacing (terminal output).
+fn fit_line_raw(p: &egui::Painter, text: &str, font: &egui::FontId,
+                max_width: f32) -> String {
+    if max_width <= 0.0 { return String::new(); }
+    if text_width(p, text, font.clone(), 0.0) <= max_width {
+        return text.to_string();
+    }
+    let ell = "\u{2026}";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        if text_width(p, &format!("{cand}{ell}"), font.clone(), 0.0) > max_width {
+            break;
+        }
+        out = cand;
+    }
+    if out.is_empty() { ell.to_string() } else { format!("{out}{ell}") }
+}
+
+/// Same as `fit_text` but with CSS letter-spacing in the width budget.
+fn fit_spaced(p: &egui::Painter, text: &str, font: &egui::FontId,
+              spacing: f32, max_width: f32) -> String {
+    let flat = one_line(text);
+    if max_width <= 0.0 { return String::new(); }
+    if text_width(p, &flat, font.clone(), spacing) <= max_width {
+        return flat;
+    }
+    let ell = "\u{2026}";
+    let mut out = String::new();
+    for ch in flat.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        if text_width(p, &format!("{cand}{ell}"), font.clone(), spacing)
+            > max_width {
+            break;
+        }
+        out = cand;
+    }
+    if out.is_empty() { ell.to_string() } else { format!("{out}{ell}") }
+}
+
+fn split_long_word(p: &egui::Painter, word: &str, font: &egui::FontId,
+                   max_width: f32) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for ch in word.chars() {
+        let mut test = cur.clone();
+        test.push(ch);
+        if !cur.is_empty()
+            && text_width(p, &test, font.clone(), 0.0) > max_width {
+            chunks.push(std::mem::take(&mut cur));
+            cur.push(ch);
+        } else {
+            cur = test;
+        }
+    }
+    if !cur.is_empty() { chunks.push(cur); }
+    chunks
+}
+
+/// Word-wrap measured against the real font so narrow cards never clip
+/// mid-word; the last kept line gets an ellipsis when text is cut.
+fn wrap_text_px(p: &egui::Painter, text: &str, font: &egui::FontId,
+                max_width: f32, max_lines: usize) -> Vec<String> {
+    if max_width <= 1.0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.split('\n') {
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            let candidate = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if text_width(p, &candidate, font.clone(), 0.0) <= max_width {
+                cur = candidate;
+                continue;
+            }
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            let chunks = split_long_word(p, word, font, max_width);
+            if let Some((last, rest)) = chunks.split_last() {
+                lines.extend(rest.iter().cloned());
+                cur = last.clone();
+            }
+        }
+        lines.push(cur);
+    }
+    if lines.is_empty() { lines.push(String::new()); }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let ell = "\u{2026}";
+            let ell_w = text_width(p, ell, font.clone(), 0.0);
+            *last = fit_text(p, last, font, (max_width - ell_w).max(1.0));
+            if !last.ends_with(ell) { last.push_str(ell); }
+        }
+    }
+    lines
+}
+
+/// One `.list-item` row: key left, value right, both ellipsized to their
+/// own measured budget so long values can never collide with the key.
+fn draw_kv_row(p: &egui::Painter, inner: egui::Rect, y: f32,
+               key: &str, value: &str,
+               key_font: egui::FontId, val_font: egui::FontId) {
+    let key_flat = one_line(key);
+    let val_flat = one_line(value);
+    if key_flat.is_empty() {
+        let txt = fit_text(p, &val_flat, &val_font, inner.width());
+        p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+               &txt, val_font, ACCENT_CYAN);
+        return;
+    }
+    let key_max = if val_flat.is_empty() {
+        inner.width()
+    } else {
+        inner.width() * 0.45
+    };
+    let key_txt = fit_text(p, &key_flat, &key_font, key_max);
+    let key_w = text_width(p, &key_txt, key_font.clone(), 0.0);
+    p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+           &key_txt, key_font, TEXT_SECONDARY);
+    if val_flat.is_empty() { return; }
+    let val_max = (inner.width() - key_w - 8.0).max(0.0);
+    let val_txt = fit_text(p, &val_flat, &val_font, val_max);
+    p.text(egui::pos2(inner.max.x, y), egui::Align2::RIGHT_TOP,
+           &val_txt, val_font, ACCENT_CYAN);
+}
+
+/// Label left and wrapped value right for card meta rows.
+fn draw_meta_row(p: &egui::Painter, inner: egui::Rect, y: f32,
+                 label: &str, value: &str) -> f32 {
+    let font = mono(10.0);
+    let key_w = text_width(p, label, font.clone(), 0.0);
+    let avail = (inner.width() - key_w - 8.0).max(20.0);
+    let lines = wrap_text_px(p, value, &font, avail, 3);
+    p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
+           label, font.clone(), TEXT_SECONDARY);
+    let mut yy = y;
+    for line in &lines {
+        p.text(egui::pos2(inner.max.x, yy), egui::Align2::RIGHT_TOP,
+               line, font.clone(), ACCENT_CYAN);
+        yy += 13.0;
+    }
+    yy + 2.0
 }
 
 /// Draw text with CSS letter-spacing, left edge at `pos` (top-left).
@@ -1078,22 +1223,25 @@ fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
                  id: &str) -> bool {
     let resp = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
     let p = ui.painter();
+    let clip = p.with_clip_rect(rect.expand(6.0));
     let (fill, border) = if resp.hovered() || resp.is_pointer_button_down_on() {
         for i in 1..=3 {
-            p.rect_filled(rect.expand(i as f32 * 2.0), 2.0,
-                          alpha(ACCENT_CYAN, 14));
+            clip.rect_filled(rect.expand(i as f32 * 2.0), 2.0,
+                             alpha(ACCENT_CYAN, 14));
         }
         (alpha(ACCENT_CYAN, 38), ACCENT_CYAN)
     } else {
         (alpha(ACCENT_CYAN, 15), alpha(ACCENT_CYAN, 38))
     };
-    p.rect_filled(rect, 2.0, fill);
-    p.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, border),
-                  egui::StrokeKind::Inside);
+    clip.rect_filled(rect, 2.0, fill);
+    clip.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, border),
+                     egui::StrokeKind::Inside);
     let font = mono(11.0);
-    let w = text_width(p, label, font.clone(), 1.0);
-    draw_spaced(p, egui::pos2(rect.center().x - w / 2.0, rect.center().y - 7.0),
-                label, font, ACCENT_CYAN, 1.0);
+    let label = fit_spaced(p, label, &font, 1.0, (rect.width() - 10.0).max(0.0));
+    let w = text_width(p, &label, font.clone(), 1.0);
+    let x = (rect.center().x - w / 2.0).max(rect.min.x + 4.0);
+    draw_spaced(&clip, egui::pos2(x, rect.center().y - 7.0),
+                &label, font, ACCENT_CYAN, 1.0);
     resp.clicked()
 }
 
@@ -1786,6 +1934,17 @@ impl App {
             None => (ext_id.to_string(), String::new()),
         };
         // Header: extension icon (feather or host image) + name + version.
+        let head = p.with_clip_rect(rect.shrink(1.0));
+        let version_txt = if version.is_empty() {
+            String::new()
+        } else {
+            format!("v{version}")
+        };
+        let version_w = if version_txt.is_empty() {
+            0.0
+        } else {
+            text_width(&p, &version_txt, mono(9.0), 0.0)
+        };
         let mut title_x = rect.min.x + 10.0;
         if let Some(e) = &ext {
             if e.icon.starts_with('/') {
@@ -1793,25 +1952,31 @@ impl App {
                     let img_rect = egui::Rect::from_min_size(
                         egui::pos2(title_x, rect.min.y + 7.0),
                         egui::vec2(16.0, 16.0));
-                    p.image(tex.id(), img_rect,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE);
+                    head.image(tex.id(), img_rect,
+                               egui::Rect::from_min_max(
+                                   egui::pos2(0.0, 0.0),
+                                   egui::pos2(1.0, 1.0)),
+                               egui::Color32::WHITE);
                     title_x += 22.0;
                 }
             } else {
-                feather::draw(&p, &ext_icon_name(e),
+                feather::draw(&head, &ext_icon_name(e),
                               egui::pos2(title_x + 7.0, rect.min.y + 15.0),
                               14.0, ACCENT_CYAN);
                 title_x += 22.0;
             }
         }
-        draw_spaced(&p, egui::pos2(title_x, rect.min.y + 9.0),
-                    &name.to_uppercase(), mono(9.0), TEXT_MUTED, 1.5);
-        if !version.is_empty() {
-            p.text(egui::pos2(rect.max.x - 10.0, rect.min.y + 9.0),
-                   egui::Align2::RIGHT_TOP, format!("v{version}"),
-                   mono(9.0), TEXT_SECONDARY);
+        let name_max = (rect.max.x - 10.0 - title_x
+            - if version_txt.is_empty() { 0.0 } else { version_w + 6.0 })
+            .max(0.0);
+        let name_fit = fit_spaced(&p, &name.to_uppercase(), &mono(9.0),
+                                  1.5, name_max);
+        draw_spaced(&head, egui::pos2(title_x, rect.min.y + 9.0),
+                    &name_fit, mono(9.0), TEXT_MUTED, 1.5);
+        if !version_txt.is_empty() {
+            head.text(egui::pos2(rect.max.x - 10.0, rect.min.y + 9.0),
+                      egui::Align2::RIGHT_TOP, &version_txt,
+                      mono(9.0), TEXT_SECONDARY);
         }
 
         let inner = egui::Rect::from_min_max(
@@ -1840,10 +2005,15 @@ impl App {
             let mut y = inner.min.y;
             clip.circle_filled(egui::pos2(inner.min.x + 4.0, y + 6.0),
                                4.0, color);
-            for line in wrap_text(&status, 44) {
+            let status_font = sans(11.0);
+            let max_lines = (((inner.max.y - y) / 15.0).floor() as usize)
+                .clamp(1, 4);
+            for line in wrap_text_px(&clip, &status, &status_font,
+                                     (inner.width() - 14.0).max(20.0),
+                                     max_lines) {
                 clip.text(egui::pos2(inner.min.x + 14.0, y),
                           egui::Align2::LEFT_TOP, &line,
-                          sans(11.0), TEXT_SECONDARY);
+                          status_font.clone(), TEXT_SECONDARY);
                 y += 15.0;
             }
             if let Some(e) = &ext {
@@ -1872,16 +2042,10 @@ impl App {
                 ("author", ext.author.clone()),
                 ("status", status),
             ] {
-                if value.is_empty() || y > inner.max.y - 30.0 {
+                if value.is_empty() || y > inner.max.y - 26.0 {
                     continue;
                 }
-                clip.text(egui::pos2(inner.min.x, y),
-                          egui::Align2::LEFT_TOP, label,
-                          mono(10.0), TEXT_SECONDARY);
-                clip.text(egui::pos2(inner.max.x, y),
-                          egui::Align2::RIGHT_TOP, &value,
-                          mono(10.0), ACCENT_CYAN);
-                y += 16.0;
+                y = draw_meta_row(&clip, inner, y, label, &value);
             }
             y += 4.0;
             for mi in &ext.menu_items {
@@ -1913,12 +2077,12 @@ impl App {
             }
             let top = y;
             if !widget.label.is_empty() {
-                // .widget-sub-label (uppercase in the web shell)
-                clip.text(egui::pos2(inner.min.x, y),
-                          egui::Align2::LEFT_TOP,
-                          &widget.label.to_uppercase(),
-                          mono(10.0), TEXT_SECONDARY);
-                y += 15.0;
+                // .widget-sub-label (uppercase 9px mono, letter-spacing 1.5)
+                let label = fit_spaced(&clip, &widget.label.to_uppercase(),
+                                       &mono(9.0), 1.5, inner.width());
+                draw_spaced(&clip, egui::pos2(inner.min.x, y), &label,
+                            mono(9.0), TEXT_SECONDARY, 1.5);
+                y += 14.0;
             }
             y = self.paint_widget(ui, &clip, inner, y, &ext, widget);
             // click_action: whole sub-widget runs the menu action
@@ -1973,13 +2137,16 @@ impl App {
         if ext.description.is_empty() {
             return y;
         }
-        let chars = (inner.width() / 5.6) as usize;
-        for line in wrap_text(&ext.description, chars.max(20)) {
+        let font = sans(11.0);
+        let max_lines = (((inner.max.y - y) / 15.0).floor() as usize)
+            .clamp(1, 6);
+        for line in wrap_text_px(p, &ext.description, &font,
+                                 inner.width(), max_lines) {
             if y > inner.max.y - 14.0 {
                 break;
             }
             p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
-                   &line, sans(11.0), TEXT_SECONDARY);
+                   &line, font.clone(), TEXT_SECONDARY);
             y += 15.0;
         }
         y + 4.0
@@ -2061,11 +2228,13 @@ impl App {
                 }
                 let mut below = y + 26.0;
                 if let Some(result) = self.input_results.get(&key).cloned() {
-                    for line in wrap_text(&result, 48).iter().take(3) {
+                    let font = mono(10.0);
+                    for line in wrap_text_px(p, &result, &font,
+                                              inner.width(), 3) {
                         below += 4.0;
                         p.text(egui::pos2(inner.center().x, below),
-                               egui::Align2::CENTER_TOP, line,
-                               mono(10.0), TEXT_SECONDARY);
+                               egui::Align2::CENTER_TOP, &line,
+                               font.clone(), TEXT_SECONDARY);
                         below += 13.0;
                     }
                 }
@@ -2124,10 +2293,18 @@ impl App {
                                 5.0, alpha(color, 70));
                 p.circle_filled(egui::pos2(inner.min.x + 4.0, y + 8.0),
                                 4.0, color);
-                p.text(egui::pos2(inner.min.x + 16.0, y),
-                       egui::Align2::LEFT_TOP, &text,
-                       mono(13.0), TEXT_SECONDARY);
-                y + 18.0
+                let font = mono(13.0);
+                let text_w = (inner.width() - 16.0).max(20.0);
+                let max_lines = (((inner.max.y - y) / 16.0).floor() as usize)
+                    .clamp(1, 4);
+                let lines = wrap_text_px(p, &text, &font, text_w, max_lines);
+                for (i, line) in lines.iter().enumerate() {
+                    p.text(egui::pos2(inner.min.x + 16.0,
+                                      y + i as f32 * 16.0),
+                           egui::Align2::LEFT_TOP, line,
+                           font.clone(), TEXT_SECONDARY);
+                }
+                y + lines.len() as f32 * 16.0 + 2.0
             }
             "list" => {
                 let rows = list_rows(value.as_ref());
@@ -2142,29 +2319,22 @@ impl App {
                         p, inner, y, loading, error.as_deref());
                 }
                 let mut yy = y;
-                for (label, val) in rows.iter() {
+                for (idx, (label, val)) in rows.iter().enumerate() {
                     if yy > inner.max.y - 16.0 {
                         p.text(egui::pos2(inner.min.x, yy),
                                egui::Align2::LEFT_TOP,
-                               format!("+{} more", rows.len()
-                                   - ((yy - y) / 21.0) as usize),
+                               format!("+{} more", rows.len() - idx),
                                mono(10.0), TEXT_SECONDARY);
-                        yy += 16.0;
+                        yy += 15.0;
                         break;
                     }
-                    if !label.is_empty() {
-                        p.text(egui::pos2(inner.min.x, yy),
-                               egui::Align2::LEFT_TOP, label,
-                               mono(11.0), TEXT_SECONDARY);
-                    }
-                    p.text(egui::pos2(inner.max.x, yy),
-                           egui::Align2::RIGHT_TOP, val,
-                           mono(11.0), ACCENT_CYAN);
+                    draw_kv_row(p, inner, yy, label, val,
+                                mono(10.0), mono(10.0));
                     p.line_segment(
-                        [egui::pos2(inner.min.x, yy + 17.0),
-                         egui::pos2(inner.max.x, yy + 17.0)],
+                        [egui::pos2(inner.min.x, yy + 16.0),
+                         egui::pos2(inner.max.x, yy + 16.0)],
                         egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 13)));
-                    yy += 21.0;
+                    yy += 19.0;
                 }
                 yy
             }
@@ -2208,8 +2378,9 @@ impl App {
                         "N/A".to_string()
                     },
                 };
+                let label = fit_text(p, &text, &mono(16.0), chart.width() - 4.0);
                 p.text(chart.center(), egui::Align2::CENTER_CENTER,
-                       &text, mono(20.0), ACCENT_CYAN);
+                       &label, mono(16.0), ACCENT_CYAN);
                 y + chart_h
             }
             "terminal" => {
@@ -2222,7 +2393,9 @@ impl App {
                         String::new()
                     },
                 };
-                let lines: Vec<&str> = text.lines().collect();
+                let lines: Vec<String> = text.lines()
+                    .map(|l| fit_line_raw(p, l, &mono(11.0), inner.width()))
+                    .collect();
                 let max_lines = (((inner.max.y - y) / 16.0) as usize)
                     .clamp(1, 12);
                 let start = lines.len().saturating_sub(max_lines);
@@ -2271,14 +2444,16 @@ impl App {
                 } else {
                     status.to_string()
                 };
+                let label = fit_text(p, &label, &mono(10.0), inner.width());
                 p.text(egui::pos2(inner.center().x, y + 12.0),
                        egui::Align2::CENTER_TOP, &label,
                        mono(10.0), ACCENT_CYAN);
                 if current.is_empty() {
                     y + 28.0
                 } else {
+                    let cur = fit_text(p, current, &mono(10.0), inner.width());
                     p.text(egui::pos2(inner.center().x, y + 26.0),
-                           egui::Align2::CENTER_TOP, current,
+                           egui::Align2::CENTER_TOP, &cur,
                            mono(10.0), TEXT_SECONDARY);
                     y + 42.0
                 }
@@ -2292,10 +2467,18 @@ impl App {
                         if let Some(text) = obj.get("text")
                             .or_else(|| obj.get("label"))
                             .and_then(|t| t.as_str()) {
-                            p.text(egui::pos2(inner.min.x, y),
-                                   egui::Align2::LEFT_TOP, text,
-                                   mono(20.0), ACCENT_CYAN);
-                            return y + 26.0;
+                            let font = mono(16.0);
+                            let max_lines = (((inner.max.y - y) / 19.0)
+                                .floor() as usize).clamp(1, 4);
+                            let mut yy = y;
+                            for line in wrap_text_px(p, text, &font,
+                                                     inner.width(), max_lines) {
+                                p.text(egui::pos2(inner.min.x, yy),
+                                       egui::Align2::LEFT_TOP, &line,
+                                       font.clone(), ACCENT_CYAN);
+                                yy += 19.0;
+                            }
+                            return yy + 4.0;
                         }
                         if obj.is_empty() {
                             p.text(egui::pos2(inner.min.x, y),
@@ -2304,29 +2487,23 @@ impl App {
                                    mono(12.0), TEXT_SECONDARY);
                             return y + 20.0;
                         }
-                        let rows: Vec<(String, String)> = obj.iter()
-                            .take(12)
-                            .map(|(k, v)| (k.clone(), scalar_text(v)))
-                            .collect();
                         let mut yy = y;
-                        for (label, val) in &rows {
+                        let mut shown = 0usize;
+                        for (k, v) in obj.iter().take(12) {
                             if yy > inner.max.y - 16.0 {
                                 break;
                             }
-                            p.text(egui::pos2(inner.min.x, yy),
-                                   egui::Align2::LEFT_TOP, label,
-                                   mono(11.0), TEXT_SECONDARY);
-                            p.text(egui::pos2(inner.max.x, yy),
-                                   egui::Align2::RIGHT_TOP, val,
-                                   mono(11.0), ACCENT_CYAN);
+                            draw_kv_row(p, inner, yy, k, &scalar_text(v),
+                                        mono(10.5), mono(10.5));
                             yy += 18.0;
+                            shown += 1;
                         }
-                        if obj.len() > 12 {
+                        if obj.len() > shown && yy <= inner.max.y - 14.0 {
                             p.text(egui::pos2(inner.min.x, yy),
                                    egui::Align2::LEFT_TOP,
-                                   format!("+{} more", obj.len() - 12),
+                                   format!("+{} more", obj.len() - shown),
                                    mono(10.0), TEXT_SECONDARY);
-                            yy += 16.0;
+                            yy += 15.0;
                         }
                         yy
                     }
@@ -2343,19 +2520,18 @@ impl App {
                             return y + 20.0;
                         }
                         let mut yy = y;
-                        for (label, val) in rows.iter().take(8) {
+                        for (idx, (label, val)) in rows.iter().enumerate() {
                             if yy > inner.max.y - 16.0 {
+                                p.text(egui::pos2(inner.min.x, yy),
+                                       egui::Align2::LEFT_TOP,
+                                       format!("+{} more",
+                                               rows.len() - idx),
+                                       mono(10.0), TEXT_SECONDARY);
+                                yy += 15.0;
                                 break;
                             }
-                            p.text(egui::pos2(inner.min.x, yy),
-                                   egui::Align2::LEFT_TOP,
-                                   if label.is_empty() { val } else { label },
-                                   mono(11.0), TEXT_SECONDARY);
-                            if !label.is_empty() {
-                                p.text(egui::pos2(inner.max.x, yy),
-                                       egui::Align2::RIGHT_TOP, val,
-                                       mono(11.0), ACCENT_CYAN);
-                            }
+                            draw_kv_row(p, inner, yy, label, val,
+                                        mono(10.5), mono(10.5));
                             yy += 18.0;
                         }
                         yy
@@ -2369,23 +2545,24 @@ impl App {
                                    mono(12.0), TEXT_SECONDARY);
                             return y + 20.0;
                         }
-                        if text.len() <= 24 && !text.contains('\n') {
-                            // .widget-text .widget-value: 22px cyan mono
-                            p.text(egui::pos2(inner.min.x, y),
-                                   egui::Align2::LEFT_TOP, &text,
-                                   mono(20.0), ACCENT_CYAN);
-                            return y + 26.0;
-                        }
-                        let chars = (inner.width() / 7.0) as usize;
+                        // .widget-sub .widget-value: 16px cyan mono,
+                        // wrapped inside the card instead of clipped.
+                        let (font, step) = if text.chars().count() <= 140 {
+                            (mono(16.0), 19.0)
+                        } else {
+                            (sans(13.0), 17.0)
+                        };
+                        let max_lines = (((inner.max.y - y) / step)
+                            .floor() as usize).clamp(1, 6);
                         let mut yy = y;
-                        for line in wrap_text(&text, chars.max(16))
-                            .iter().take(4) {
+                        for line in wrap_text_px(p, &text, &font,
+                                                 inner.width(), max_lines) {
                             p.text(egui::pos2(inner.min.x, yy),
-                                   egui::Align2::LEFT_TOP, line,
-                                   sans(13.0), TEXT_PRIMARY);
-                            yy += 17.0;
+                                   egui::Align2::LEFT_TOP, &line,
+                                   font.clone(), ACCENT_CYAN);
+                            yy += step;
                         }
-                        yy
+                        yy + 2.0
                     }
                 }
             }
@@ -2397,10 +2574,13 @@ impl App {
                                error: Option<&str>) -> f32 {
         if let Some(err) = error {
             let mut yy = y;
-            for line in wrap_text(err, 46).iter().take(3) {
+            let font = mono(10.5);
+            let max_lines = (((inner.max.y - y) / 14.0).floor() as usize)
+                .clamp(1, 3);
+            for line in wrap_text_px(p, err, &font, inner.width(), max_lines) {
                 p.text(egui::pos2(inner.min.x, yy),
-                       egui::Align2::LEFT_TOP, line,
-                       mono(10.5), ACCENT_YELLOW);
+                       egui::Align2::LEFT_TOP, &line,
+                       font.clone(), ACCENT_YELLOW);
                 yy += 14.0;
             }
             yy
@@ -2597,36 +2777,55 @@ impl App {
             egui::pos2(rect.max.x - 34.0, rect.min.y + 26.0), egui::vec2(24.0, 24.0));
         icon_button(ui, exp, Icon::Expand, "proc-expand", false, IconStyle::Card);
 
-        // Table head: NAME / CPU% / MEM% / DISK, 9px mono muted, sorted col cyan.
-        let cols = [inner.min.x + 22.0, inner.min.x + inner.width() * 0.52,
-                    inner.min.x + inner.width() * 0.70, inner.min.x + inner.width() * 0.90];
-        let head_y = rect.min.y + 60.0;
         let cpu_text = self.sample.cpu_pct
             .map(|v| format!("{v:.1}%")).unwrap_or_else(|| "N/A".into());
-        let ram_text = match (self.sample.ram_pct(),
-                              self.sample.ram_used_gb,
-                              self.sample.ram_total_gb) {
-            (Some(pct), Some(used), Some(total)) =>
-                format!("{pct:.1}% ({used:.1}/{total:.1} GB)"),
-            _ => "N/A".to_string(),
+        let ram_text = self.sample.ram_pct()
+            .map(|v| format!("{v:.1}%")).unwrap_or_else(|| "N/A".into());
+        // Totals in one clipped summary line, never over the headers.
+        let stats = format!("{} procs \u{00b7} CPU {} \u{00b7} RAM {}",
+                            self.sample.proc_count, cpu_text, ram_text);
+        p.text(egui::pos2(inner.min.x, rect.min.y + 55.0),
+               egui::Align2::LEFT_TOP,
+               fit_text(&p, &stats, &mono(9.0), inner.width()),
+               mono(9.0), TEXT_SECONDARY);
+
+        // Adaptive columns: 2-col cards keep NAME/CPU/MEM, wider cards
+        // add DISK. Numeric columns are right-aligned and the name is
+        // ellipsized inside its own column budget.
+        let close_cx = inner.max.x - 6.0;
+        let close_left = close_cx - 6.0;
+        let wide = inner.width() >= 240.0;
+        let col_w = 34.0;
+        let (disk_right, mem_right, cpu_right) = if wide {
+            let disk_right = close_left - 6.0;
+            let mem_right = disk_right - col_w - 4.0;
+            let cpu_right = mem_right - col_w - 4.0;
+            (Some(disk_right), mem_right, cpu_right)
+        } else {
+            let mem_right = close_left - 6.0;
+            let cpu_right = mem_right - 36.0;
+            (None, mem_right, cpu_right)
         };
-        p.text(egui::pos2(cols[0], head_y), egui::Align2::LEFT_TOP,
-               "NAME", mono(9.0), TEXT_SECONDARY);
-        p.text(egui::pos2(cols[1], head_y - 12.0), egui::Align2::LEFT_TOP,
-               cpu_text, mono(9.0), ACCENT_CYAN);
-        draw_spaced(&p, egui::pos2(cols[1], head_y), "CPU%", mono(9.0),
-                    ACCENT_CYAN, 0.5);
-        p.text(egui::pos2(cols[2], head_y - 12.0), egui::Align2::LEFT_TOP,
-               ram_text, mono(8.0), TEXT_SECONDARY);
-        draw_spaced(&p, egui::pos2(cols[2], head_y), "MEM%", mono(9.0),
-                    TEXT_SECONDARY, 0.5);
-        draw_spaced(&p, egui::pos2(cols[3], head_y), "DISK", mono(9.0),
-                    TEXT_SECONDARY, 0.5);
+        let name_x = inner.min.x + 18.0;
+        let name_max = (cpu_right - 34.0 - 6.0 - name_x).max(10.0);
+
+        let head_y = rect.min.y + 72.0;
+        let hfont = mono(8.5);
+        p.text(egui::pos2(name_x, head_y), egui::Align2::LEFT_TOP,
+               "NAME", hfont.clone(), TEXT_SECONDARY);
+        p.text(egui::pos2(cpu_right, head_y), egui::Align2::RIGHT_TOP,
+               "CPU%", hfont.clone(), ACCENT_CYAN);
+        p.text(egui::pos2(mem_right, head_y), egui::Align2::RIGHT_TOP,
+               "MEM%", hfont.clone(), TEXT_SECONDARY);
+        if let Some(dr) = disk_right {
+            p.text(egui::pos2(dr, head_y), egui::Align2::RIGHT_TOP,
+                   "DISK", hfont, TEXT_SECONDARY);
+        }
 
         let procs: Vec<(String, f32, f32)> = self.sample.procs.iter()
             .filter(|pr| self.filter.is_empty()
                 || pr.name.to_lowercase().contains(&self.filter.to_lowercase()))
-            .take(11).map(|pr| (pr.name.clone(), pr.cpu, pr.mem)).collect();
+            .take(24).map(|pr| (pr.name.clone(), pr.cpu, pr.mem)).collect();
         if procs.is_empty() {
             p.text(egui::pos2(inner.min.x, head_y + 22.0),
                    egui::Align2::LEFT_TOP,
@@ -2636,10 +2835,13 @@ impl App {
                        "no processes match the filter"
                    },
                    mono(11.0), TEXT_SECONDARY);
+            return;
         }
+        let row_font = mono(10.5);
+        let first_row = rect.min.y + 90.0;
         for (i, (name, cpu, mem)) in procs.iter().enumerate() {
-            let y = head_y + 22.0 + i as f32 * 26.0;
-            if y > rect.max.y - 16.0 { break; }
+            let y = first_row + i as f32 * 21.0;
+            if y > rect.max.y - 18.0 { break; }
             let icon = if name.starts_with("python") { Icon::Gear }
                 else if name.starts_with("systemd") { Icon::Bolt }
                 else if name.starts_with("bash") { Icon::Monitor }
@@ -2647,16 +2849,20 @@ impl App {
             let icolor = if icon == Icon::Bolt { ACCENT_YELLOW }
                 else if icon == Icon::Gear { TEXT_SECONDARY }
                 else { TEXT_MUTED };
-            draw_icon(&p, icon, egui::pos2(inner.min.x + 8.0, y + 6.0), 13.0, icolor);
-            p.text(egui::pos2(cols[0], y), egui::Align2::LEFT_TOP,
-                   name, mono(11.0), TEXT_PRIMARY);
-            p.text(egui::pos2(cols[1], y), egui::Align2::LEFT_TOP,
-                   format!("{cpu:.1}%"), mono(11.0), ACCENT_CYAN);
-            p.text(egui::pos2(cols[2], y), egui::Align2::LEFT_TOP,
-                   format!("{mem:.1}%"), mono(11.0), ACCENT_PURPLE);
-            p.text(egui::pos2(cols[3], y), egui::Align2::LEFT_TOP,
-                   "-", mono(11.0), TEXT_SECONDARY);
-            draw_icon(&p, Icon::X, egui::pos2(rect.max.x - 16.0, y + 6.0),
+            draw_icon(&p, icon, egui::pos2(inner.min.x + 7.0, y + 6.0),
+                      11.0, icolor);
+            let nm = fit_text(&p, name, &row_font, name_max);
+            p.text(egui::pos2(name_x, y), egui::Align2::LEFT_TOP,
+                   &nm, row_font.clone(), TEXT_PRIMARY);
+            p.text(egui::pos2(cpu_right, y), egui::Align2::RIGHT_TOP,
+                   format!("{cpu:.1}%"), row_font.clone(), ACCENT_CYAN);
+            p.text(egui::pos2(mem_right, y), egui::Align2::RIGHT_TOP,
+                   format!("{mem:.1}%"), row_font.clone(), ACCENT_PURPLE);
+            if let Some(dr) = disk_right {
+                p.text(egui::pos2(dr, y), egui::Align2::RIGHT_TOP,
+                       "-", row_font.clone(), TEXT_SECONDARY);
+            }
+            draw_icon(&p, Icon::X, egui::pos2(close_cx, y + 6.0),
                       11.0, alpha(ACCENT_RED, 170));
         }
     }
