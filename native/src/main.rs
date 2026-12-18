@@ -900,6 +900,24 @@ impl App {
 }
 
 
+/// Word-wrap to a character budget (toolmenu panels).
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            if line.len() + word.len() + 1 > max_chars && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() { line.push(' '); }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() { lines.push(String::new()); }
+    lines
+}
+
 /// Scalar action value as display text; containers summarize, not dump.
 fn scalar_text(v: &serde_json::Value) -> String {
     match v {
