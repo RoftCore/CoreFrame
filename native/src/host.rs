@@ -33,6 +33,7 @@
 //! so no TLS stack and no HTTP crate are needed.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -48,7 +49,14 @@ pub const DEFAULT_PORT: u16 = 8420;
 pub struct WidgetDef {
     pub id: String,
     /// text|badge|list|chart|terminal|button|input|progress|form|dropdown
+    /// plus generic layout containers: column|row|grid|section|card|tabs
     pub kind: String,
+    /// Declarative children for layout containers (extension-owned tree;
+    /// the native engine knows no extension ids).
+    pub children: Vec<WidgetDef>,
+    /// Optional CSS-like style/layout props (gap, padding, width, height,
+    /// grow, columns, rows, bg, border, color, font_size, bold, align...).
+    pub style: Value,
     pub label: String,
     pub action: String,
     pub click_action: Option<String>,
@@ -61,11 +69,145 @@ pub struct WidgetDef {
     pub fields: Vec<FormField>,
     pub config_action: String,
     pub save_action: String,
+    /// For data-bound widgets like `tiles`: field of an object value
+    /// holding the array (e.g. `radios`).
+    pub data_key: String,
+    /// Options for `select` (label/value like forms).
+    pub options: Vec<(String, Value)>,
+    /// Item-type schema for `array_editor`: `[{value, label, fields: [
+    /// {id, kind, label, placeholder, default, options, options_from}]}]`.
+    pub types: Value,
     /// Dropdown trigger icon / position (top-right default; the native
     /// card paints the trigger in-flow, position kept for parity data).
     pub icon: String,
     #[allow(dead_code)]
     pub position: String,
+    /// Optional action method override (`POST`) and static payload.
+    pub method: String,
+    pub data: Value,
+    pub show_result: bool,
+    /// Nested field path inside an action value (e.g. `snapshot.dpi.x`),
+    /// `$count` for array length.
+    pub value_path: String,
+    /// Text template: `{}` holds the value (`"{}%"`, `"{} DPI"`).
+    pub format: String,
+    /// Action polled for visibility/state when the widget's own action is a
+    /// command (e.g. start_download watching get_status).
+    pub watch_action: String,
+    /// Icon drawn inside an input/button when present.
+    pub button_icon: String,
+    /// Read the payload field from another field/input widget id.
+    pub from_input: String,
+    /// Payload map for multi-field forms: `{field: widget_id}`.
+    pub input_map: Vec<(String, String)>,
+    /// Tiles/cards per-item click action.
+    pub item_action: String,
+    pub item_field: String,
+    pub delete_action: String,
+    pub delete_field: String,
+    /// Button click flips a local UI state key (for inline forms).
+    pub toggle_state: String,
+    pub default_value: String,
+    /// Opens a manifest top-level dialog (`dialogs.<id>`); `close_dialog`
+    /// closes the active extension dialog.
+    pub open_dialog: String,
+    pub close_dialog: bool,
+    /// After an action returns a string, fills the sibling field widget id.
+    pub fill_input: String,
+    /// Optional path into the action result used for `fill_input`
+    /// (e.g. `content`); without it the whole value is written.
+    pub fill_value_path: String,
+    /// Native generic window action: `toggle` opens/closes the card in a
+    /// large floating window.
+    pub window_action: String,
+    /// Native media commands: `toggle_pause`, `next`, `prev`, `mute`, `seek`.
+    pub audio_action: String,
+    /// Action called with a track object when a media_list row is clicked.
+    pub play_action: String,
+    /// Media_list secondary per-row action (e.g. `download_now`), sent the
+    /// whole track object; `row_action_icon` is its feather icon and
+    /// `row_action_hide_field` hides it when that track field is truthy
+    /// (e.g. `downloaded`).
+    pub row_action: String,
+    pub row_action_icon: String,
+    pub row_action_hide_field: String,
+    /// Shared result slot for tiles/fields (write) and media_list (read).
+    pub slot: String,
+    /// Append action results to the slot array instead of replacing it.
+    pub slot_append: bool,
+    /// Tiles: remove the clicked row from the source slot locally instead of
+    /// calling `delete_action` (queues of pending items).
+    pub delete_local: bool,
+    /// Tiles: an aggregate (`group_by`) row deletes the whole group, one
+    /// action call per member with `delete_payload` templates.
+    pub delete_batch: bool,
+    /// Tiles: store this item field (e.g. `tracks`) in `slot` on click
+    /// without calling a backend action (local playlists).
+    pub slot_from_item: String,
+    /// Tiles: live-filter items by a sibling field widget id.
+    pub filter_input: String,
+    /// Button: run the action again (debounced) whenever one of its
+    /// `input_map` inputs changes, for autosaving editors.
+    pub auto_run: bool,
+    /// Tiles: clicking toggles the item into this named selection set
+    /// (instead of running item_action).
+    pub select_key: String,
+    /// Button: send the named selection set as `input_name` (default
+    /// "items") in the action body.
+    pub from_selection: String,
+    /// image_grid: dropping one cell on another runs this action with
+    /// `item_payload` templates over `{from, to}`.
+    pub drag_action: String,
+    /// Local UI state assignment on click (`state_key` = `state_value`).
+    pub state_key: String,
+    pub state_value: String,
+    /// Cycle through these values on click instead of a fixed assignment
+    /// (e.g. a sortable header: `["cpu", "-cpu"]`).
+    pub state_cycle: Vec<String>,
+    /// Tiles: per-item action body built from templates (`{"id": "{id}",
+    /// "enable": "{enabled:not}"}`); scalar templates preserve JSON types.
+    pub item_payload: Value,
+    /// Tiles: delete-action body templates (overrides `delete_field`).
+    pub delete_payload: Value,
+    /// Tiles/list/other data widgets whose value is produced by POSTing the
+    /// `action` whenever any input in this map changes (`{body_key: widget_id}`).
+    pub query_inputs: Vec<(String, String)>,
+    /// Read a shared result slot (`ext/from_slot`) instead of an action value.
+    pub from_slot: String,
+    /// Resolve `slot_payload` paths from a widget action's current value.
+    pub from_action: String,
+    /// Files dropped on this widget run `file_action` with
+    /// `{name, data_url, path}`; `file_field` receives the dropped path.
+    pub file_action: String,
+    pub file_field: String,
+    /// `file_list`: field holding the browsed directory.
+    pub path_input: String,
+    /// `image_grid`: action whose value maps cell key -> background colour,
+    /// with `cell_color_path` as a `{key}`/`{index}` template into it.
+    pub cell_color_action: String,
+    pub cell_color_path: String,
+    /// Field prefill from a shared slot on first use (`value_path`/`format`).
+    pub default_from_slot: String,
+    /// Body keys whose input text is parsed as JSON before sending.
+    pub json_inputs: Vec<String>,
+    /// Terminal widgets: action that receives `{data: typed text}`.
+    pub write_action: String,
+    /// Image editor: action that receives the annotated image
+    /// (`{input_name: data_url}`), optionally storing it in `slot`.
+    pub export_action: String,
+    /// Ask before running an item/delete action: confirmation prompt text
+    /// (empty = run immediately).
+    pub confirm_text: String,
+    /// Action body keys filled from the `from_slot` value (`{body_key: path}`).
+    pub slot_payload: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DialogDef {
+    pub title: String,
+    pub width: f32,
+    pub height: f32,
+    pub widgets: Vec<WidgetDef>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,6 +249,9 @@ pub struct Extension {
     pub icon: String,
     pub description: String,
     pub widgets: Vec<WidgetDef>,
+    /// Manifest top-level `dialogs`: extension toolmenus/settings panels
+    /// rendered with the same declarative layout engine.
+    pub dialogs: HashMap<String, DialogDef>,
     pub menu_items: Vec<MenuItem>,
     /// Manifest polling cadence; 0 = fetch once, no polling.
     pub refresh_interval_ms: u64,
@@ -125,6 +270,9 @@ pub struct Extension {
     pub permission_name: String,
     pub grid_w: usize,
     pub grid_h: usize,
+    /// Manifest `hide_header`: custom full-card layouts (web hides the
+    /// header via extension CSS) start at the body box instead of below it.
+    pub hide_header: bool,
     /// Manifest `overlayable`: z-index 5 under normal cards (11),
     /// 50 in edit mode (widget-control.css).
     pub overlayable: bool,
@@ -155,11 +303,16 @@ pub struct HostClient {
     pub host: String,
     pub port: u16,
     token: Option<String>,
+    timeout_secs: u64,
 }
 
 impl HostClient {
     pub fn new(host: String, port: u16) -> Self {
-        HostClient { host, port, token: None }
+        HostClient { host, port, token: None, timeout_secs: 15 }
+    }
+
+    pub fn set_timeout(&mut self, secs: u64) {
+        self.timeout_secs = secs.max(1);
     }
 
     /// One HTTP request. Returns (status, parsed JSON body).
@@ -209,14 +362,19 @@ impl HostClient {
         req += &format!("Content-Length: {}\r\n\r\n", payload.len());
 
         let addr = format!("{}:{}", self.host, self.port);
+        let debug = std::env::var("CF_DEBUG_SHOT").is_ok();
+        if debug { eprintln!("http {method} {path} connect -> {addr}"); }
         let mut stream = TcpStream::connect(&addr)
             .map_err(|e| format!("connect {addr}: {e}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(self.timeout_secs))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        if debug { eprintln!("http {method} {path} connected"); }
         stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         stream.write_all(payload).map_err(|e| e.to_string())?;
+        if debug { eprintln!("http {method} {path} wrote {}, reading", payload.len()); }
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if debug { eprintln!("http {method} {path} read {} bytes", raw.len()); }
         let (status, bytes) = parse_http_bytes(&raw)?;
         if status == 403 && auth {
             // Token rotated (host restarted): refetch once.
@@ -294,8 +452,9 @@ impl HostClient {
     /// required like every /api route; the web shell's <img> rides the
     /// same-origin session instead).
     pub fn fetch_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        if !path.starts_with("/api/") {
-            return Err(format!("refusing non-API image path {path}"));
+        if !(path.starts_with("/api/") || path.starts_with("/ext-static/")
+            || path.starts_with("/ext-data/")) {
+            return Err(format!("refusing non-host image path {path}"));
         }
         let (status, bytes) = self.request_bytes("GET", path, None, true)?;
         if status >= 400 {
@@ -316,6 +475,29 @@ impl HostClient {
     pub fn unload(&mut self, ext_id: &str) {
         let path = format!("/api/extensions/{}/unload", url_escape(ext_id));
         let _ = self.request("POST", &path, Some(&json!({})), true);
+    }
+
+    /// GET /api/extensions/<id>/active: scene-freeze keep-alive state.
+    pub fn extension_active(&mut self, ext_id: &str)
+                            -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/active", url_escape(ext_id));
+        self.get(&path)
+    }
+
+    /// POST /api/extensions/<id>/permissions/escalation: grant or deny an
+    /// escalation for one method (once or always).
+    pub fn grant_escalation(&mut self, ext_id: &str, method: &str, once: bool)
+                            -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/permissions/escalation",
+                           url_escape(ext_id));
+        self.post(&path, &json!({ "method": method, "grant": true, "once": once }))
+    }
+
+    /// POST /api/extensions/<id>/active: pin or unpin "Keep active".
+    pub fn set_extension_active(&mut self, ext_id: &str, pinned: bool)
+                                -> Result<Value, String> {
+        let path = format!("/api/extensions/{}/active", url_escape(ext_id));
+        self.post(&path, &json!({ "pinned": pinned, "reason": "keep active" }))
     }
 
     /// Persist one scene's widget layout (PUT /api/scenes/<id>/widgets).
@@ -715,6 +897,11 @@ fn parse_widget(w: &Value) -> WidgetDef {
         id: str_of(w, "id"),
         kind: w.get("type").and_then(|t| t.as_str())
             .unwrap_or("text").to_string(),
+        children: w.get("children").and_then(|c| c.as_array())
+            .map(|list| list.iter().map(parse_widget).collect())
+            .unwrap_or_default(),
+        style: w.get("style").or_else(|| w.get("props"))
+            .cloned().unwrap_or(Value::Null),
         label: str_of(w, "label"),
         action: str_of(w, "action"),
         click_action: w.get("click_action").and_then(|c| c.as_str())
@@ -731,17 +918,198 @@ fn parse_widget(w: &Value) -> WidgetDef {
         fields,
         config_action: str_of(w, "config_action"),
         save_action: str_of(w, "save_action"),
+        data_key: {
+            let k = str_of(w, "data_key");
+            if k.is_empty() { str_of(w, "items_key") } else { k }
+        },
+        options: w.get("options").and_then(|o| o.as_array())
+            .map(|opts| opts.iter().map(|o| {
+                if let Some(s) = o.as_str() {
+                    (s.to_string(), Value::String(s.to_string()))
+                } else {
+                    let label = o.get("label").and_then(|l| l.as_str())
+                        .map(|l| l.to_string())
+                        .unwrap_or_else(|| str_of(o, "value"));
+                    (label, o.get("value").cloned().unwrap_or_else(|| o.clone()))
+                }
+            }).collect()).unwrap_or_default(),
+        types: w.get("types").cloned().unwrap_or(Value::Null),
         icon: w.get("icon").and_then(|i| i.as_str())
             .unwrap_or("settings").to_string(),
         position: w.get("position").and_then(|i| i.as_str())
             .unwrap_or("top-right").to_string(),
+        method: str_of(w, "method").to_ascii_uppercase(),
+        data: w.get("data").cloned().unwrap_or(Value::Null),
+        show_result: w.get("show_result").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        value_path: str_of(w, "value_path"),
+        format: str_of(w, "format"),
+        watch_action: str_of(w, "watch_action"),
+        button_icon: str_of(w, "button_icon"),
+        from_input: str_of(w, "from_input"),
+        input_map: w.get("inputs").and_then(|m| m.as_object())
+            .map(|obj| obj.iter().filter_map(|(k, v)| {
+                v.as_str().map(|s| (k.clone(), s.to_string()))
+            }).collect()).unwrap_or_default(),
+        item_action: str_of(w, "item_action"),
+        item_field: str_of(w, "item_field"),
+        delete_action: str_of(w, "delete_action"),
+        delete_field: str_of(w, "delete_field"),
+        toggle_state: str_of(w, "toggle_state"),
+        default_value: w.get("default").or_else(|| w.get("value"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }).unwrap_or_default(),
+        open_dialog: str_of(w, "open_dialog"),
+        close_dialog: w.get("close_dialog").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        fill_input: str_of(w, "fill_input"),
+        fill_value_path: str_of(w, "fill_value_path"),
+        window_action: str_of(w, "window_action"),
+        audio_action: str_of(w, "audio_action"),
+        play_action: str_of(w, "play_action"),
+        row_action: str_of(w, "row_action"),
+        row_action_icon: str_of(w, "row_action_icon"),
+        row_action_hide_field: str_of(w, "row_action_hide_field"),
+        slot: {
+            let s = str_of(w, "slot");
+            if s.is_empty() { str_of(w, "result_slot") } else { s }
+        },
+        slot_from_item: str_of(w, "slot_from_item"),
+        slot_append: w.get("slot_append").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        delete_local: w.get("delete_local").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        delete_batch: w.get("delete_batch").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        filter_input: str_of(w, "filter_input"),
+        auto_run: w.get("auto_run").and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        select_key: str_of(w, "select_key"),
+        from_selection: str_of(w, "from_selection"),
+        drag_action: str_of(w, "drag_action"),
+        state_key: str_of(w, "state_key"),
+        state_value: str_of(w, "state_value"),
+        state_cycle: w.get("state_cycle").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string()))
+                 .collect()).unwrap_or_default(),
+        item_payload: w.get("item_payload").cloned().unwrap_or(Value::Null),
+        delete_payload: w.get("delete_payload").cloned().unwrap_or(Value::Null),
+        query_inputs: w.get("query_inputs").and_then(|m| m.as_object())
+            .map(|obj| obj.iter().filter_map(|(k, v)| {
+                v.as_str().map(|s| (k.clone(), s.to_string()))
+            }).collect()).unwrap_or_default(),
+        from_slot: str_of(w, "from_slot"),
+        from_action: str_of(w, "from_action"),
+        file_action: str_of(w, "file_action"),
+        file_field: str_of(w, "file_field"),
+        path_input: str_of(w, "path_input"),
+        cell_color_action: str_of(w, "cell_color_action"),
+        cell_color_path: str_of(w, "cell_color_path"),
+        default_from_slot: str_of(w, "default_from_slot"),
+        json_inputs: w.get("json_inputs").and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()).unwrap_or_default(),
+        write_action: str_of(w, "write_action"),
+        export_action: str_of(w, "export_action"),
+        confirm_text: str_of(w, "confirm_text"),
+        slot_payload: w.get("slot_payload").and_then(|m| m.as_object())
+            .map(|obj| obj.iter().map(|(k, v)| (
+                k.clone(), v.as_str().unwrap_or("").to_string()
+            )).collect()).unwrap_or_default(),
     }
+}
+
+fn parse_dialogs(v: Option<&Value>) -> HashMap<String, DialogDef> {
+    v.and_then(|d| d.as_object())
+        .map(|obj| obj.iter().map(|(id, d)| {
+            let def = DialogDef {
+                title: d.get("title").and_then(|t| t.as_str())
+                    .unwrap_or(id).to_string(),
+                width: d.get("width").and_then(|w| w.as_f64())
+                    .unwrap_or(360.0) as f32,
+                height: d.get("height").and_then(|h| h.as_f64())
+                    .unwrap_or(300.0) as f32,
+                widgets: d.get("widgets").and_then(|w| w.as_array())
+                    .map(|list| list.iter().map(parse_widget).collect())
+                    .unwrap_or_default(),
+            };
+            (id.clone(), def)
+        }).collect())
+        .unwrap_or_default()
+}
+
+/// Insert `extra` right after the widget with `id`, searching the tree.
+fn insert_after(list: &mut Vec<WidgetDef>, anchor: &str,
+                extra: &[WidgetDef]) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].id == anchor {
+            for (k, w) in extra.iter().enumerate() {
+                list.insert(i + 1 + k, w.clone());
+            }
+            return true;
+        }
+        if insert_after(&mut list[i].children, anchor, extra) { return true; }
+        i += 1;
+    }
+    false
 }
 
 pub fn parse_extensions(v: &Value) -> Vec<Extension> {
     let mut out = Vec::new();
     if let Some(obj) = v.as_object() {
         for (id, e) in obj {
+            let raw_widgets = e.get("widgets").and_then(|w| w.as_array())
+                .cloned().unwrap_or_default();
+            // Native-only metadata (hide_header + dialogs) can travel as a
+            // `__native_meta` item in widgets, so hosts that filter unknown
+            // manifest keys still deliver it; top-level fields win too.
+            let meta = raw_widgets.iter().find(|w| {
+                w.get("type").and_then(|t| t.as_str()) == Some("__native_meta")
+            }).cloned();
+            // A `__native_meta.native_widgets` array is the native-only layout
+            // tree: the shared `widgets` list stays web-compatible while native
+            // renders its own declarative tree.
+            let native_list = meta.as_ref()
+                .and_then(|m| m.get("native_widgets"))
+                .and_then(|x| x.as_array()).cloned();
+            let mut widgets: Vec<WidgetDef> = match native_list {
+                Some(ref list) => list.iter().map(parse_widget).collect(),
+                None => raw_widgets.iter()
+                    .filter(|w| {
+                        w.get("type").and_then(|t| t.as_str()) != Some("__native_meta")
+                    })
+                    .map(parse_widget).collect(),
+            };
+            // `__native_meta.native_insert_after`: native-only widgets placed
+            // right after a named widget of the shared tree, so a small native
+            // extra does not force duplicating the whole layout (which is
+            // what `native_widgets` does: it replaces the shared list).
+            if native_list.is_none() {
+                if let Some(ins) = meta.as_ref()
+                    .and_then(|m| m.get("native_insert_after"))
+                    .and_then(|x| x.as_object()) {
+                    for (anchor, list) in ins {
+                        if let Some(arr) = list.as_array() {
+                            let extra: Vec<WidgetDef> = arr.iter()
+                                .map(parse_widget).collect();
+                            insert_after(&mut widgets, anchor, &extra);
+                        }
+                    }
+                }
+            }
+            let mut dialogs = parse_dialogs(e.get("dialogs"));
+            if let Some(m) = &meta {
+                for (k, v) in parse_dialogs(m.get("dialogs")) {
+                    dialogs.entry(k).or_insert(v);
+                }
+            }
+            let hide_header = e.get("hide_header").and_then(|v| v.as_bool())
+                .or_else(|| meta.as_ref().and_then(|m| m.get("hide_header"))
+                    .and_then(|v| v.as_bool()))
+                .unwrap_or(false);
             out.push(Extension {
                 id: id.clone(),
                 name: e.get("name").and_then(|n| n.as_str())
@@ -752,9 +1120,8 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                     .unwrap_or("general").to_string(),
                 icon: str_of(e, "icon"),
                 description: str_of(e, "description"),
-                widgets: e.get("widgets").and_then(|w| w.as_array())
-                    .map(|list| list.iter().map(parse_widget).collect())
-                    .unwrap_or_default(),
+                widgets,
+                dialogs,
                 menu_items: e.get("menu_items").and_then(|m| m.as_array())
                     .map(|list| list.iter()
                         .filter(|m| !str_of(m, "action").is_empty())
@@ -789,6 +1156,7 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                     .and_then(|n| n.as_u64()).unwrap_or(2) as usize,
                 grid_h: e.get("grid_size").and_then(|g| g.get("h"))
                     .and_then(|n| n.as_u64()).unwrap_or(2) as usize,
+                hide_header,
                 overlayable: e.get("overlayable")
                     .and_then(|n| n.as_bool()).unwrap_or(false),
             });
@@ -831,9 +1199,9 @@ mod tests {
     fn parses_scenes_one_based_to_zero_based() {
         let v = json!({"active":"scene_2","scenes":{
             "default":{"name":"Main","label":"home","cols":12,"rows":6,
-                "widgets":{"console":{"col":1,"row":1,"w":5,"h":4,"hidden":false}}},
+                "widgets":{"alpha":{"col":1,"row":1,"w":5,"h":4,"hidden":false}}},
             "scene_2":{"name":"Dev","label":"terminal","cols":12,"rows":6,
-                "widgets":{"fortune_cookie":{"col":5,"row":6,"w":2,"h":1}}}}});
+                "widgets":{"sample_ext":{"col":5,"row":6,"w":2,"h":1}}}}});
         let (scenes, active) = parse_scenes(&v);
         assert_eq!(active, "scene_2");
         assert_eq!(scenes[0].id, "default");
@@ -851,29 +1219,116 @@ mod tests {
     }
 
     #[test]
+    fn parses_nested_layout_children_and_style() {
+        let ext = parse_extensions(&json!({
+            "demo_layout":{"name":"Demo Layout","widgets":[
+                {"id":"root","type":"column","style":{"gap":8,"padding":"10px"},
+                 "children":[
+                    {"id":"head","type":"row","style":{"height":32,"justify":"space-between"},
+                     "children":[
+                        {"id":"title","type":"heading","label":"Demo"},
+                        {"id":"go","type":"button","label":"Go","action":"run"}
+                     ]},
+                    {"id":"body","type":"grid","style":{"columns":2,"gap":6,"grow":1},
+                     "children":[
+                        {"id":"a","type":"text","label":"A","action":"get_a"},
+                        {"id":"b","type":"badge","label":"B","action":"get_b"}
+                     ]}
+                 ]}
+            ]}}));
+        assert_eq!(ext.len(), 1);
+        let root = &ext[0].widgets[0];
+        assert_eq!(root.kind, "column");
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.style["gap"], 8);
+        let head = &root.children[0];
+        assert_eq!(head.children.len(), 2);
+        assert_eq!(head.children[0].kind, "heading");
+        assert_eq!(head.children[1].action, "run");
+        assert_eq!(root.children[1].style["columns"], 2);
+    }
+
+    #[test]
     fn parses_extensions_and_marketplace() {
         let ext = parse_extensions(&json!({
-            "fortune_cookie":{"name":"Fortune Cookie","version":"1.1",
+            "sample_ext":{"name":"Sample Ext","version":"1.1",
                 "author":"RoftCore","category":"fun","pending":true,
-                "icon":"circle","description":"Random fortunes",
+                "icon":"circle","description":"Sample data",
                 "refresh_interval":0,
                 "widgets":[{"id":"fortune","type":"text","label":"",
-                             "action":"get_fortune"}],
-                "menu_items":[{"label":"New fortune",
-                                "action":"get_fortune"}]}}));
+                             "action":"get_value"}],
+                "menu_items":[{"label":"New value",
+                                "action":"get_value"}]}}));
         assert_eq!(ext.len(), 1);
         assert!(ext[0].pending);
         assert_eq!(ext[0].icon, "circle");
-        assert_eq!(ext[0].description, "Random fortunes");
+        assert_eq!(ext[0].description, "Sample data");
         assert_eq!(ext[0].refresh_interval_ms, 0);
-        assert_eq!(ext[0].widgets[0].action, "get_fortune");
-        assert_eq!(ext[0].menu_items[0].label, "New fortune");
+        assert_eq!(ext[0].widgets[0].action, "get_value");
+        assert_eq!(ext[0].menu_items[0].label, "New value");
         let mkt = parse_marketplace(&json!({"extensions":[
-            {"id":"console","name":"Console","version":"3.1",
-             "description":"PTY","platform_compatible":false},
+            {"id":"alpha","name":"Sample App","version":"3.1",
+             "description":"Tool","platform_compatible":false},
             {"name":"no id, skipped"}]}));
         assert_eq!(mkt.len(), 1);
         assert!(!mkt[0].platform_compatible);
+    }
+
+    #[test]
+    fn parses_native_meta_dialogs_and_hide_header() {
+        let v = json!({"ext_x": {
+            "name": "Ext X", "widgets": [
+                {"id": "__native_meta", "type": "__native_meta",
+                 "hide_header": true,
+                 "dialogs": {"settings": {"title": "Settings",
+                    "width": 340, "height": 220,
+                    "widgets": [{"id": "root", "type": "column",
+                                 "children": [{"id": "c", "type": "choice",
+                                    "options": ["a", "b"], "default": "b"}]}]}}},
+                {"id": "root", "type": "column", "children": []}
+            ]}});
+        let ex = parse_extensions(&v);
+        assert_eq!(ex[0].widgets.len(), 1);
+        assert_eq!(ex[0].widgets[0].kind, "column");
+        assert!(ex[0].hide_header);
+        let d = ex[0].dialogs.get("settings").unwrap();
+        assert_eq!(d.title, "Settings");
+        assert_eq!(d.widgets.len(), 1);
+        assert_eq!(d.widgets[0].children[0].options.len(), 2);
+        assert_eq!(d.widgets[0].children[0].default_value, "b");
+    }
+
+    #[test]
+    fn native_insert_after_appends_to_shared_tree() {
+        let v = json!({
+            "ext_y": {"name": "Ext Y", "widgets": [
+                {"id": "__native_meta", "type": "__native_meta",
+                 "native_insert_after": {"bar": [
+                    {"id": "queue", "type": "row", "children": [
+                        {"id": "q_dot", "type": "dot"}]}]}},
+                {"id": "root", "type": "column", "children": [
+                    {"id": "top", "type": "row"},
+                    {"id": "bar", "type": "row"},
+                    {"id": "tail", "type": "row"}]}
+            ]},
+            "ext_z": {"name": "Ext Z", "widgets": [
+                {"id": "__native_meta", "type": "__native_meta",
+                 "native_insert_after": {"missing": [
+                    {"id": "nope", "type": "row"}]}},
+                {"id": "root", "type": "column", "children": [
+                    {"id": "only", "type": "row"}]}
+            ]}});
+        let ex = parse_extensions(&v);
+        let by_id = |id: &str| ex.iter().find(|e| e.id == id).unwrap();
+        let y = by_id("ext_y");
+        let ids: Vec<&str> = y.widgets[0].children.iter()
+            .map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["top", "bar", "queue", "tail"]);
+        assert_eq!(y.widgets[0].children[2].children[0].kind, "dot");
+        // Unknown anchor: nothing inserted, no panic.
+        let z = by_id("ext_z");
+        assert_eq!(z.widgets[0].children.len(), 1);
+        assert_eq!(z.widgets[0].children[0].id, "only");
     }
 
     #[test]
