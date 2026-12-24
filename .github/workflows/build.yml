@@ -2,7 +2,7 @@ name: Build CoreFrame
 
 on:
   push:
-    branches: ['main', 'development']
+    branches: ['main', 'development', 'cf-native']
     tags: ['v*']
   workflow_dispatch:
 
