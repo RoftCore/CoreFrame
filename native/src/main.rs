@@ -33,6 +33,8 @@ mod toolmenu;
 mod hotkey;
 mod layout;
 mod audio;
+mod emoji;
+mod procicon;
 
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -62,6 +64,43 @@ const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(0x66, 0x44, 0xff);
 
 fn alpha(c: egui::Color32, a: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// CSS opacity: scale the colour's own alpha (disabled icon buttons).
+/// Paint opacity for a button: the declared `:disabled` opacity
+/// while disabled (1.0 when the web declares no dimming, so a plain
+/// disabled button stays full white like the host reset), else the
+/// base opacity. Hand-written declarative widgets carry no
+/// disabled_opacity and keep the host .widget-btn:disabled 0.5.
+fn button_opacity(st: &BoxStyle, disabled: bool) -> f32 {
+    if disabled {
+        st.disabled_opacity.unwrap_or_else(|| st.opacity.min(0.5))
+    } else { st.opacity }
+}
+
+/// Button label face: CSS font-weight 600 paints bold in the web;
+/// the button path must use the bold face like headings do, and
+/// measure with it too.
+fn button_font(st: &BoxStyle, fs: f32) -> egui::FontId {
+    if st.bold {
+        egui::FontId::new(fs, egui::FontFamily::Name("bold".into()))
+    } else if st.mono.unwrap_or(true) { mono(fs) } else { sans(fs) }
+}
+
+fn dim(c: egui::Color32, opacity: f32) -> egui::Color32 {
+    if opacity >= 1.0 { return c; }
+    // Color32 channels are premultiplied: rgba(255,255,255,0.1)
+    // stores r=25, a=25. Rebuilding via from_rgba_unmultiplied(r,g,b,
+    // a*opacity) premultiplies a second time (r -> ~1), so a disabled
+    // translucent box vanished instead of dimming (metadata download
+    // button: web box +10 over the card, native +1). Scale every
+    // premultiplied channel by the opacity instead.
+    let o = opacity.clamp(0.0, 1.0);
+    egui::Color32::from_rgba_premultiplied(
+        (c.r() as f32 * o) as u8,
+        (c.g() as f32 * o) as u8,
+        (c.b() as f32 * o) as u8,
+        (c.a() as f32 * o) as u8)
 }
 // rgba(0,212,255,0.1) widget border, 0.25 on hover (components.css)
 fn widget_border(hovered: bool) -> egui::Color32 {
@@ -232,6 +271,14 @@ struct App {
     /// widget has been painted at least once.
     wait_widget: Option<String>,
     seen_widgets: HashSet<String>,
+    /// `autofocus` controls already focused since they appeared, and
+    /// those painted last frame: a control that disappears (dialog
+    /// closed) is forgotten, so reopening focuses it again like the
+    /// web, while a visible one never steals focus back.
+    autofocus_seen: HashSet<String>,
+    autofocus_painted: HashSet<String>,
+    autofocus_painted_prev: HashSet<String>,
+    autofocus_last: Option<(String, u32)>,
     // Context menus + panels (scene/card/empty right-click, icon picker,
     // size editor, delete confirmation, hidden widgets, action result).
     ctx_menu: Option<CtxMenu>,
@@ -262,6 +309,10 @@ struct App {
     /// Cached measured content height per repeat (`ext/widget`), kept across
     /// frames because the action value arrives after the first layout.
     repeat_heights: HashMap<String, f32>,
+    /// Per-item icon URLs from a column `icon_action` (cache key ->
+    /// data URL/path, `None` while loading or after an error, so a
+    /// missing icon is requested once, not every frame).
+    item_images: HashMap<String, Option<String>>,
     /// Manifest dialog/toolmenu currently open: (ext_id, dialog_id).
     dialog_open: Option<(String, String)>,
     /// Destructive action waiting for the user's confirmation.
@@ -291,6 +342,9 @@ struct App {
     img_edit: HashMap<String, ImgEdit>,
     /// Cell a drag started on, per `image_grid` widget (for `drag_action`).
     grid_drag: HashMap<String, usize>,
+    /// Press-and-hold buttons currently held (`ext/widget` -> state),
+    /// so pointerdown fires once and pointerup/leave fires the release.
+    hold_state: HashMap<String, HoldState>,
     /// Editable rows per `array_editor` widget.
     array_edit: HashMap<String, ArrayState>,
     /// Debounced autosave state per `auto_run` button
@@ -309,12 +363,20 @@ struct App {
     /// Last POST-poll time per `ext\0action` (invalidate_values must not
     /// turn a terminal poll into a per-frame request).
     term_polled: HashMap<String, Instant>,
+    /// Terminals whose xterm cursor has been initialised by a first
+    /// focus (or alternate-buffer switch): before that the web paints
+    /// no cursor at all, not even the inactive outline.
+    term_cursor_initialized: HashSet<String>,
+    /// A terminal_live held keyboard focus last frame: global
+    /// shortcuts (Ctrl+K palette) must not steal its keystrokes.
+    term_focused: bool,
     // Per-extension "Keep active" (scene_freeze) state for the widget menu.
     keep_active: HashMap<String, bool>,
     /// In-flight button actions (`ext\0action` -> started), painted as a
     /// busy state so a slow action never looks like a dead button.
     pending: HashMap<String, Instant>,
     chart_hist: HashMap<String, Vec<f32>>,
+    chart_hist_dirty_since: Option<Instant>,
     images: HashMap<String, Option<egui::TextureHandle>>,
     act_tx: Sender<ActCmd>,
     act_rx: Receiver<ActMsg>,
@@ -691,6 +753,8 @@ impl App {
             hotkey_combo, hotkey_status: "registering".into(),
             simulate_drag, simulate_drag_done: false,
             drag_when, seen_widgets: HashSet::new(),
+            autofocus_seen: HashSet::new(), autofocus_painted: HashSet::new(),
+            autofocus_painted_prev: HashSet::new(), autofocus_last: None,
             wait_widget,
             sim_steps, sim_i: 0, sim_phase: 0, sim_due: 220,
             scroll_off: HashMap::new(),
@@ -708,6 +772,7 @@ impl App {
             item_stack: Vec::new(),
             path_stack: Vec::new(),
             repeat_heights: HashMap::new(),
+            item_images: HashMap::new(),
             dialog_open: None,
             confirm_run: None,
             escalation: None,
@@ -722,6 +787,7 @@ impl App {
             img_edit_cache: HashMap::new(),
             img_edit: HashMap::new(),
             grid_drag: HashMap::new(),
+            hold_state: HashMap::new(),
             array_edit: HashMap::new(),
             autorun: HashMap::new(),
             arr_scroll: HashMap::new(),
@@ -730,9 +796,12 @@ impl App {
             key_popup: None,
             img_byte_req: HashMap::new(),
             term_polled: HashMap::new(),
+            term_cursor_initialized: HashSet::new(),
+            term_focused: false,
             keep_active: HashMap::new(),
             pending: HashMap::new(),
-            chart_hist: HashMap::new(),
+            chart_hist: layout::load_chart_history(),
+            chart_hist_dirty_since: None,
             images: HashMap::new(),
             act_tx: channel().0, act_rx: channel().1,
             toolmenu: None, tool_anchor: egui::pos2(1560.0, 40.0),
@@ -971,6 +1040,12 @@ impl App {
         self.pump_actions(ctx);
     }
 
+    fn flush_chart_history(&mut self) {
+        if self.chart_hist_dirty_since.take().is_some() {
+            let _ = layout::save_chart_history(&self.chart_hist);
+        }
+    }
+
     /// Drain the extension-action worker: widget values, button/menu
     /// results, host images.
     fn pump_actions(&mut self, ctx: &egui::Context) {
@@ -995,6 +1070,10 @@ impl App {
                                     .entry(key.clone()).or_default();
                                 hist.push(n);
                                 if hist.len() > 30 { hist.remove(0); }
+                                if self.chart_hist_dirty_since.is_none() {
+                                    self.chart_hist_dirty_since =
+                                        Some(Instant::now());
+                                }
                             }
                             entry.value = Some(v);
                         }
@@ -1019,18 +1098,36 @@ impl App {
                                 .unwrap_or_else(|| v.clone());
                             let mut handled = false;
                             if let Some(key) = &input_key {
-                                if let Some(slot) = key.strip_prefix("slot:") {
+                                if let Some(cache_key) =
+                                    key.strip_prefix("itemimg:") {
+                                    // Per-item icon URL: cache it, no
+                                    // toast and no value invalidation
+                                    // (that would refetch the table
+                                    // once per icon).
+                                    let url = value.as_str()
+                                        .map(|s| s.to_string())
+                                        .filter(|s| !s.is_empty());
+                                    self.item_images.insert(
+                                        cache_key.to_string(), url);
+                                    handled = true;
+                                } else if let Some(slot) = key.strip_prefix("slot:") {
                                     // `slot:name|append` accumulates results
                                     // into an array (multi-file drops).
-                                    let (slot, append) = slot.split_once('|')
-                                        .map(|(a, b)| (a, b == "append"))
-                                        .unwrap_or((slot, false));
+                                    let (slot, mode) = slot.split_once('|')
+                                        .map(|(a, b)| (a, b))
+                                        .unwrap_or((slot, ""));
                                     let sk = format!("{}/{}", ext, slot);
-                                    if append {
+                                    if mode == "append" || mode == "prepend" {
                                         let mut arr = self.slots.get(&sk)
                                             .and_then(|v| v.as_array()).cloned()
                                             .unwrap_or_default();
-                                        arr.push(value.clone());
+                                        // Web insertBefore(firstChild):
+                                        // newest result first.
+                                        if mode == "prepend" {
+                                            arr.insert(0, value.clone());
+                                        } else {
+                                            arr.push(value.clone());
+                                        }
                                         self.slots.insert(sk,
                                             serde_json::Value::Array(arr));
                                     } else {
@@ -1063,7 +1160,17 @@ impl App {
                                 }
                             }
                             if !handled {
-                                if show_result {
+                                if show_result
+                                    && value.get("saved").is_some()
+                                    && value.get("total").is_some() {
+                                    // Batch save: web toasts
+                                    // `Saved 3/3 to <folder>`, not a
+                                    // raw JSON result panel.
+                                    if let Some(summary) =
+                                        result_summary(&value) {
+                                        self.toast(summary);
+                                    }
+                                } else if show_result {
                                     self.tool_scroll = 0.0;
                                     self.result_panel = Some((
                                         label.clone(),
@@ -1113,10 +1220,16 @@ impl App {
                                     entry.error = Some(e.clone());
                                 }
                             }
+                            let is_itemimg = input_key.as_ref()
+                                .map(|k| k.starts_with("itemimg:"))
+                                .unwrap_or(false);
                             let special = is_value || input_key.as_ref().map(|k| {
                                 k.starts_with("slot:") || k.starts_with("fill:")
                             }).unwrap_or(false);
-                            if special {
+                            if is_itemimg {
+                                // Icon stays blank; the cache entry
+                                // already prevents a retry loop.
+                            } else if special {
                                 self.toast(format!("{label}: {e}"));
                             } else if show_result {
                                 self.tool_scroll = 0.0;
@@ -1129,8 +1242,17 @@ impl App {
                             }
                         }
                     }
-                    // Whatever the action changed, the card re-reads it.
-                    self.invalidate_values(&ext);
+                    // Whatever the action changed, the card re-reads it
+                    // (icon fetches changed nothing). A `value:` run is
+                    // a data fetch (query_inputs POST), not a mutation:
+                    // invalidating cleared query_sent, so the widget
+                    // re-POSTed on the response, forever.
+                    if !input_key.as_ref()
+                        .map(|k| k.starts_with("itemimg:")
+                             || k.starts_with("value:"))
+                        .unwrap_or(false) {
+                        self.invalidate_values(&ext);
+                    }
                 }
                 ActMsg::Active { ext, pinned, result } => {
                     match result {
@@ -1299,8 +1421,10 @@ impl App {
             return false;
         }
         let vis = sty_val(&w.style, &["visible_when", "visibleWhen"]).cloned();
+        let vis_any = sty_val(&w.style, &["visible_when_any", "visibleWhenAny"])
+            .cloned();
         let hide = sty_val(&w.style, &["hide_when", "hideWhen"]).cloned();
-        if vis.is_none() && hide.is_none() {
+        if vis.is_none() && vis_any.is_none() && hide.is_none() {
             return true;
         }
         let cond_action = {
@@ -1318,8 +1442,12 @@ impl App {
             }).unwrap_or(false)
         });
         // `$data:<action>.<path>`: fetch the action and keep the resolved value.
+        // `{widget-id}` segments resolve from sibling inputs, like value_path.
         let mut data_values: HashMap<String, serde_json::Value> = HashMap::new();
-        for cond in [&vis, &hide].into_iter().flatten() {
+        let vis_any_conds: Vec<serde_json::Value> = vis_any.as_ref()
+            .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for cond in [&vis, &hide].into_iter().flatten()
+            .chain(vis_any_conds.iter()) {
             let Some(obj) = cond.as_object() else { continue };
             for key in obj.keys() {
                 let Some(rest) = key.strip_prefix("$data:") else { continue };
@@ -1327,7 +1455,10 @@ impl App {
                 self.ensure_value(ext, action, w.poll_interval_ms.or(Some(800)));
                 let value = self.value_of(&ext.id, action)
                     .and_then(|s| s.value.clone())
-                    .map(|v| condition_data_value(&v, path))
+                    .and_then(|v| {
+                        resolve_path_templated(&v, path, &self.inputs, &ext.id)
+                            .cloned()
+                    })
                     .unwrap_or(serde_json::Value::Null);
                 data_values.insert(key.clone(), value);
             }
@@ -1390,15 +1521,100 @@ impl App {
         if let Some(c) = &vis {
             if !check(c, true) { return false; }
         }
+        if let Some(list) = vis_any.as_ref().and_then(|v| v.as_array()) {
+            // OR of conditions: a panel the web unhides both from its
+            // toggle button and when file results arrive.
+            if !list.iter().any(|c| check(c, false)) { return false; }
+        }
         if let Some(c) = &hide {
             if check(c, false) { return false; }
         }
         true
     }
 
+    /// Live disabled state: static flag plus `disabled_when` data
+    /// conditions (`undo.disabled = !state.undoable` in the web init).
+    fn widget_disabled(&mut self, ext: &Extension, w: &WidgetDef) -> bool {
+        if w.disabled { return true; }
+        let Some(cond) = sty_val(&w.style, &["disabled_when"]).cloned()
+        else { return false };
+        let Some(obj) = cond.as_object() else { return false };
+        for (key, expected) in obj {
+            // `$slot:results` (`dl.disabled = results.length === 0`)
+            // and `$state:key` gate on local state, like node_visible.
+            if let Some(rest) = key.strip_prefix("$slot:") {
+                let (slot, path) = rest.split_once('.').unwrap_or((rest, ""));
+                let actual = self.slots.get(&format!("{}/{slot}", ext.id))
+                    .map(|value| condition_data_value(value, path))
+                    .unwrap_or(serde_json::Value::Null);
+                if !condition_match(expected, &actual) { return false; }
+                continue;
+            }
+            if let Some(state_key) = key.strip_prefix("$state:") {
+                let cur = self.inputs
+                    .get(&format!("{}/state/{state_key}", ext.id))
+                    .cloned().unwrap_or_else(|| "0".into());
+                if !condition_match(expected, &serde_json::json!(cur)) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(rest) = key.strip_prefix("$data:") else { continue };
+            let (action, path) = rest.split_once('.').unwrap_or((rest, ""));
+            self.ensure_value(ext, action, w.poll_interval_ms.or(Some(800)));
+            let actual = self.value_of(&ext.id, action)
+                .and_then(|sv| sv.value.clone())
+                .and_then(|v| resolve_path(&v, path).cloned())
+                .unwrap_or(serde_json::Value::Null);
+            if !condition_match(expected, &actual) { return false; }
+        }
+        !obj.is_empty()
+    }
+
     /// Shared click handler for declarative buttons/controls/tiles: local
     /// toggle state, payload from a sibling field (`from_input`), static
     /// `data`, explicit POST or GET.
+    /// Press-and-hold phase for a button declaring
+    /// `press_action`/`release_action`: run that phase's action with
+    /// the button's usual payload (`inputs`/`data`, phase data wins).
+    /// Returns true while the button counts as held (for painting).
+    fn hold_button(&mut self, ext_id: &str, w: &WidgetDef,
+                   resp: &egui::Response, label: &str) -> bool {
+        if w.press_action.is_empty() && w.release_action.is_empty() {
+            return false;
+        }
+        let key = format!("{ext_id}/{}", w.id);
+        let state = self.hold_state.get(&key).copied()
+            .unwrap_or(HoldState::Idle);
+        let down_on = resp.is_pointer_button_down_on() && !w.disabled;
+        let (next, phase) = hold_transition(state, down_on, resp.hovered());
+        if next == HoldState::Idle {
+            self.hold_state.remove(&key);
+        } else {
+            self.hold_state.insert(key, next);
+        }
+        if let Some(phase) = phase {
+            let (action, data) = match phase {
+                HoldPhase::Press => (&w.press_action, &w.press_data),
+                HoldPhase::Release => (&w.release_action, &w.release_data),
+            };
+            if !action.is_empty() {
+                let mut phase_w = w.clone();
+                phase_w.action = action.clone();
+                if !data.is_null() { phase_w.data = data.clone(); }
+                if phase_w.method.is_empty() && !phase_w.input_map.is_empty() {
+                    phase_w.method = "POST".into();
+                }
+                if let Some((act, body)) = build_widget_action_payload(
+                        ext_id, &phase_w, &self.inputs, None) {
+                    self.run_action(ext_id, &act, body, label,
+                                    w.show_result, None);
+                }
+            }
+        }
+        next == HoldState::Held
+    }
+
     fn trigger_widget_action(&mut self, ext_id: &str, w: &WidgetDef,
                              label: &str, body_override: Option<serde_json::Value>) {
         // egui paints a frame twice when sizes settle: a click would run its
@@ -1436,6 +1652,85 @@ impl App {
         }
         if !w.window_action.is_empty() {
             self.toggle_floating(ext_id);
+            if w.action.is_empty() { return; }
+        }
+        if w.local_action == "remove_slot_item" {
+            // Result-card ×: drop this item from the local slot
+            // (web removeCard splices results and re-renders).
+            if let Some(ctx) = self.item_stack.last().cloned() {
+                let sk = format!("{ext_id}/{}", w.from_slot);
+                if let Some(arr) = self.slots.get_mut(&sk)
+                    .and_then(|v| v.as_array_mut()) {
+                    if let Some(pos) = arr.iter().position(|x| *x == ctx.value) {
+                        arr.remove(pos);
+                    }
+                }
+            }
+            if w.action.is_empty() { return; }
+        }
+        // External image-editor controls (web tool buttons beside a
+        // canvas): tool / undo / export act on the editor widget.
+        if let Some(rest) = w.local_action.strip_prefix("image_tool:") {
+            if let Some((tool, editor)) = rest.split_once(':') {
+                self.inputs.insert(
+                    format!("{ext_id}/state/img_tool_{editor}"),
+                    tool.to_string());
+                let e = self.img_edit
+                    .entry(format!("{ext_id}/{editor}")).or_default();
+                e.tool = match tool {
+                    "rect" => ImgTool::Rect,
+                    "blur" => ImgTool::Blur,
+                    "crop" => ImgTool::Crop,
+                    _ => ImgTool::Pen,
+                };
+            }
+            if w.action.is_empty() { return; }
+        }
+        if let Some(editor) = w.local_action.strip_prefix("image_undo:") {
+            self.img_edit.entry(format!("{ext_id}/{editor}"))
+                .or_default().strokes.pop();
+            if w.action.is_empty() { return; }
+        }
+        if let Some(editor) = w.local_action.strip_prefix("image_export:") {
+            // Web Guardar: POST canvas.toDataURL() + static data
+            // (title) to the save action, result into the slot.
+            let key = format!("{ext_id}/{editor}");
+            let src = self.img_edit.get(&key)
+                .map(|e| e.src.clone()).unwrap_or_default();
+            let data_url = self.img_edit_cache.get(&src).and_then(|src_img| {
+                let strokes = self.img_edit.get(&key)
+                    .map(|e| e.strokes.clone()).unwrap_or_default();
+                let (buf, cw, ch) =
+                    draw_strokes(&src_img.rgba, src_img.w, src_img.h, &strokes);
+                encode_png(&buf, cw as u32, ch as u32).map(|png| {
+                    format!("data:image/png;base64,{}", encode_base64(&png))
+                })
+            });
+            if let (Some(data_url), false) = (data_url, w.action.is_empty()) {
+                let mut obj = serde_json::Map::new();
+                if let Some(data) = w.data.as_object() {
+                    for (k, v) in data { obj.insert(k.clone(), v.clone()); }
+                }
+                let field = if w.input_name.is_empty() { "data_url" }
+                    else { &w.input_name };
+                obj.insert(field.to_string(),
+                           serde_json::Value::String(data_url));
+                let slot_key = if w.slot.is_empty() { None }
+                    else { Some(format!("slot:{}", w.slot)) };
+                self.run_action(ext_id, &w.action,
+                                Some(serde_json::Value::Object(obj)),
+                                label, false, slot_key);
+            } else {
+                self.toast("Sin imagen que guardar".to_string());
+            }
+            return;
+        }
+        if w.local_action == "reset" {
+            // Web reset button: clears loaded files/results locally.
+            let prefix = format!("{ext_id}/");
+            self.slots.retain(|k, _| !k.starts_with(&prefix));
+            self.inputs.retain(|k, _| !k.starts_with(&prefix));
+            self.selected.retain(|k, _| !k.starts_with(&prefix));
             if w.action.is_empty() { return; }
         }
         if w.close_dialog {
@@ -1511,7 +1806,13 @@ impl App {
                 for (k, wid) in &w.input_map {
                     let text = self.inputs.get(&format!("{ext_id}/{wid}"))
                         .cloned().unwrap_or_default();
-                    let val = if w.json_inputs.contains(k) {
+                    // Checkbox state lives under `check/<id>` ("1"/"0");
+                    // send a real bool, not "" or the truthy "0".
+                    let check = self.inputs
+                        .get(&format!("{ext_id}/check/{wid}"));
+                    let val = if let Some(on) = check {
+                        serde_json::Value::Bool(on == "1")
+                    } else if w.json_inputs.contains(k) {
                         serde_json::from_str(&text)
                             .unwrap_or(serde_json::Value::String(text))
                     } else {
@@ -1522,6 +1823,22 @@ impl App {
                 Some(serde_json::Value::Object(obj))
             } else { None }
         } else { None };
+        // `data` templates: `{path}` from the repeat item in scope
+        // (repo Terminal/Abrir), `{downloads.folder}` from the data
+        // action's value (delegated `data-act` dispatch).
+        let body_override = body_override.or_else(|| {
+            if w.input_map.is_empty() && w.from_input.is_empty()
+                && w.data.to_string().contains('{') {
+                let item = self.item_stack.last().map(|ctx| ctx.value.clone());
+                let data_value = if w.data_from_action.is_empty() { None }
+                    else {
+                        self.value_of(ext_id, &w.data_from_action)
+                            .and_then(|s| s.value.clone())
+                    };
+                Some(expand_data_templates(&w.data, item.as_ref(),
+                                           data_value.as_ref()))
+            } else { None }
+        });
         let payload = if let Some(body) = slot_body {
             Some((w.action.clone(), Some(body)))
         } else {
@@ -1647,8 +1964,37 @@ impl App {
             return None;
         }
         let key = format!("{}/{}", ext.id, ch.id);
-        self.ensure_value(ext, &ch.action, ch.poll_interval_ms);
         let st = BoxStyle::parse(&ch.style);
+        // A repeat fed from a local slot (e.g. file_action results) is
+        // empty until the slot fills: it must take no space, not the
+        // generic 60%-of-parent estimate, or it pushes siblings (the
+        // centred icon row) away from where the web puts them.
+        if !ch.from_slot.is_empty() {
+            // A click-result slot holds the whole response object;
+            // `data_key` picks its list (`ops`), like an action value.
+            let arr = match self.slots.get(&format!("{}/{}", ext.id, ch.from_slot)) {
+                Some(v) if !ch.data_key.is_empty() =>
+                    data_array(v, &ch.data_key, &ch.style).unwrap_or_default(),
+                Some(serde_json::Value::Array(a)) => a.clone(),
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            };
+            if arr.is_empty() {
+                let empty = sty_val(&ch.style, &["empty_text", "emptyText"])
+                    .and_then(|x| x.as_str()).unwrap_or("");
+                return Some(if empty.is_empty() { 0.0 } else { 18.0 });
+            }
+            let gap = st.gap.unwrap_or(4.0);
+            let inner = (parent_w - st.pad_l - st.pad_r).max(1.0);
+            let mut total = 0.0f32;
+            for _item in &arr {
+                let item_h: f32 = ch.children.iter()
+                    .map(|child| estimate_node_height(child, inner)).sum();
+                total += item_h.max(20.0) + gap;
+            }
+            return Some(st.pad_t + st.pad_b + total);
+        }
+        self.ensure_value(ext, &ch.action, ch.poll_interval_ms);
         let value = self.value_of(&ext.id, &ch.action)
             .and_then(|s| s.value.clone());
         if let Some(value) = value {
@@ -1663,7 +2009,16 @@ impl App {
                     .map(|child| estimate_node_height(child, inner)).sum();
                 total += item_h.max(20.0) + gap;
             }
-            let measured = (st.pad_t + st.pad_b + total).max(20.0);
+            // An empty chunk repeat (no agenda today) takes no space
+            // unless it declares an empty text; a 20px floor left a
+            // visible gap between its siblings.
+            let empty = sty_val(&ch.style, &["empty_text", "emptyText"])
+                .and_then(|x| x.as_str()).unwrap_or("");
+            let measured = if arr.is_empty() {
+                if empty.is_empty() { 0.0 } else { 18.0 }
+            } else {
+                (st.pad_t + st.pad_b + total).max(20.0)
+            };
             self.repeat_heights.insert(key.clone(), measured);
             return Some(measured);
         }
@@ -1679,7 +2034,7 @@ impl App {
                          body: serde_json::Value, poll_interval_ms: Option<u64>) {
         if !self.connected || action.is_empty() { return; }
         let key = format!("{}\0{}", ext.id, action);
-        let interval = poll_interval_ms.unwrap_or(ext.refresh_interval_ms).max(500);
+        let interval = poll_interval_ms.unwrap_or(ext.refresh_interval_ms).max(100);
         let due = self.term_polled.get(&key)
             .map(|t| t.elapsed() > Duration::from_millis(interval))
             .unwrap_or(true);
@@ -1752,17 +2107,85 @@ impl App {
                           ch: &WidgetDef, avail_w: f32) -> f32 {
         if !matches!(ch.kind.as_str(), "heading" | "title" | "paragraph" |
                      "subtitle" | "muted" | "caption" | "count" | "status_text") {
+            let st = BoxStyle::parse(&ch.style);
+            // Containers measure their resolved content, not the raw
+            // template labels estimate_node_width sums: the dev_deck
+            // pid span lives in a nested row, so `pid {pid}` (9 chars)
+            // sized the box and a 5-digit pid truncated to `pid......`
+            // while the web flex row gave it its real width. Hidden
+            // descendants were already pruned by the layout caller.
+            let kind = if is_layout_kind(&ch.kind) || !ch.children.is_empty() {
+                effective_layout_kind(ch)
+            } else { ch.kind.as_str() };
+            if st.width.is_none() && st.basis.is_none()
+                && matches!(kind, "row" | "column" | "section" | "card"
+                            | "center" | "details")
+                && !ch.children.is_empty() {
+                let inner = (avail_w - st.pad_l - st.pad_r).max(0.0);
+                let widths: Vec<f32> = ch.children.iter()
+                    .filter(|c| !is_absolute(c))
+                    .map(|c| self.natural_node_width(p, ext, c, inner))
+                    .collect();
+                let body = if kind == "row" {
+                    let gap = st.gap.unwrap_or(6.0);
+                    widths.iter().sum::<f32>()
+                        + gap * widths.len().saturating_sub(1) as f32
+                } else {
+                    widths.into_iter().fold(0.0f32, f32::max)
+                };
+                let mut out = (body + st.pad_l + st.pad_r).max(0.0);
+                if let Some(minw) = st.min_w {
+                    out = out.max(minw.resolve(avail_w));
+                }
+                if let Some(maxw) = st.max_w {
+                    out = out.min(maxw.resolve(avail_w));
+                }
+                return out;
+            }
+            // Non-text leaves in a repeat (button/badge/field) carry
+            // `{field}` templates too; measure the resolved label.
+            if let Some(ctx) = self.item_stack.last() {
+                if ch.label.contains('{') || ch.placeholder.contains('{')
+                    || ch.label_segments.iter().any(|(t, _)| t.contains('{')) {
+                    let mut resolved = ch.clone();
+                    resolved.label = apply_item_template(&resolved.label,
+                                                         &ctx.value);
+                    resolved.placeholder =
+                        apply_item_template(&resolved.placeholder, &ctx.value);
+                    for (text, _) in &mut resolved.label_segments {
+                        *text = apply_item_template(text, &ctx.value);
+                    }
+                    return estimate_node_width(p, &resolved, avail_w);
+                }
+            }
             return estimate_node_width(p, ch, avail_w);
         }
         let st = BoxStyle::parse(&ch.style);
-        if st.width.is_some() || st.min_w.is_some() || st.basis.is_some()
-            || st.grow > 0.0 {
+        // min-width: 0 is the ellipsis shrink permission, not a size:
+        // treating it as one measured the raw `{body:preview40}`
+        // template and the snippet row cut ~90px before the buttons.
+        if st.width.is_some()
+            || st.min_w.map(|m| m.resolve(avail_w)).unwrap_or(0.0) > 0.0
+            || st.basis.is_some() || st.grow > 0.0 {
             return estimate_node_width(p, ch, avail_w);
         }
         let act = if !ch.watch_action.is_empty() {
             ch.watch_action.as_str()
         } else { ch.action.as_str() };
         let mut text = ch.label.clone();
+        if !ch.from_slot.is_empty() {
+            if let Some(v) = self.slots
+                .get(&format!("{}/{}", ext.id, ch.from_slot)) {
+                if let Some(s) = leaf_value_text(ch, v) {
+                    if !s.is_empty() { text = s; }
+                }
+            }
+        }
+        if let Some(ctx) = self.item_stack.last() {
+            // Repeat item template ({name}): measure the resolved value,
+            // not the template, or the row truncates the real text.
+            text = apply_item_template(&text, &ctx.value);
+        }
         if !act.is_empty() {
             if let Some(v) = self.value_of(&ext.id, act)
                 .and_then(|s| s.value.as_ref()) {
@@ -1771,7 +2194,8 @@ impl App {
                     if cw.value_path.is_empty() { cw.value_path = "$count".into(); }
                     if let Some(s) = leaf_value_text(&cw, v) { text = s; }
                 } else if !ch.value_path.is_empty() || !ch.format.is_empty() {
-                    if let Some(s) = leaf_value_text(ch, v) { text = s; }
+                    if let Some(s) = leaf_value_text_ctx(
+                    ch, v, Some((&self.inputs, &ext.id))) { text = s; }
                 } else if ch.kind == "status_text" {
                     text = String::new();
                 } else if v.is_string() {
@@ -1787,9 +2211,98 @@ impl App {
         if text.is_empty() { return estimate_node_width(p, ch, avail_w); }
         let fs = st.font_size.unwrap_or(if matches!(ch.kind.as_str(),
             "heading" | "title") { 16.0 } else { 12.0 });
-        let font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
+        // Measure with the face that paints: bold headings measured
+        // regular came out narrow and truncated ("Pro..." for Projects).
+        let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
+        if st.bold {
+            font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
+        }
         let w = text_width(p, &text, font, 0.0) + st.pad_l + st.pad_r;
         w.clamp(0.0, avail_w)
+    }
+
+    /// Wrapped height for a text leaf in a column: a long placeholder
+    /// paragraph paints two lines on the web, not one truncated line.
+    fn text_measured_height(&self, p: &egui::Painter, ext: &Extension,
+                            ch: &WidgetDef, width: f32) -> Option<f32> {
+        if !matches!(ch.kind.as_str(), "heading" | "title" | "paragraph" |
+                     "subtitle" | "muted" | "caption") || width <= 1.0 {
+            return None;
+        }
+        let st = BoxStyle::parse(&ch.style);
+        if st.ellipsis {
+            return None;
+        }
+        let mut text = ch.label.clone();
+        if !ch.action.is_empty() {
+            if let Some(v) = self.value_of(&ext.id, &ch.action)
+                .and_then(|s| s.value.as_ref()) {
+                if let Some(s) = leaf_value_text_ctx(
+                    ch, v, Some((&self.inputs, &ext.id))) {
+                    if !s.is_empty() { text = s; }
+                }
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
+        let fs = st.font_size.unwrap_or(12.0);
+        // Measure with the face that paints: bold headings measured
+        // regular came out narrow and truncated ("Pro..." for Projects).
+        let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
+        if st.bold {
+            font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
+        }
+        // Paint wraps inside the padding; measuring at the outer
+        // width fit the pactl banner on one line and it truncated.
+        let inner_w = (width - st.pad_l - st.pad_r).max(1.0);
+        let lines = wrap_text_px(p, &text, &font, inner_w, 200).len().max(1);
+        let step = st.line_height.unwrap_or(fs * 1.5);
+        Some(lines as f32 * step + st.pad_t + st.pad_b)
+    }
+
+    /// Height of a container whose text leaves wrap over live data:
+    /// the static estimate counts one line for a warning paragraph
+    /// fed by `audio.reason`, so the banner truncated instead of
+    /// wrapping to two lines like the web. Only plain flow
+    /// containers; grow/scroll/repeat keep the estimate.
+    fn measured_container_height(&mut self, p: &egui::Painter,
+                                 ext: &Extension, ch: &WidgetDef,
+                                 width: f32, depth: usize) -> Option<f32> {
+        if depth > 4 || width <= 1.0 { return None; }
+        let kind = effective_layout_kind(ch);
+        if !matches!(kind, "column" | "section" | "card" | "row") {
+            return None;
+        }
+        let st = BoxStyle::parse(&ch.style);
+        if st.height.is_some() || st.grow > 0.0 { return None; }
+        let inner_w = (width - st.pad_l - st.pad_r).max(1.0);
+        let mut heights: Vec<f32> = Vec::new();
+        for kid in &ch.children {
+            if is_absolute(kid) || !self.node_visible(ext, kid) {
+                continue;
+            }
+            let kst = BoxStyle::parse(&kid.style);
+            if kst.grow > 0.0 && kind != "row" { return None; }
+            let mut h = estimate_node_height(kid, f32::INFINITY);
+            if let Some(mh) = self.text_measured_height(p, ext, kid, inner_w) {
+                h = h.max(mh);
+            }
+            if let Some(mh) = self.measured_container_height(
+                    p, ext, kid, inner_w, depth + 1) {
+                h = h.max(mh);
+            }
+            heights.push(h.max(0.0));
+        }
+        if heights.is_empty() { return None; }
+        let gap = st.gap.unwrap_or(6.0);
+        let body = if kind == "row" {
+            heights.iter().cloned().fold(0.0f32, f32::max)
+        } else {
+            heights.iter().sum::<f32>()
+                + gap * heights.len().saturating_sub(1) as f32
+        };
+        Some(body + st.pad_t + st.pad_b)
     }
 
     /// Decode/cache `data:image/...;base64,...` payloads returned by
@@ -1818,6 +2331,164 @@ impl App {
         self.images.get(url).cloned().flatten()
     }
 
+    /// Colour emoji bitmap from the system emoji font, cached like
+    /// other images; None falls back to the monochrome glyph.
+    fn emoji_texture(&mut self, ctx: &egui::Context, ch: char)
+                     -> Option<egui::TextureHandle> {
+        let key = format!("emoji:{ch}");
+        if !self.images.contains_key(&key) {
+            let tex = emoji::emoji_png(ch)
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        size, rgba.as_raw());
+                    ctx.load_texture(key.clone(), color,
+                        egui::TextureOptions::LINEAR)
+                });
+            self.images.insert(key.clone(), tex);
+        }
+        self.images.get(&key).cloned().flatten()
+    }
+
+    /// Text with colour pictographs inline, as the web renders emoji:
+    /// segments of plain text plus emoji bitmaps at ~1.3em.
+    fn draw_rich_text(&mut self, ui: &egui::Ui, p: &egui::Painter,
+                      pos: egui::Pos2, align: egui::Align2, text: &str,
+                      font: egui::FontId, color: egui::Color32) {
+        // Presentation follows Unicode, as the web: only
+        // Emoji_Presentation chars (or Emoji + VS16) are colour
+        // bitmaps; ☀/🌤/🗓 without VS16 are monochrome text
+        // glyphs at font size in the text colour.
+        let segments = emoji::split_color_emoji(text);
+        if !segments.iter().any(|s| matches!(s, emoji::Segment::Emoji(_))) {
+            let plain: String = segments.iter().map(|s| match s {
+                emoji::Segment::Text(t) => t.as_str(),
+                emoji::Segment::Emoji(_) => "",
+            }).collect();
+            p.text(pos, align, plain, font, color);
+            return;
+        }
+        let em = font.size * 1.3;
+        let width: f32 = segments.iter().map(|s| match s {
+            emoji::Segment::Emoji(_) => em,
+            emoji::Segment::Text(t) => text_width(p, t, font.clone(), 0.0),
+        }).sum();
+        let mut x = match align.x() {
+            egui::Align::Center => pos.x - width / 2.0,
+            egui::Align::Max => pos.x - width,
+            _ => pos.x,
+        };
+        let top = match align.y() {
+            egui::Align::Center => pos.y - font.size / 2.0,
+            egui::Align::Max => pos.y - font.size,
+            _ => pos.y,
+        };
+        for seg in segments {
+            if let emoji::Segment::Emoji(ch) = seg {
+                if let Some(tex) = self.emoji_texture(ui.ctx(), ch) {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(x, top + (font.size - em) / 2.0),
+                        egui::vec2(em, em));
+                    // CSS opacity reaches text as colour alpha; the
+                    // emoji bitmap must dim with it (web opacity:.3
+                    // empty-state icon), not paint full bright.
+                    p.image(tex.id(), rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                                     egui::pos2(1.0, 1.0)),
+                            alpha(egui::Color32::WHITE, color.a()));
+                } else {
+                    p.text(egui::pos2(x, top), egui::Align2::LEFT_TOP,
+                           ch.to_string(), font.clone(), color);
+                }
+                x += em;
+            } else if let emoji::Segment::Text(t) = seg {
+                let w = text_width(p, &t, font.clone(), 0.0);
+                p.text(egui::pos2(x, top), egui::Align2::LEFT_TOP,
+                       &t, font.clone(), color);
+                x += w;
+            }
+        }
+    }
+
+    /// Empty-list copy. A leading pictograph is the web empty-state
+    /// icon (`<div class=x-empty-icon>📄</div><div>No notes yet</div>`
+    /// in a centred flex column): paint icon over text, centred in
+    /// the box. The icon is the colour emoji bitmap at its CSS
+    /// font-size/opacity (`empty_icon_*` from the converter), as
+    /// the web renders it; painting it as a sans text glyph gave a
+    /// thin outline where the web shows the filled page dimmed.
+    /// Plain copy keeps the left-top paint.
+    fn paint_empty_text(&mut self, ui: &egui::Ui, p: &egui::Painter,
+                        rect: egui::Rect, text: &str,
+                        style: &serde_json::Value) {
+        let mut chars = text.chars();
+        let first = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_start();
+        if (first as u32) >= 0x2190 && !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+            let cx = rect.center().x;
+            let cy = rect.center().y;
+            let icon_px = sty_val(style, &["empty_icon_font_size"])
+                .and_then(parse_f32_value).unwrap_or(20.0);
+            let icon_opacity = sty_val(style, &["empty_icon_opacity"])
+                .and_then(parse_f32_value).unwrap_or(0.43);
+            let font = sty_val(style, &["empty_font_size"])
+                .and_then(parse_f32_value).unwrap_or(11.0);
+            let base = sty_val(style, &["empty_color"])
+                .and_then(|v| v.as_str()).and_then(parse_css_color)
+                .unwrap_or(TEXT_SECONDARY);
+            let gap = 4.0;
+            let icon_cy = cy - (font + gap) / 2.0;
+            let tex = if emoji::has_emoji_presentation(first) {
+                self.emoji_texture(ui.ctx(), first)
+            } else { None };
+            if let Some(tex) = tex {
+                // The bitmap's ink fills ~0.95 of its box height;
+                // the web glyph ink is ~1.1em tall at the CSS
+                // font-size, so the box runs 1.2em (inline emoji
+                // in draw_rich_text uses 1.3em for the same reason).
+                let box_px = icon_px * 1.2;
+                let r = egui::Rect::from_center_size(
+                    egui::pos2(cx, icon_cy), egui::vec2(box_px, box_px));
+                p.image(tex.id(), r,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                                 egui::pos2(1.0, 1.0)),
+                        alpha(egui::Color32::WHITE,
+                              (icon_opacity.clamp(0.0, 1.0) * 255.0) as u8));
+            } else {
+                p.text(egui::pos2(cx, icon_cy), egui::Align2::CENTER_CENTER,
+                       first.to_string(), sans(icon_px),
+                       dim(base, icon_opacity));
+            }
+            p.text(egui::pos2(cx, cy + (icon_px + gap) / 2.0),
+                   egui::Align2::CENTER_CENTER, rest, sans(font), base);
+        } else {
+            // The empty element's own paint (`.ws2-empty { opacity:.65;
+            // padding:8px }`, inheriting the card font): without it the
+            // copy sat flush, bright and small where the web indents
+            // and dims it. No declared paint keeps the old secondary
+            // 11px at the corner.
+            let pad = sty_val(style, &["empty_padding"])
+                .and_then(parse_padding).unwrap_or([0.0; 4]);
+            let opacity = sty_val(style, &["empty_opacity"])
+                .and_then(parse_f32_value);
+            let font = sty_val(style, &["empty_font_size"])
+                .and_then(parse_f32_value).unwrap_or(11.0);
+            let base = sty_val(style, &["empty_color"])
+                .and_then(|v| v.as_str()).and_then(parse_css_color)
+                .unwrap_or(if opacity.is_some() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                });
+            let color = dim(base, opacity.unwrap_or(1.0));
+            p.text(egui::pos2(rect.min.x + pad[3], rect.min.y + pad[0]),
+                   egui::Align2::LEFT_TOP, text, sans(font), color);
+        }
+    }
+
     /// Host image texture (scene button / extension icon path), fetched
     /// once through the action worker; None while loading or on error.
     fn host_image(&mut self, path: &str) -> Option<egui::TextureHandle> {
@@ -1829,6 +2500,30 @@ impl App {
             }
         }
         self.images.get(path).cloned().flatten()
+    }
+
+    /// Local Linux process icon texture (procicon), cached per name
+    /// including misses so the filesystem is scanned once per name.
+    fn local_process_icon(&mut self, ctx: &egui::Context,
+                          pid: Option<u64>, name: &str)
+                          -> Option<egui::TextureHandle> {
+        if name.is_empty() && pid.is_none() { return None; }
+        let key = format!("procicon:{}", name.to_ascii_lowercase());
+        if !self.images.contains_key(&key) {
+            let tex = procicon::process_icon_png(pid, name)
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize,
+                                rgba.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        size, rgba.as_raw());
+                    ctx.load_texture(key.clone(), color,
+                                     egui::TextureOptions::LINEAR)
+                });
+            self.images.insert(key.clone(), tex);
+        }
+        self.images.get(&key).cloned().flatten()
     }
 
     /// QA hook (--simulate-drag ext:col,row): one real layout move through
@@ -1989,6 +2684,11 @@ fn scalar_text(v: &serde_json::Value) -> String {
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Null => String::new(),
+        // A scalar list is display text on the web (managers.join):
+        // join it, never "[1 items]". Object lists still summarize.
+        serde_json::Value::Array(a)
+            if a.iter().all(|x| !x.is_object() && !x.is_array()) =>
+            a.iter().map(scalar_text).collect::<Vec<_>>().join(" · "),
         serde_json::Value::Array(a) => format!("[{} items]", a.len()),
         serde_json::Value::Object(o) => {
             if let Some(t) = o.get("text").or_else(|| o.get("label"))
@@ -2068,9 +2768,65 @@ fn parse_percent_value(v: &serde_json::Value) -> Option<f32> {
     }
 }
 
+/// Chart centre text, web `formatValue` semantics (06-format.js):
+/// a backend `label` wins (RAM "91% 7.7/8.4G", GPU "N/A"), then
+/// the declared format; an object with neither reads "--", not an
+/// invented percent (system_monitor CPU/DISK on web).
+fn chart_value_text(v: &serde_json::Value, format: &str) -> String {
+    if let Some(label) = v.get("label").and_then(|l| l.as_str()) {
+        if !label.is_empty() { return label.to_string(); }
+    }
+    match format {
+        "percent" => parse_percent_value(v)
+            .map(|n| format!("{n:.1}%")).unwrap_or_else(|| "--".into()),
+        "bytes" => v.as_f64()
+            .or_else(|| v.get("bytes").and_then(|b| b.as_f64()))
+            .map(|n| fmt_bytes(n as f32)).unwrap_or_else(|| "--".into()),
+        "temp" => v.as_f64()
+            .or_else(|| v.get("temp").and_then(|t| t.as_f64()))
+            .map(|n| format!("{n:.0}\u{00b0}C"))
+            .unwrap_or_else(|| "--".into()),
+        _ if v.is_object() || v.is_array() => "--".into(),
+        _ => scalar_text(v),
+    }
+}
+
 // ---- text helpers: CSS letter-spacing, mono headers, glow ----
 fn mono(size: f32) -> egui::FontId { egui::FontId::monospace(size) }
 fn sans(size: f32) -> egui::FontId { egui::FontId::proportional(size) }
+fn terminal_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("terminal".into()))
+}
+
+/// xterm cell height: the font's own ascent+descent (about 1.18em
+/// for the faces in the web stack) times the `lineHeight` option.
+/// A style value over 3 is already a px line box from CSS.
+fn terminal_row_height(font_size: f32, line_height: Option<f32>) -> f32 {
+    match line_height {
+        Some(v) if v > 3.0 => v.max(font_size),
+        Some(v) if v > 0.0 => font_size * 1.18 * v.clamp(0.5, 3.0),
+        _ => font_size * 1.18,
+    }
+}
+
+/// Which cursor shape xterm paints, if any. Before the first focus
+/// (or alternate-buffer switch) its cursor is uninitialised and
+/// paints nothing; focused it follows `cursorStyle` and disappears
+/// in the blink off-phase; blurred it follows
+/// `cursorInactiveStyle` (outline by default, `none` hides it).
+fn terminal_cursor_paint<'a>(focused: bool, initialized: bool,
+                             blink: bool, phase_on: bool,
+                             style: &'a str,
+                             inactive_style: &'a str) -> Option<&'a str> {
+    if focused {
+        if blink && !phase_on { None } else { Some(style) }
+    } else if !initialized || inactive_style == "none" {
+        None
+    } else {
+        Some(inactive_style)
+    }
+}
+
 /// Use the same faces the web shell resolves from its CSS stack:
 /// `'Inter', 'Segoe UI', ...` (Segoe UI on Windows) and
 /// `'JetBrains Mono', 'Fira Code', 'Cascadia Code', ...` (Cascadia Code
@@ -2108,6 +2864,98 @@ enum Align {
     Stretch,
 }
 
+/// CSS margin side: fixed px or `auto` (absorbs free space in a flex
+/// column/row; `margin-top: auto` is how web footers pin to the
+/// bottom of a full-height card).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Margin {
+    Px(f32),
+    Auto,
+}
+
+impl Margin {
+    fn px(self) -> f32 {
+        match self { Margin::Px(v) => v, Margin::Auto => 0.0 }
+    }
+    fn is_auto(self) -> bool { matches!(self, Margin::Auto) }
+}
+
+fn parse_margin_value(v: &serde_json::Value) -> Option<Margin> {
+    if let Some(n) = v.as_f64() { return Some(Margin::Px(n as f32)); }
+    let s = v.as_str()?.trim().to_ascii_lowercase();
+    if s == "auto" { return Some(Margin::Auto); }
+    s.trim_end_matches("px").trim().parse::<f32>().ok().map(Margin::Px)
+}
+
+/// Distribute leftover free space equally over auto margin slots
+/// (CSS flex auto margins); px slots keep 0 extra.
+fn auto_margin_shares(remaining: f32, autos: &[bool]) -> Vec<f32> {
+    let count = autos.iter().filter(|a| **a).count();
+    if count == 0 || remaining <= 0.0 {
+        return vec![0.0; autos.len()];
+    }
+    let share = remaining / count as f32;
+    autos.iter().map(|a| if *a { share } else { 0.0 }).collect()
+}
+
+/// A footer-named last child in a start-justified column with free
+/// space and nothing else absorbing it pins to the bottom, like the
+/// web `margin-top: auto` the converter may not have emitted.
+fn footer_pin_index(ids: &[String], justify_start: bool,
+                    scrollable: bool, absorbed: bool,
+                    remaining: f32) -> Option<usize> {
+    if !justify_start || scrollable || absorbed || remaining <= 1.0 {
+        return None;
+    }
+    let last = ids.last()?;
+    let low = last.to_ascii_lowercase();
+    (low.contains("foot") || low.ends_with("-foot")
+        || low.contains("footer")).then(|| ids.len() - 1)
+}
+
+/// Static position offset of an abspos child with no offsets inside
+/// a flex parent: justify is the main axis, align the cross axis.
+fn absolute_static_offset(kind: &str, align: Option<Align>,
+                          justify: Option<Justify>,
+                          base_w: f32, base_h: f32,
+                          cw: f32, chh: f32) -> (f32, f32) {
+    fn place(center: bool, end: bool, base: f32, size: f32) -> f32 {
+        if center { ((base - size) / 2.0).max(0.0) }
+        else if end { (base - size).max(0.0) }
+        else { 0.0 }
+    }
+    if kind == "center" {
+        return (place(true, false, base_w, cw),
+                place(true, false, base_h, chh));
+    }
+    let row = kind == "row";
+    let (h_center, h_end) = if row {
+        (justify == Some(Justify::Center), justify == Some(Justify::End))
+    } else {
+        (align == Some(Align::Center), align == Some(Align::End))
+    };
+    let (v_center, v_end) = if row {
+        (align == Some(Align::Center), align == Some(Align::End))
+    } else {
+        (justify == Some(Justify::Center), justify == Some(Justify::End))
+    };
+    (place(h_center, h_end, base_w, cw),
+     place(v_center, v_end, base_h, chh))
+}
+
+/// Row widths: base sizes plus each grow weight's share of the
+/// leftover (`flex: 1 1 60px` grows from 60, not stuck at 60).
+fn flex_row_widths(fixed: &[Option<f32>], weights: &[f32],
+                   remaining: f32) -> Vec<f32> {
+    let flex_sum: f32 = weights.iter().sum();
+    fixed.iter().enumerate().map(|(i, base)| {
+        let share = if flex_sum > 0.0 {
+            remaining * weights[i] / flex_sum
+        } else { 0.0 };
+        base.unwrap_or(0.0) + share
+    }).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Justify {
     Start,
@@ -2138,8 +2986,15 @@ struct BoxStyle {
     columns: Option<usize>,
     rows: Option<usize>,
     bg: Option<egui::Color32>,
+    bg_gradient: Option<Gradient>,
+    /// `bg` came from the `fill` key alone: on a bar that is the
+    /// progress fill, not the box background.
+    bg_from_fill: bool,
     border: Option<egui::Color32>,
     border_w: Option<f32>,
+    border_dashed: bool,
+    /// Single-side borders (border-top divider etc.): top/right/bottom/left.
+    border_sides: [Option<(egui::Color32, f32)>; 4],
     radius: Option<f32>,
     color: Option<egui::Color32>,
     font_size: Option<f32>,
@@ -2157,7 +3012,128 @@ struct BoxStyle {
     right: Option<Len>,
     bottom: Option<Len>,
     tile_height: Option<f32>,
+    margin_t: Margin,
+    margin_r: Margin,
+    margin_b: Margin,
+    margin_l: Margin,
+    /// Converter may emit `pin_bottom: true` / `pin: "bottom"` for a
+    /// footer instead of margin-top:auto; same layout effect.
+    pin_bottom: bool,
     line_height: Option<f32>,
+    ellipsis: bool,
+    icon_size: Option<f32>,
+    opacity: f32,
+    /// Declared CSS `:disabled` opacity from the converter; None
+    /// keeps the host widget-button dimming (0.5) for hand-written
+    /// declarative widgets. Some(1.0) = web declares no dimming.
+    disabled_opacity: Option<f32>,
+    /// Declared CSS `:focus` paint from the converter: border colour
+    /// (and width for an outline), plus the box-shadow glow.
+    focus_border: Option<egui::Color32>,
+    focus_border_w: Option<f32>,
+    focus_glow: Option<egui::Color32>,
+    focus_glow_blur: f32,
+    focus_glow_spread: f32,
+}
+
+/// Dash segments along a rounded-rect perimeter (centreline inset by
+/// half the border width, corner radius shrunk the same way, like
+/// CSS). Painting the four sides as straight runs squared off a
+/// `border:2px dashed; border-radius:12px` drop zone whose web
+/// corners curve.
+fn dashed_rounded_segments(rect: egui::Rect, bw: f32, radius: f32)
+    -> Vec<[egui::Pos2; 2]> {
+    let inset = bw / 2.0;
+    let r = (radius - inset).max(0.0)
+        .min((rect.width() / 2.0 - inset).max(0.0))
+        .min((rect.height() / 2.0 - inset).max(0.0));
+    let (x0, y0) = (rect.min.x + inset, rect.min.y + inset);
+    let (x1, y1) = (rect.max.x - inset, rect.max.y - inset);
+    // Perimeter polyline, clockwise from the top-left arc end.
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    let corners = [
+        (x1 - r, y0 + r, -std::f32::consts::FRAC_PI_2),
+        (x1 - r, y1 - r, 0.0),
+        (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2),
+        (x0 + r, y0 + r, std::f32::consts::PI),
+    ];
+    pts.push(egui::pos2(x0 + r, y0));
+    for (cx, cy, start) in corners {
+        let steps = ((r * std::f32::consts::FRAC_PI_2) / 3.0)
+            .ceil().max(1.0) as usize;
+        for i in 1..=steps {
+            let a = start + (i as f32 / steps as f32)
+                * std::f32::consts::FRAC_PI_2;
+            pts.push(egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+        // Straight run to the next corner's arc start.
+        let next = match (cx, cy) {
+            (x, y) if x == x1 - r && y == y0 + r => egui::pos2(x1, y1 - r),
+            (x, y) if x == x1 - r && y == y1 - r => egui::pos2(x0 + r, y1),
+            (x, y) if x == x0 + r && y == y1 - r => egui::pos2(x0, y0 + r),
+            _ => egui::pos2(x0 + r, y0),
+        };
+        pts.push(next);
+    }
+    // Walk the polyline emitting dash/gap runs by arc length.
+    let (dash, gap) = (4.0f32, 3.0f32);
+    let mut out = Vec::new();
+    let mut phase = 0.0f32; // position inside dash+gap cycle
+    for seg in pts.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        let len = a.distance(b);
+        if len <= 0.0 { continue; }
+        let mut t = 0.0f32;
+        while t < len {
+            let cycle_left = if phase < dash { dash - phase }
+                             else { dash + gap - phase };
+            let step = cycle_left.min(len - t);
+            if phase < dash {
+                out.push([a.lerp(b, t / len),
+                          a.lerp(b, (t + step) / len)]);
+            }
+            t += step;
+            phase = (phase + step) % (dash + gap);
+        }
+    }
+    out
+}
+
+/// CSS dashed border: short segments around the rounded perimeter.
+fn paint_dashed_rect(p: &egui::Painter, rect: egui::Rect, bw: f32,
+                     radius: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(bw, color);
+    for seg in dashed_rounded_segments(rect, bw, radius) {
+        p.line_segment(seg, stroke);
+    }
+}
+
+/// Feather glyph side inside an icon button's content box. The svg
+/// is a flex item: side padding squeezes it (30px button, 10px
+/// padding -> 10x16 svg on the web) and preserveAspectRatio=meet
+/// fits the square viewBox to the smaller side, centred. The header
+/// painter drew the raw 16px icon_size, so metadata's reset glyph
+/// painted large and bright where the body's identical buttons
+/// already fit the content box.
+fn icon_glyph_fit(rect: egui::Rect, st: &BoxStyle, icon_size: f32) -> f32 {
+    let sz = icon_size.min((rect.width().min(rect.height()) * 0.9).max(8.0));
+    let gw = sz.min((rect.width() - st.pad_l - st.pad_r).max(6.0));
+    let gh = sz.min((rect.height() - st.pad_t - st.pad_b).max(6.0));
+    gw.min(gh)
+}
+
+/// Text colour when the manifest declares none. The converter emits
+/// a colour only when CSS or an ancestor declares one; absence is
+/// inheritance from the shell body, whose reset colour is
+/// --text-primary. Paragraphs fell back to TEXT_SECONDARY, so
+/// morning_brief's date and rows painted #7a8ba8 where the web
+/// paints #c8d6e5. The muted kinds keep the secondary ink their
+/// name promises.
+fn text_default_color(kind: &str) -> egui::Color32 {
+    match kind {
+        "subtitle" | "muted" | "caption" => TEXT_SECONDARY,
+        _ => TEXT_PRIMARY,
+    }
 }
 
 impl Default for BoxStyle {
@@ -2168,12 +3144,23 @@ impl Default for BoxStyle {
             shrink: 1.0, basis: None, min_w: None, max_w: None,
             min_h: None, max_h: None, wrap: false,
             columns: None, rows: None,
-            bg: None, border: None, border_w: None, radius: None,
+            bg: None, bg_gradient: None, bg_from_fill: false,
+            border: None, border_w: None,
+            border_dashed: false,
+            border_sides: [None; 4], radius: None,
             color: None, font_size: None, bold: false, mono: None,
             align: None, align_self: None, text_align: None,
             justify: None, direction: None, display: None,
             absolute: false, left: None, top: None, right: None,
-            bottom: None, tile_height: None, line_height: None,
+            bottom: None, tile_height: None,
+            margin_t: Margin::Px(0.0), margin_r: Margin::Px(0.0),
+            margin_b: Margin::Px(0.0), margin_l: Margin::Px(0.0),
+            pin_bottom: false, line_height: None,
+            ellipsis: false, icon_size: None, opacity: 1.0,
+            disabled_opacity: None,
+            focus_border: None, focus_border_w: None,
+            focus_glow: None, focus_glow_blur: 0.0,
+            focus_glow_spread: 0.0,
         }
     }
 }
@@ -2232,10 +3219,14 @@ fn parse_css_color(s: &str) -> Option<egui::Color32> {
             "bg-secondary" => Some(BG_SECONDARY),
             "bg-tertiary" => Some(BG_TERTIARY),
             "bg-widget" => Some(BG_WIDGET),
-            "border-color" => Some(BORDER_COLOR),
-            "text-primary" | "text" => Some(TEXT_PRIMARY),
+            "border-color" | "border-light" => Some(BORDER_COLOR),
+            "text-primary" => Some(TEXT_PRIMARY),
             "text-secondary" | "text-muted" | "text-dim" => Some(TEXT_SECONDARY),
-            _ => None,
+            // Unknown shell variable: CSS fallback wins, as on the web
+            // (var(--text, rgba(255,255,255,0.92)) and friends).
+            _ => inner.split_once(',').and_then(|(_, fb)| {
+                parse_css_color(fb.trim().trim_end_matches(')').trim())
+            }),
         };
     }
     match low.as_str() {
@@ -2296,6 +3287,10 @@ fn parse_css_color(s: &str) -> Option<egui::Color32> {
 
 /// Pull the first colour token out of values like "1px solid #2a2a5e".
 fn parse_css_color_loose(s: &str) -> Option<egui::Color32> {
+    // An unresolved JS template (`{{active ? var(--accent) : ...}}`)
+    // is not a colour: extracting var(--accent) painted every level
+    // button solid cyan.
+    if s.contains("{{") { return None; }
     if let Some(c) = parse_css_color(s) { return Some(c); }
     let trimmed = s.trim();
     let low = trimmed.to_ascii_lowercase();
@@ -2362,6 +3357,159 @@ fn parse_css_color_loose(s: &str) -> Option<egui::Color32> {
     None
 }
 
+#[derive(Clone, Debug)]
+struct Gradient {
+    radial: bool,
+    center: (f32, f32),
+    angle_deg: f32,
+    stops: Vec<(f32, egui::Color32)>,
+}
+
+impl Gradient {
+    fn color_at(&self, t: f32) -> egui::Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let first = self.stops.first().copied().unwrap_or((0.0, egui::Color32::TRANSPARENT));
+        let last = self.stops.last().copied().unwrap_or(first);
+        if t <= first.0 { return first.1; }
+        if t >= last.0 { return last.1; }
+        for pair in self.stops.windows(2) {
+            let (p0, c0) = pair[0];
+            let (p1, c1) = pair[1];
+            if t >= p0 && t <= p1 {
+                let f = if p1 > p0 { (t - p0) / (p1 - p0) } else { 0.0 };
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f).round() as u8;
+                return egui::Color32::from_rgba_unmultiplied(
+                    mix(c0.r(), c1.r()), mix(c0.g(), c1.g()),
+                    mix(c0.b(), c1.b()), mix(c0.a(), c1.a()));
+            }
+        }
+        last.1
+    }
+
+    fn t_at(&self, rect: egui::Rect, pos: egui::Pos2) -> f32 {
+        if self.radial {
+            let c = egui::pos2(rect.min.x + rect.width() * self.center.0,
+                               rect.min.y + rect.height() * self.center.1);
+            let far = [rect.min, egui::pos2(rect.max.x, rect.min.y),
+                       egui::pos2(rect.min.x, rect.max.y), rect.max]
+                .iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+            if far <= 0.0 { 0.0 } else { pos.distance(c) / far }
+        } else {
+            let a = self.angle_deg.to_radians();
+            let dir = egui::vec2(a.sin(), -a.cos());
+            let span = (rect.width() * dir.x.abs() + rect.height() * dir.y.abs()).max(1.0);
+            0.5 + (pos - rect.center()).dot(dir) / span
+        }
+    }
+}
+
+/// CSS gradient background: stops plus radial centre / linear angle.
+fn parse_gradient(s: &str) -> Option<Gradient> {
+    let trimmed = s.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let radial = low.starts_with("radial-gradient(");
+    if !radial && !low.starts_with("linear-gradient(") { return None; }
+    let open = trimmed.find('(')?;
+    let inside = trimmed[open + 1..].trim_end().strip_suffix(')')?;
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in inside.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => { args.push(std::mem::take(&mut cur)); continue; }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() { args.push(cur); }
+    let mut center = (0.5f32, 0.5f32);
+    let mut angle_deg = 180.0f32;
+    let mut stops: Vec<(Option<f32>, egui::Color32)> = Vec::new();
+    for arg in &args {
+        let tok = arg.trim();
+        let tlow = tok.to_ascii_lowercase();
+        if let Some(c) = parse_css_color_loose(tok) {
+            let pos = tok.split_whitespace().last()
+                .and_then(|t| t.strip_suffix('%'))
+                .and_then(|t| t.parse::<f32>().ok())
+                .map(|p| (p / 100.0).clamp(0.0, 1.0));
+            stops.push((pos, c));
+            continue;
+        }
+        if let Some(at) = tlow.split(" at ").nth(1) {
+            let nums: Vec<f32> = at.split_whitespace()
+                .filter_map(|t| t.strip_suffix('%')
+                    .and_then(|n| n.parse::<f32>().ok()))
+                .map(|p| p / 100.0).collect();
+            if nums.len() >= 2 { center = (nums[0], nums[1]); }
+        }
+        if let Some(deg) = tlow.split_whitespace()
+            .find_map(|t| t.strip_suffix("deg")
+                .and_then(|n| n.parse::<f32>().ok())) {
+            angle_deg = deg;
+        } else if tlow.starts_with("to ") {
+            angle_deg = match tlow.as_str() {
+                "to top" => 0.0,
+                "to right" => 90.0,
+                "to bottom" => 180.0,
+                "to left" => 270.0,
+                _ => angle_deg,
+            };
+        }
+    }
+    if stops.len() < 2 { return None; }
+    let n = stops.len();
+    let stops = stops.into_iter().enumerate()
+        .map(|(i, (pos, c))| (pos.unwrap_or(i as f32 / (n - 1) as f32), c))
+        .collect();
+    Some(Gradient { radial, center, angle_deg, stops })
+}
+
+/// Gradient fill as a colour mesh clipped to the rounded rect.
+fn paint_gradient(p: &egui::Painter, rect: egui::Rect, radius: f32, grad: &Gradient) {
+    const N: usize = 20;
+    let mut mesh = egui::Mesh::default();
+    for iy in 0..=N {
+        for ix in 0..=N {
+            let pos = egui::pos2(
+                rect.min.x + rect.width() * ix as f32 / N as f32,
+                rect.min.y + rect.height() * iy as f32 / N as f32);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::Pos2::ZERO,
+                color: grad.color_at(grad.t_at(rect, pos)),
+            });
+        }
+    }
+    let inside = |pos: egui::Pos2| {
+        let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+        if r <= 0.0 { return rect.contains(pos); }
+        let cx = pos.x.clamp(rect.min.x + r, rect.max.x - r);
+        let cy = pos.y.clamp(rect.min.y + r, rect.max.y - r);
+        egui::pos2(cx, cy).distance(pos) <= r + 0.5
+    };
+    for iy in 0..N {
+        for ix in 0..N {
+            let a = (iy * (N + 1) + ix) as u32;
+            let b = a + 1;
+            let c = a + (N + 1) as u32;
+            let d = c + 1;
+            for tri in [[a, b, c], [b, d, c]] {
+                let centroid = tri.iter()
+                    .fold(egui::Vec2::ZERO, |acc, &i| {
+                        acc + mesh.vertices[i as usize].pos.to_vec2()
+                    }) / 3.0;
+                if inside(centroid.to_pos2()) {
+                    mesh.indices.extend_from_slice(&tri);
+                }
+            }
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
 fn parse_padding(v: &serde_json::Value) -> Option<[f32; 4]> {
     if let Some(n) = v.as_f64() {
         let n = n as f32;
@@ -2412,6 +3560,45 @@ impl BoxStyle {
                               2 => s.pad_b = x, _ => s.pad_l = x }
             }
         }
+        // Margins: shorthand (1-4 tokens, px or auto) then per-side.
+        if let Some(m) = sty_val(v, &["margin"]) {
+            let toks: Vec<Margin> = match m {
+                serde_json::Value::Array(a) => a.iter()
+                    .filter_map(parse_margin_value).collect(),
+                serde_json::Value::String(text) => text.split_whitespace()
+                    .filter_map(|t| parse_margin_value(
+                        &serde_json::Value::String(t.to_string())))
+                    .collect(),
+                other => parse_margin_value(other).into_iter().collect(),
+            };
+            let quad = match toks.len() {
+                1 => Some([toks[0]; 4]),
+                2 => Some([toks[0], toks[1], toks[0], toks[1]]),
+                3 => Some([toks[0], toks[1], toks[2], toks[1]]),
+                4 => Some([toks[0], toks[1], toks[2], toks[3]]),
+                _ => None,
+            };
+            if let Some(q) = quad {
+                s.margin_t = q[0]; s.margin_r = q[1];
+                s.margin_b = q[2]; s.margin_l = q[3];
+            }
+        }
+        for (aliases, field) in [
+            (&["margin_top", "marginTop", "mt"][..], 0),
+            (&["margin_right", "marginRight", "mr"][..], 1),
+            (&["margin_bottom", "marginBottom", "mb"][..], 2),
+            (&["margin_left", "marginLeft", "ml"][..], 3),
+        ] {
+            if let Some(x) = sty_val(v, aliases).and_then(parse_margin_value) {
+                match field { 0 => s.margin_t = x, 1 => s.margin_r = x,
+                              2 => s.margin_b = x, _ => s.margin_l = x }
+            }
+        }
+        s.pin_bottom = sty_val(v, &["pin_bottom", "pinBottom", "mt_auto"])
+            .and_then(|x| x.as_bool()).unwrap_or(false)
+            || sty_val(v, &["pin"]).and_then(|x| x.as_str())
+                .map(|p| p.eq_ignore_ascii_case("bottom"))
+                .unwrap_or(false);
         s.gap = sty_val(v, &["gap", "row_gap", "rowGap", "column_gap", "columnGap"])
             .and_then(parse_f32_value);
         s.width = sty_val(v, &["width", "w"]).and_then(parse_len_value);
@@ -2478,8 +3665,13 @@ impl BoxStyle {
             x.as_u64().map(|n| n as usize)
                 .or_else(|| x.as_str().and_then(|t| t.parse().ok()))
         });
-        s.bg = sty_val(v, &["bg", "background", "background_color", "backgroundColor", "fill"])
-            .and_then(|x| x.as_str()).and_then(parse_css_color_loose);
+        let bg_keys = sty_val(v, &["bg", "background", "background_color", "backgroundColor"])
+            .and_then(|x| x.as_str());
+        s.bg_from_fill = bg_keys.is_none();
+        let bg_raw = bg_keys.or_else(|| sty_val(v, &["fill"])
+            .and_then(|x| x.as_str()));
+        s.bg = bg_raw.and_then(parse_css_color_loose);
+        s.bg_gradient = bg_raw.and_then(parse_gradient);
         s.radius = sty_val(v, &["radius", "border_radius", "borderRadius"])
             .and_then(parse_f32_value);
         s.color = sty_val(v, &["color", "foreground", "text_color", "textColor"])
@@ -2535,16 +3727,72 @@ impl BoxStyle {
             .and_then(parse_f32_value);
         s.line_height = sty_val(v, &["line_height", "lineHeight"])
             .and_then(parse_f32_value);
+        s.ellipsis = sty_val(v, &["ellipsis"])
+            .and_then(|x| x.as_bool()).unwrap_or(false);
+        s.icon_size = sty_val(v, &["icon_size", "iconSize"])
+            .and_then(parse_f32_value);
+        s.opacity = sty_val(v, &["opacity"]).and_then(parse_f32_value)
+            .map(|o| o.clamp(0.0, 1.0)).unwrap_or(1.0);
+        s.disabled_opacity = sty_val(v, &["disabled_opacity",
+            "disabledOpacity"]).and_then(parse_f32_value)
+            .map(|o| o.clamp(0.0, 1.0));
+        s.focus_border = sty_val(v, &["focus_border", "focusBorder"])
+            .and_then(|x| x.as_str()).and_then(parse_css_color_loose);
+        s.focus_border_w = sty_val(v, &["focus_border_width",
+            "focusBorderWidth"]).and_then(parse_f32_value);
+        s.focus_glow = sty_val(v, &["focus_glow", "focusGlow"])
+            .and_then(|x| x.as_str()).and_then(parse_css_color_loose);
+        s.focus_glow_blur = sty_val(v, &["focus_glow_blur",
+            "focusGlowBlur"]).and_then(parse_f32_value)
+            .unwrap_or(0.0).clamp(0.0, 24.0);
+        s.focus_glow_spread = sty_val(v, &["focus_glow_spread",
+            "focusGlowSpread"]).and_then(parse_f32_value)
+            .unwrap_or(0.0).clamp(0.0, 12.0);
         if let Some(b) = sty_val(v, &["border", "border_color", "borderColor"]) {
             let txt = b.as_str().unwrap_or("");
-            if let Some(c) = parse_css_color_loose(txt) { s.border = Some(c); }
-            if let Some(w) = txt.split_whitespace().next()
-                .and_then(|t| t.trim_end_matches("px").parse::<f32>().ok()) {
-                if s.border_w.is_none() { s.border_w = Some(w); }
+            let low = txt.to_ascii_lowercase();
+            if low.trim() == "none" || low.trim() == "0" {
+                // CSS border:none means no box at all; without this the
+                // leaf defaults invent a cyan frame (result-card x).
+                s.border = Some(egui::Color32::TRANSPARENT);
+                s.border_w = Some(0.0);
+            } else {
+                if low.contains("dashed") || low.contains("dotted") {
+                    s.border_dashed = true;
+                }
+                if let Some(c) = parse_css_color_loose(txt) { s.border = Some(c); }
+                if let Some(w) = txt.split_whitespace().next()
+                    .and_then(|t| t.trim_end_matches("px").parse::<f32>().ok()) {
+                    if s.border_w.is_none() { s.border_w = Some(w); }
+                }
+            }
+        }
+        if let Some(bs) = sty_val(v, &["border_style", "borderStyle"])
+            .and_then(|x| x.as_str()) {
+            let low = bs.to_ascii_lowercase();
+            if low == "none" {
+                s.border = Some(egui::Color32::TRANSPARENT);
+                s.border_w = Some(0.0);
+            } else if low == "dashed" || low == "dotted" {
+                s.border_dashed = true;
             }
         }
         if let Some(w) = sty_val(v, &["border_width", "borderWidth"]).and_then(parse_f32_value) {
             s.border_w = Some(w);
+        }
+        for (i, key) in ["border_top", "border_right", "border_bottom",
+                         "border_left"].iter().enumerate() {
+            if let Some(txt) = sty_val(v, &[key]).and_then(|x| x.as_str()) {
+                let low = txt.to_ascii_lowercase();
+                if low.trim() != "none" && low.trim() != "0" {
+                    if let Some(c) = parse_css_color_loose(txt) {
+                        let w = txt.split_whitespace().next()
+                            .and_then(|t| t.trim_end_matches("px")
+                                .parse::<f32>().ok()).unwrap_or(1.0);
+                        s.border_sides[i] = Some((c, w));
+                    }
+                }
+            }
         }
         s
     }
@@ -2553,14 +3801,48 @@ impl BoxStyle {
         let panel = matches!(kind, "section" | "card");
         let bg = self.bg.unwrap_or(if panel { BG_SECONDARY } else { egui::Color32::TRANSPARENT });
         let radius = self.radius.unwrap_or(if panel { 4.0 } else { 0.0 });
-        if bg.a() > 0 {
+        // A bar's `fill` is its progress colour: painting it as the
+        // box background left a green fringe around the track the
+        // leaf painter draws over it (dictado level meter).
+        let fill_is_progress = self.bg_from_fill
+            && matches!(kind, "bar" | "gauge" | "bars" | "bar_list");
+        if fill_is_progress {
+        } else if let Some(grad) = &self.bg_gradient {
+            paint_gradient(p, rect, radius, grad);
+        } else if bg.a() > 0 {
             p.rect_filled(rect, radius, bg);
         }
-        let border = self.border.unwrap_or(if panel { BORDER_COLOR } else { egui::Color32::TRANSPARENT });
-        let bw = self.border_w.unwrap_or(if panel { 1.0 } else { 0.0 });
+        let has_sides = self.border_sides.iter().any(|x| x.is_some());
+        let border = self.border.unwrap_or(
+            if panel && !has_sides { BORDER_COLOR }
+            else { egui::Color32::TRANSPARENT });
+        let bw = self.border_w.unwrap_or(
+            if panel && !has_sides { 1.0 } else { 0.0 });
         if bw > 0.0 && border.a() > 0 {
-            p.rect_stroke(rect, radius, egui::Stroke::new(bw, border),
-                          egui::StrokeKind::Inside);
+            if self.border_dashed {
+                paint_dashed_rect(p, rect, bw, radius, border);
+            } else {
+                p.rect_stroke(rect, radius, egui::Stroke::new(bw, border),
+                              egui::StrokeKind::Inside);
+            }
+        }
+        // Single-side borders paint only their edge (divider line).
+        for (i, side) in self.border_sides.iter().enumerate() {
+            if let Some((c, w)) = side {
+                if *w <= 0.0 || c.a() == 0 { continue; }
+                let stroke = egui::Stroke::new(*w, *c);
+                let (a, b) = match i {
+                    0 => (egui::pos2(rect.min.x, rect.min.y + w / 2.0),
+                          egui::pos2(rect.max.x, rect.min.y + w / 2.0)),
+                    1 => (egui::pos2(rect.max.x - w / 2.0, rect.min.y),
+                          egui::pos2(rect.max.x - w / 2.0, rect.max.y)),
+                    2 => (egui::pos2(rect.min.x, rect.max.y - w / 2.0),
+                          egui::pos2(rect.max.x, rect.max.y - w / 2.0)),
+                    _ => (egui::pos2(rect.min.x + w / 2.0, rect.min.y),
+                          egui::pos2(rect.min.x + w / 2.0, rect.max.y)),
+                };
+                p.line_segment([a, b], stroke);
+            }
         }
     }
 }
@@ -2895,7 +4177,13 @@ fn merge_style_when(style: &serde_json::Value,
             serde_json::Value::String(text) => text.clone(),
             other => scalar_text(other),
         };
-        if let Some(overrides) = vals.get(&key).or_else(|| vals.get("*"))
+        // Emptiness gates (`:not(:disabled)` paint while the
+        // disabled_when list is non-empty) have no scalar key.
+        let empty_key = if json_empty(&current) { "$empty" }
+            else { "$not_empty" };
+        if let Some(overrides) = vals.get(&key)
+            .or_else(|| vals.get(empty_key))
+            .or_else(|| vals.get("*"))
                 .and_then(|v| v.as_object()) {
             if let Some(out) = merged.as_object_mut() {
                 for (prop, value) in overrides {
@@ -2950,6 +4238,17 @@ fn cell_color(colors: Option<&serde_json::Value>, template: &str,
     };
     cell_color_debug(&path, root, &raw);
     raw.as_str().and_then(parse_css_color_loose).unwrap_or(fallback)
+}
+
+fn cell_label(labels: Option<&serde_json::Value>, template: &str,
+              key: &str, index: usize) -> String {
+    let Some(value) = labels else { return String::new() };
+    let root = value.get("value").unwrap_or(value);
+    let active = root.get("active").map(scalar_text).unwrap_or_default();
+    let path = template.replace("{key}", key)
+        .replace("{index}", &index.to_string()).replace("{active}", &active);
+    if path.is_empty() { return String::new() }
+    resolve_path(root, &path).map(scalar_text).unwrap_or_default()
 }
 
 fn cell_color_debug(path: &str, root: &serde_json::Value, raw: &serde_json::Value) {
@@ -3162,7 +4461,13 @@ fn data_array(value: &serde_json::Value, data_key: &str,
                 }
             }
         }
-        if let Some(sub) = resolve_path(value, key) {
+        // JS reads `r.value.extensions`; the host already unwrapped
+        // `value`, so retry without that leading segment.
+        let resolved = resolve_path(value, key).or_else(|| {
+            key.strip_prefix("value.")
+                .and_then(|rest| resolve_path(value, rest))
+        });
+        if let Some(sub) = resolved {
             if let Some(arr) = sub.as_array() {
                 return Some(arr.clone());
             }
@@ -3222,13 +4527,40 @@ fn scalar_f32(v: &serde_json::Value) -> Option<f32> {
 /// Text of an action value after `value_path` + `format` template.
 /// `{}` in format is replaced by the raw text; no template leaves it as-is.
 fn leaf_value_text(w: &WidgetDef, v: &serde_json::Value) -> Option<String> {
-    let (path_only, ops) = match w.value_path.split_once('|') {
-        Some((p, o)) => (p.trim().to_string(), o.to_string()),
-        None => (w.value_path.clone(), String::new()),
+    leaf_value_text_ctx(w, v, None)
+}
+
+/// Same, resolving `{widget-id}` path segments from sibling inputs
+/// (`models.{dg-lang}.label` follows the language select).
+fn leaf_value_text_ctx(
+    w: &WidgetDef,
+    v: &serde_json::Value,
+    ctx: Option<(&HashMap<String, String>, &str)>,
+) -> Option<String> {
+    let resolve = |value: &serde_json::Value, path: &str| match ctx {
+        Some((inputs, ext_id)) => {
+            resolve_path_templated(value, path, inputs, ext_id).cloned()
+        }
+        None => resolve_path(value, path).cloned(),
     };
-    let mut base: serde_json::Value = if let Some(rest) =
+    // `a||b` is a JS fallback chain (`paste.reason || paste.method`),
+    // not the `path|op` suffix: resolve the first non-empty arm.
+    let (path_only, ops) = if w.value_path.contains("||") {
+        (w.value_path.clone(), String::new())
+    } else {
+        match w.value_path.split_once('|') {
+            Some((p, o)) => (p.trim().to_string(), o.to_string()),
+            None => (w.value_path.clone(), String::new()),
+        }
+    };
+    let mut base: serde_json::Value = if path_only.contains("||") {
+        path_only.split("||")
+            .filter_map(|p| resolve(v, p.trim()))
+            .find(|x| !json_empty(x))
+            .unwrap_or(serde_json::Value::Null)
+    } else if let Some(rest) =
         path_only.strip_prefix("$response.") {
-        resolve_path(v, rest)?.clone()
+        resolve(v, rest)?
     } else if path_only == "$count" {
         match v {
             serde_json::Value::Array(a) => serde_json::json!(a.len()),
@@ -3236,13 +4568,13 @@ fn leaf_value_text(w: &WidgetDef, v: &serde_json::Value) -> Option<String> {
             _ => return None,
         }
     } else if let Some(rest) = path_only.strip_suffix(".$count") {
-        match resolve_path(v, rest) {
+        match resolve(v, rest).as_ref() {
             Some(serde_json::Value::Array(a)) => serde_json::json!(a.len()),
             Some(serde_json::Value::Object(o)) => serde_json::json!(o.len()),
             _ => return None,
         }
     } else if !path_only.is_empty() {
-        resolve_path(v, &path_only)?.clone()
+        resolve(v, &path_only)?
     } else {
         v.clone()
     };
@@ -3306,8 +4638,70 @@ fn leaf_value_text(w: &WidgetDef, v: &serde_json::Value) -> Option<String> {
     let fmt = w.format.trim();
     let out = if fmt.is_empty() {
         text
-    } else if fmt.contains("{}") {
-        fmt.replacen("{}", &text, 1)
+    } else if fmt.contains('{') && fmt != "percent" && fmt != "bytes"
+        && fmt != "duration" && fmt != "bool" && fmt != "json" {
+        // `{}`/`{:bytes}` bind the value_path field; named
+        // placeholders (`{downloads.count}`, `{downloads.bytes:bytes}`)
+        // resolve against the whole action value, so one line can
+        // carry several live fields like the web template.
+        let mut out = fmt.to_string();
+        // `{:plural:s}`: the JS plural suffix (`n !== 1 ? 's' : ''`).
+        while let Some(open) = out.find("{:plural:") {
+            let Some(close) = out[open..].find('}') else { break };
+            let suffix = out[open + 9..open + close].to_string();
+            let rendered = if scalar_f32(&base) == Some(1.0) {
+                String::new()
+            } else { suffix };
+            out.replace_range(open..open + close + 1, &rendered);
+        }
+        for (token, rendered) in [
+            ("{:bytes}", scalar_f32(&base).map(fmt_bytes)
+                .unwrap_or_else(|| text.clone())),
+            ("{:.1}", scalar_f32(&base)
+                .map(|x| format!("{x:.1}"))
+                .unwrap_or_else(|| text.clone())),
+            ("{:duration}", scalar_f32(&base).map(fmt_duration)
+                .unwrap_or_else(|| text.clone())),
+            ("{:round}", scalar_f32(&base)
+                .map(|x| format!("{:.0}", x.round()))
+                .unwrap_or_else(|| text.clone())),
+            ("{}", text.clone()),
+        ] {
+            out = out.replacen(token, &rendered, 1);
+        }
+        // Inner input tokens (`{models.{dg-lang}.label}`) resolve
+        // from the widget inputs before named expansion.
+        if let Some((inputs, ext_id)) = ctx {
+            let mut resolved = String::new();
+            let mut rest = out.as_str();
+            while let Some(open) = rest.find('{') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('}') else { break };
+                let token = &after[..close];
+                // Bare input id only: the outer placeholder
+                // `{models.{dg-lang}.label}` also contains a hyphen,
+                // resolving it as an input ate the whole path.
+                if (token.contains('-') || token.starts_with('@'))
+                    && token.chars().all(|c| c.is_alphanumeric()
+                        || matches!(c, '-' | '_' | '@')) {
+                    resolved.push_str(&rest[..open]);
+                    let val = if let Some(f) = token.strip_prefix('@') {
+                        v.get(f).map(scalar_text).unwrap_or_default()
+                    } else {
+                        inputs.get(&format!("{ext_id}/{token}"))
+                            .cloned().unwrap_or_default()
+                    };
+                    resolved.push_str(&val);
+                    rest = &after[close + 1..];
+                } else {
+                    resolved.push_str(&rest[..open + 1]);
+                    rest = after;
+                }
+            }
+            resolved.push_str(rest);
+            out = resolved;
+        }
+        apply_item_template(&out, v)
     } else if fmt == "percent" {
         format!("{:.1}%", scalar_f32(&base).unwrap_or(0.0))
     } else if fmt == "bytes" {
@@ -3340,7 +4734,7 @@ fn json_truthy(v: &serde_json::Value) -> bool {
 fn fmt_bytes(n: f32) -> String {
     let n = n.max(0.0);
     if n < 1024.0 { format!("{:.0} B", n) }
-    else if n < 1048576.0 { format!("{:.0} KB", n / 1024.0) }
+    else if n < 1048576.0 { format!("{:.1} KB", n / 1024.0) }
     else if n < 1073741824.0 { format!("{:.1} MB", n / 1048576.0) }
     else { format!("{:.2} GB", n / 1073741824.0) }
 }
@@ -3351,6 +4745,84 @@ fn fmt_duration(secs: f32) -> String {
     if s < 60.0 { format!("{:.0} s", s) }
     else if s < 3600.0 { format!("{:.0} min", s / 60.0) }
     else { format!("{:.1} h", s / 3600.0) }
+}
+
+/// Live-filter rows by a search field's text, like the web re-render
+/// on `input`: case-insensitive substring over the item JSON (tiles
+/// behaviour, shared by data_table and repeat).
+fn filter_data_rows(rows: Vec<serde_json::Value>, query: &str)
+                    -> Vec<serde_json::Value> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() { return rows; }
+    rows.into_iter()
+        .filter(|it| it.to_string().to_lowercase().contains(&q))
+        .collect()
+}
+
+/// One data_table cell through its column `format`, recovered from the
+/// web template: `{:.1}%` (toFixed), `{:bytes}` (formatBytes),
+/// `{:bytes_rate}` (formatDisk: `-` at 0, else `12 KB/s`),
+/// `{:duration}`, `{}` raw. A format without a placeholder is a
+/// literal glyph (the kill column's `✕`).
+fn format_table_cell(value: &serde_json::Value, format: &str) -> String {
+    if format.is_empty() { return scalar_text(value); }
+    let Some(open) = format.find('{') else { return format.to_string() };
+    let Some(close) = format[open..].find('}').map(|i| open + i) else {
+        return format.to_string();
+    };
+    let spec = format[open + 1..close].trim();
+    let num = scalar_f32(value);
+    let body = match spec {
+        "" | "{}" => scalar_text(value),
+        ":bytes" => num.map(fmt_bytes).unwrap_or_else(|| scalar_text(value)),
+        ":bytes_rate" => match num {
+            Some(n) if n > 0.0 => format!("{}/s", fmt_bytes(n)),
+            _ => "-".to_string(),
+        },
+        ":duration" => num.map(fmt_duration)
+            .unwrap_or_else(|| scalar_text(value)),
+        _ if spec.starts_with(":.") => {
+            let digits: usize = spec[2..].parse().unwrap_or(1);
+            match num {
+                Some(n) => format!("{:.*}", digits, n),
+                None => scalar_text(value),
+            }
+        }
+        _ => scalar_text(value),
+    };
+    format!("{}{}{}", &format[..open], body, &format[close + 1..])
+}
+
+/// Expand `{field}` templates in a button `data` payload: the repeat
+/// item in scope wins, else the `data_from_action` value
+/// (`{downloads.folder}` from the brief), else the raw string.
+fn expand_data_templates(data: &serde_json::Value,
+                         item: Option<&serde_json::Value>,
+                         data_value: Option<&serde_json::Value>)
+                         -> serde_json::Value {
+    match data {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter().map(|(k, v)| {
+                (k.clone(), expand_data_templates(v, item, data_value))
+            }).collect()),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter()
+                .map(|v| expand_data_templates(v, item, data_value))
+                .collect()),
+        serde_json::Value::String(text) if text.contains('{') => {
+            if let Some(item) = item {
+                let expanded = apply_item_value_template(text, item);
+                if expanded != serde_json::Value::String(String::new()) {
+                    return expanded;
+                }
+            }
+            if let Some(value) = data_value {
+                return apply_item_value_template(text, value);
+            }
+            serde_json::Value::String(text.clone())
+        }
+        other => other.clone(),
+    }
 }
 
 /// "activity_history" -> "Activity History" for map-keyed tiles.
@@ -3484,9 +4956,14 @@ fn build_widget_action_payload(ext_id: &str, w: &WidgetDef,
         for (field, wid) in &w.input_map {
             let key = format!("{}/{}", ext_id, wid);
             let text = inputs.get(&key).cloned().unwrap_or_default();
+            // Checkbox state lives under `check/<id>` ("1"/"0");
+            // send a real bool, not "" or the truthy "0".
+            let check = inputs.get(&format!("{ext_id}/check/{wid}"));
             // `json_inputs` fields keep their JSON type (numbers, arrays),
             // matching the slot_payload path.
-            let val = if w.json_inputs.contains(field) {
+            let val = if let Some(on) = check {
+                serde_json::Value::Bool(on == "1")
+            } else if w.json_inputs.contains(field) {
                 serde_json::from_str(&text)
                     .unwrap_or(serde_json::Value::String(text))
             } else {
@@ -3584,12 +5061,37 @@ fn resolve_path_templated<'a>(v: &'a serde_json::Value, path: &str,
     Some(cur)
 }
 
+/// JS falsiness for condition shorthands: null, false, 0, "", [] and {}
+/// are empty. A count of 0 or a disabled flag must not read as present
+/// (`downloads.count` gating the Ordenar button, `weather.enabled`).
+fn json_empty(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !*b,
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+    }
+}
+
 fn condition_match(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
     let matches_one = |exp: &serde_json::Value| -> bool {
         match (exp, actual) {
             (serde_json::Value::Bool(b), _) => {
-                actual.as_bool().map(|x| x == *b).unwrap_or(false)
-                    || scalar_text(actual).eq_ignore_ascii_case(&b.to_string())
+                if *b {
+                    actual.as_bool() == Some(true)
+                        || scalar_text(actual).eq_ignore_ascii_case("true")
+                        || actual.as_f64().map(|n| n != 0.0).unwrap_or(false)
+                        || actual.as_str()
+                            .map(|s| !s.is_empty() && s != "false" && s != "0")
+                            .unwrap_or(false)
+                } else {
+                    // `!field` in JS is also true when the field is
+                    // missing, 0 or "".
+                    json_empty(actual)
+                        || scalar_text(actual).eq_ignore_ascii_case("false")
+                }
             }
             (serde_json::Value::Number(n), _) => {
                 scalar_f32(actual).map(|a| (a - n.as_f64().unwrap_or(0.0) as f32).abs() < 0.001)
@@ -3597,12 +5099,9 @@ fn condition_match(expected: &serde_json::Value, actual: &serde_json::Value) -> 
             }
             (serde_json::Value::String(s), _) => {
                 if s == "$not_empty" {
-                    // Condition shorthand: any non-empty scalar or list.
-                    !actual.is_null()
-                        && !scalar_text(actual).is_empty()
-                        && actual.as_array().map(|a| !a.is_empty()).unwrap_or(true)
-                } else if s.is_empty() {
-                    actual.is_null() || scalar_text(actual).is_empty()
+                    !json_empty(actual)
+                } else if s == "$empty" || s.is_empty() {
+                    json_empty(actual)
                 } else {
                     let a = scalar_text(actual);
                     a == *s || a.eq_ignore_ascii_case(s)
@@ -3630,6 +5129,28 @@ fn result_summary(v: &serde_json::Value) -> Option<String> {
                 } else { s.to_string() });
             }
         }
+    }
+    if let (Some(saved), Some(total)) = (
+        o.get("saved").and_then(|x| x.as_u64()),
+        o.get("total").and_then(|x| x.as_u64())) {
+        // Batch save toast, like the web `Saved 3/3 to <folder>`.
+        let mut msg = format!("Saved {saved}/{total}");
+        if let Some(dir) = o.get("save_dir").and_then(|x| x.as_str()) {
+            if !dir.is_empty() { msg.push_str(&format!(" to {dir}")); }
+        }
+        if saved < total {
+            if let Some(bad) = o.get("results").and_then(|x| x.as_array())
+                .and_then(|rows| rows.iter().find(|r| {
+                    r.get("ok").and_then(|x| x.as_bool()) == Some(false)
+                })) {
+                let name = bad.get("name").and_then(|x| x.as_str())
+                    .unwrap_or("?");
+                let err = bad.get("error").and_then(|x| x.as_str())
+                    .unwrap_or("error");
+                msg.push_str(&format!(" · {name}: {err}"));
+            }
+        }
+        return Some(msg);
     }
     if let Some(b) = o.get("ok").and_then(|x| x.as_bool()) {
         return Some(if b { "ok".into() } else { "failed".into() });
@@ -3750,6 +5271,8 @@ impl Default for ImgStroke {
 
 #[derive(Clone, Debug)]
 struct ImgEdit {
+    /// Source URL last painted (external export button composites it).
+    src: String,
     strokes: Vec<ImgStroke>,
     current: ImgStroke,
     tool: ImgTool,
@@ -3760,7 +5283,8 @@ struct ImgEdit {
 
 impl Default for ImgEdit {
     fn default() -> Self {
-        ImgEdit { strokes: Vec::new(), current: ImgStroke::default(),
+        ImgEdit { src: String::new(), strokes: Vec::new(),
+                  current: ImgStroke::default(),
                   tool: ImgTool::Rect, color: ACCENT_RED, drag_from: None }
     }
 }
@@ -3978,13 +5502,20 @@ struct VtScreen {
     cells: Vec<Vec<char>>,
     cx: usize,
     cy: usize,
+    /// DECTCEM (`CSI ?25h/l`): shells hide the cursor while painting.
+    cursor_visible: bool,
+    /// xterm initialises its cursor on the first focus or alternate
+    /// buffer switch; before that it paints no cursor at all.
+    cursor_initialized: bool,
 }
 
 impl VtScreen {
     fn new(cols: usize, rows: usize) -> Self {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(5, 200);
-        VtScreen { cols, rows, cells: vec![vec![' '; cols]; rows], cx: 0, cy: 0 }
+        VtScreen { cols, rows, cells: vec![vec![' '; cols]; rows],
+                   cx: 0, cy: 0, cursor_visible: true,
+                   cursor_initialized: false }
     }
 
     fn clear(&mut self) {
@@ -4028,6 +5559,15 @@ impl VtScreen {
                         let nums: Vec<i64> = params.trim_start_matches(['?', '>'])
                             .split(';').map(|x| x.parse().unwrap_or(0)).collect();
                         let n0 = nums.first().copied().unwrap_or(0);
+                        if params.starts_with('?') && nums.contains(&25)
+                            && matches!(fin, 'h' | 'l') {
+                            self.cursor_visible = fin == 'h';
+                        }
+                        if params.starts_with('?')
+                            && nums.iter().any(|n| matches!(n, 47 | 1047 | 1049))
+                            && matches!(fin, 'h' | 'l') {
+                            self.cursor_initialized = true;
+                        }
                         match fin {
                             'H' | 'f' => {
                                 let r = nums.first().copied().unwrap_or(1).max(1) as usize;
@@ -4088,6 +5628,21 @@ impl VtScreen {
         }
     }
 
+    /// Rows to paint: blank rows kept up to the cursor row, so the
+    /// painted cursor lands on the row the shell left it on (filtering
+    /// empty lines moved it up over the prompt).
+    fn paint_rows(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.cells.iter()
+            .map(|r| r.iter().collect::<String>().trim_end().to_string())
+            .collect();
+        let keep = (self.cy + 1).min(lines.len());
+        while lines.len() > keep
+            && lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        lines
+    }
+
     /// Visible text: trailing blanks trimmed per row, blank tail rows dropped.
     fn text(&self) -> String {
         let mut lines: Vec<String> = self.cells.iter()
@@ -4100,9 +5655,122 @@ impl VtScreen {
     }
 }
 
+/// Bytes a focused terminal sends to the PTY for one key press, the
+/// way xterm.js onData would: Enter/Backspace/Tab/Escape, cursor and
+/// editing keys as CSI, Ctrl+letter as its control code. Printable
+/// text arrives separately as egui Text events.
+fn terminal_key_bytes(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
+    use egui::Key;
+    if mods.ctrl || mods.command {
+        let name = key.name();
+        if name.len() == 1 {
+            let c = name.chars().next().unwrap().to_ascii_uppercase();
+            if c.is_ascii_alphabetic() {
+                return Some(((c as u8 - b'A' + 1) as char).to_string());
+            }
+        }
+        return match key {
+            Key::Space => Some("\0".into()),
+            Key::OpenBracket => Some("\u{1b}".into()),
+            Key::Backslash => Some("\u{1c}".into()),
+            Key::CloseBracket => Some("\u{1d}".into()),
+            _ => None,
+        };
+    }
+    let bytes = match key {
+        Key::Enter => "\r",
+        Key::Backspace => "\u{7f}",
+        Key::Tab if mods.shift => "\u{1b}[Z",
+        Key::Tab => "\t",
+        Key::Escape => "\u{1b}",
+        Key::ArrowUp => "\u{1b}[A",
+        Key::ArrowDown => "\u{1b}[B",
+        Key::ArrowRight => "\u{1b}[C",
+        Key::ArrowLeft => "\u{1b}[D",
+        Key::Home => "\u{1b}[H",
+        Key::End => "\u{1b}[F",
+        Key::PageUp => "\u{1b}[5~",
+        Key::PageDown => "\u{1b}[6~",
+        Key::Delete => "\u{1b}[3~",
+        Key::Insert => "\u{1b}[2~",
+        _ => return None,
+    };
+    Some(if mods.alt {
+        format!("\u{1b}{bytes}")
+    } else {
+        bytes.to_string()
+    })
+}
+
 fn fmt_audio_time(secs: f32) -> String {
     let s = secs.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Conditional / index placeholders the converter emits for literal
+/// JS ternaries and array lookups: `{all_pass? — All secure :
+/// — Vulnerabilities found}`, `{status=='PASS'?✓:✗}`,
+/// `{level@Basic|Storage|…}`. Arms render verbatim (their spaces
+/// are the line's spacing). None when the token is neither.
+fn conditional_placeholder(token: &str, item: &serde_json::Value)
+                           -> Option<String> {
+    if let Some((cond, arms)) = token.split_once('?') {
+        // Arms may carry nested placeholders (`{window.x!=null? ·
+        // {window.x},{window.y}:}` chip geometry): the separating
+        // colon is the one outside any nested braces.
+        let mut depth = 0i32;
+        let mut split = None;
+        for (i, ch) in arms.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ':' if depth == 0 => { split = Some(i); break; }
+                _ => {}
+            }
+        }
+        let split = split?;
+        let (then_arm, else_arm) = (&arms[..split], &arms[split + 1..]);
+        let cond = cond.trim();
+        let hit = if let Some((path, lit)) = cond.split_once("==") {
+            let lit = lit.trim().trim_matches('\'');
+            if lit == "null" {
+                // `x == null` is absence, and `x != null` keeps a
+                // real 0 (window at the screen edge) that truthiness
+                // would hide.
+                resolve_path(item, path.trim())
+                    .is_none_or(|v| v.is_null())
+            } else {
+                resolve_path(item, path.trim())
+                    .map(scalar_text).unwrap_or_default() == lit
+            }
+        } else if let Some((path, lit)) = cond.split_once("!=") {
+            let lit = lit.trim().trim_matches('\'');
+            if lit == "null" {
+                resolve_path(item, path.trim())
+                    .is_some_and(|v| !v.is_null())
+            } else {
+                resolve_path(item, path.trim())
+                    .map(scalar_text).unwrap_or_default() != lit
+            }
+        } else {
+            json_truthy(resolve_path(item, cond)
+                .unwrap_or(&serde_json::Value::Null))
+        };
+        return Some(apply_item_template(
+            if hit { then_arm } else { else_arm }, item));
+    }
+    if let Some((path, arms)) = token.split_once('@') {
+        if arms.contains('|') {
+            let index = resolve_path(item, path.trim())
+                .and_then(scalar_f32).unwrap_or(-1.0);
+            let options: Vec<&str> = arms.split('|').collect();
+            return Some(if index >= 0.0
+                    && (index as usize) < options.len() {
+                options[index as usize].to_string()
+            } else { String::new() });
+        }
+    }
+    None
 }
 
 fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
@@ -4111,12 +5779,32 @@ fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
+        // Balanced braces: a conditional arm nests placeholders
+        // (`{window.x!=null? · {window.x},{window.y}:}`), so the
+        // token ends at the matching close, not the first one.
+        let mut depth = 1i32;
+        let mut close = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 { close = Some(i); break; }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
             out.push('{');
             rest = after;
             continue;
         };
         let token = &after[..close];
+        if let Some(rendered) = conditional_placeholder(token, item) {
+            out.push_str(&rendered);
+            rest = &after[close + 1..];
+            continue;
+        }
         let (field, mode) = match token.split_once(':') {
             Some((f, m)) => (f.trim(), Some(m.trim())),
             None => (token.trim(), None),
@@ -4135,6 +5823,7 @@ fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
                 Some(serde_json::Value::Object(o)) => o.len().to_string(),
                 _ => val.chars().count().to_string(),
             },
+            Some("isotime") => val.replacen('T', " ", 1),
             Some("shortdate") => {
                 // ISO "2026-10-27T21:53:50" -> "10-27 21:53" (web cv item date)
                 let s = val.replace('T', " ");
@@ -4160,6 +5849,19 @@ fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
                 .map(fmt_bytes).unwrap_or(val),
             Some("duration") => raw_for_val.as_ref().and_then(scalar_f32)
                 .map(fmt_duration).unwrap_or(val),
+            Some("round") => raw_for_val.as_ref().and_then(scalar_f32)
+                .map(|x| format!("{:.0}", x.round())).unwrap_or(val),
+            // `{ram:.1}` fixed decimals; `{ram_used:gb1}` decimal GB
+            // with one decimal (web `(7.7/8.4 GB)` header label).
+            Some(m) if m.starts_with('.') => {
+                let digits: usize = m[1..].parse().unwrap_or(1);
+                raw_for_val.as_ref().and_then(scalar_f32)
+                    .map(|x| format!("{:.*}", digits, x))
+                    .unwrap_or(val)
+            }
+            Some("gb1") => raw_for_val.as_ref().and_then(scalar_f32)
+                .map(|x| format!("{:.1}", x / 1e9))
+                .unwrap_or(val),
             _ => val,
         };
         out.push_str(&val);
@@ -4197,6 +5899,156 @@ fn apply_item_value_template(tmpl: &str, item: &serde_json::Value)
     serde_json::Value::String(apply_item_template(tmpl, item))
 }
 
+/// One image URL from a grid cell value: a bare string or an object
+/// carrying it under a conventional key.
+fn image_url_of(v: &serde_json::Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    ["thumb", "thumbnail", "url", "image", "file", "path", "cover", "src"]
+        .iter().find_map(|k| v.get(*k)).and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty()).map(|s| s.to_string())
+}
+
+fn is_image_url(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    if low.starts_with("data:image/") || low.starts_with('/')
+        || low.starts_with("http://") || low.starts_with("https://") {
+        return true;
+    }
+    let path = low.split(['?', '#']).next().unwrap_or("");
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"]
+        .iter().any(|e| path.ends_with(e))
+}
+
+/// Photo-array payloads for `image_grid`: a bare array of URLs/objects,
+/// or a config object holding one (`{per_row, images, thumbs}` from a
+/// gallery's get_config, thumbs winning per cell like the web render).
+/// Map payloads (`{key: dataURL}` icon packs, MSD slots) return None
+/// and keep the map path.
+fn image_grid_array(val: &serde_json::Value) -> Option<Vec<String>> {
+    image_grid_array_depth(val, 0)
+}
+
+fn image_grid_array_depth(val: &serde_json::Value, depth: usize)
+                          -> Option<Vec<String>> {
+    if depth > 3 { return None; }
+    if let Some(arr) = val.as_array() {
+        let cells: Vec<String> = arr.iter()
+            .map(|v| image_url_of(v).unwrap_or_default()).collect();
+        return cells.iter().any(|c| is_image_url(c)).then_some(cells);
+    }
+    let obj = val.as_object()?;
+    let images = obj.get("images").and_then(|v| v.as_array());
+    let thumbs = obj.get("thumbs").or_else(|| obj.get("thumbnails"))
+        .and_then(|v| v.as_array());
+    if let Some(images) = images {
+        let cells: Vec<String> = images.iter().enumerate().map(|(i, v)| {
+            thumbs.and_then(|t| t.get(i)).and_then(image_url_of)
+                .filter(|u| is_image_url(u))
+                .or_else(|| image_url_of(v)).unwrap_or_default()
+        }).collect();
+        if cells.iter().any(|c| is_image_url(c)) { return Some(cells); }
+    }
+    for key in ["items", "urls", "photos", "pictures", "gallery",
+                "files", "covers", "thumbs", "thumbnails"] {
+        if let Some(cells) = obj.get(key)
+            .and_then(|v| image_grid_array_depth(v, depth + 1)) {
+            return Some(cells);
+        }
+    }
+    // Any other array field that is mostly image URLs.
+    let mut best: Option<Vec<String>> = None;
+    for v in obj.values() {
+        if let Some(cells) = image_grid_array_depth(v, depth + 1) {
+            let hits = cells.iter().filter(|c| is_image_url(c)).count();
+            if hits * 2 >= cells.len().max(1)
+                && best.as_ref().map(|b| cells.len() > b.len())
+                    .unwrap_or(true) {
+                best = Some(cells);
+            }
+        }
+    }
+    if best.is_some() { return best; }
+    for key in ["value", "config", "data", "result"] {
+        if let Some(cells) = obj.get(key)
+            .and_then(|v| image_grid_array_depth(v, depth + 1)) {
+            return Some(cells);
+        }
+    }
+    None
+}
+
+/// Live column count from a gallery payload (`per_row` in get_config
+/// wins over the static style, like the web CSS variable it drives).
+fn image_grid_columns(val: &serde_json::Value) -> Option<usize> {
+    let obj = val.as_object()?;
+    for key in ["per_row", "perRow", "columns", "cols"] {
+        if let Some(n) = obj.get(key).and_then(|v| v.as_u64()) {
+            if n >= 1 { return Some((n as usize).clamp(1, 12)); }
+        }
+    }
+    ["value", "config", "data"].iter()
+        .find_map(|k| obj.get(*k).and_then(image_grid_columns))
+}
+
+/// Cell aspect (w/h) from style: number or "4/3" / "4:3".
+fn parse_aspect(style: &serde_json::Value) -> Option<f32> {
+    let v = sty_val(style, &["aspect_ratio", "aspectRatio", "aspect",
+                             "cell_aspect", "cellAspect"])?;
+    if let Some(n) = v.as_f64() {
+        return (n > 0.05 && n < 20.0).then_some(n as f32);
+    }
+    let s = v.as_str()?;
+    let (a, b) = s.split_once(['/', ':'])?;
+    let (a, b) = (a.trim().parse::<f32>().ok()?,
+                  b.trim().parse::<f32>().ok()?);
+    (a > 0.0 && b > 0.0).then_some(a / b)
+}
+
+/// UV rect for CSS `object-fit: cover`: crop the longer axis centred.
+fn cover_uv(tex: egui::Vec2, dst: egui::Vec2) -> egui::Rect {
+    if tex.x <= 0.0 || tex.y <= 0.0 || dst.x <= 0.0 || dst.y <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0));
+    }
+    let tex_ar = tex.x / tex.y;
+    let dst_ar = dst.x / dst.y;
+    if tex_ar > dst_ar {
+        let w = dst_ar / tex_ar;
+        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0),
+                                 egui::pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = tex_ar / dst_ar;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0),
+                                 egui::pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+/// Press-and-hold button state (web pointerdown/pointerup/pointerleave).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldState { Idle, Held, Suppressed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldPhase { Press, Release }
+
+/// One frame of a hold button: press on down-over-button, release on
+/// up or on leaving while held (web pointerleave), and no re-press
+/// when sliding back in with the pointer still down.
+fn hold_transition(state: HoldState, down_on: bool, hovered: bool)
+                   -> (HoldState, Option<HoldPhase>) {
+    match state {
+        HoldState::Idle if down_on && hovered =>
+            (HoldState::Held, Some(HoldPhase::Press)),
+        HoldState::Held if !down_on =>
+            (HoldState::Idle, Some(HoldPhase::Release)),
+        HoldState::Held if !hovered =>
+            (HoldState::Suppressed, Some(HoldPhase::Release)),
+        HoldState::Suppressed if !down_on => (HoldState::Idle, None),
+        other => (other, None),
+    }
+}
+
 /// Index of an `image_grid` cell under `pos`, given the grid origin, the
 /// cell stride (side + gap), the column count and the slot count.
 fn grid_cell_at(origin: egui::Pos2, stride: f32, cols: usize, slots: usize,
@@ -4226,6 +6078,361 @@ fn is_layout_widget(w: &WidgetDef) -> bool {
                     "timeline" | "history" | "status" | "alert" | "notice")
 }
 
+/// Resolve column child heights from their bases. Scroll containers
+/// keep natural heights (grow only absorbs leftover when the content
+/// is shorter than the box, so a grow child never collapses to zero
+/// and clips its whole subtree); fixed boxes shrink respecting
+/// declared minimums, or grow into the leftover.
+fn resolve_column_heights(heights: &mut [f32], grow: &[f32],
+                          shrink: &[f32], mins: &[f32], avail: f32,
+                          gaps: f32, scrollable: bool) {
+    let n = heights.len();
+    let used: f32 = heights.iter().sum::<f32>() + gaps;
+    let grow_sum: f32 = grow.iter().sum();
+    if used < avail && grow_sum > 0.0 {
+        let leftover = avail - used;
+        for i in 0..n {
+            if grow[i] > 0.0 {
+                heights[i] += leftover * grow[i] / grow_sum;
+            }
+        }
+    } else if !scrollable && used > avail {
+        let mut overflow = used - avail;
+        for _ in 0..4 {
+            if overflow <= 0.0 {
+                break;
+            }
+            let capacity: f32 = (0..n)
+                .map(|i| (heights[i] - mins[i]).max(0.0) * shrink[i].max(0.01))
+                .sum();
+            if capacity <= 0.0 {
+                break;
+            }
+            for i in 0..n {
+                let reducible = (heights[i] - mins[i]).max(0.0);
+                if reducible <= 0.0 {
+                    continue;
+                }
+                heights[i] -= overflow * reducible * shrink[i].max(0.01) / capacity;
+            }
+            overflow = ((heights.iter().sum::<f32>() + gaps) - avail).max(0.0);
+        }
+    }
+}
+
+/// Order data rows by a sort spec: field name, `-` prefix descending,
+/// numeric when both sides parse as numbers.
+fn sort_data_rows(rows: &mut [serde_json::Value], spec: &str) {
+    let desc = spec.starts_with('-');
+    let field = spec.trim_start_matches('-');
+    rows.sort_by(|a, b| {
+        let ka = resolve_path(a, field).map(scalar_text).unwrap_or_default();
+        let kb = resolve_path(b, field).map(scalar_text).unwrap_or_default();
+        match (ka.parse::<f64>(), kb.parse::<f64>()) {
+            (Ok(x), Ok(y)) => x.partial_cmp(&y)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            _ => ka.cmp(&kb),
+        }
+    });
+    if desc { rows.reverse(); }
+}
+
+/// Group data rows by a field like the web process table: one row
+/// per group (first member's fields, `sum_fields` totalled, `_count`
+/// members, `_members` kept for batch actions), children appended
+/// after it when expanded (`_child`, `_index` 1-based). Group order
+/// follows first occurrence; members keep input order.
+fn group_data_rows(rows: Vec<serde_json::Value>, group_by: &str,
+                   sum_fields: &[String], sort_spec: Option<&str>,
+                   expanded: &dyn Fn(&str) -> bool)
+                   -> Vec<serde_json::Value> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for row in rows {
+        let key = resolve_path(&row, group_by).map(scalar_text)
+            .unwrap_or_default();
+        if !groups.contains_key(&key) { order.push(key.clone()); }
+        groups.entry(key).or_default().push(row);
+    }
+    // Build group rows first so they can sort by their totals
+    // (web sorts groups, not members), then flatten with children.
+    let mut built: Vec<(String, serde_json::Value,
+                        Vec<serde_json::Value>)> = Vec::new();
+    for key in order {
+        let members = groups.remove(&key).unwrap_or_default();
+        let count = members.len();
+        let mut group = members.first().cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = group.as_object_mut() {
+            for field in sum_fields {
+                let total: f64 = members.iter()
+                    .filter_map(|m| resolve_path(m, field)
+                        .and_then(|v| v.as_f64()))
+                    .sum();
+                obj.insert(field.clone(),
+                           serde_json::json!((total * 10.0).round() / 10.0));
+            }
+            obj.insert("_count".into(), serde_json::json!(count));
+            obj.insert("_group".into(), serde_json::json!(true));
+            obj.insert("_members".into(),
+                       serde_json::Value::Array(members.clone()));
+            if count > 1 {
+                // Web group row: no single pid, kill acts on all.
+                if obj.contains_key("pid") {
+                    obj.insert("pid".into(), serde_json::json!(""));
+                }
+            }
+        }
+        built.push((key, group, members));
+    }
+    if let Some(spec) = sort_spec {
+        let mut group_rows: Vec<serde_json::Value> =
+            built.iter().map(|(_, g, _)| g.clone()).collect();
+        sort_data_rows(&mut group_rows, spec);
+        let rank: HashMap<String, usize> = group_rows.iter().enumerate()
+            .map(|(i, g)| (resolve_path(g, group_by).map(scalar_text)
+                           .unwrap_or_default(), i)).collect();
+        built.sort_by_key(|(key, _, _)| rank.get(key).copied()
+                           .unwrap_or(usize::MAX));
+    }
+    let mut out = Vec::new();
+    for (key, group, members) in built {
+        let count = members.len();
+        out.push(group);
+        if count > 1 && expanded(&key) {
+            for (i, member) in members.into_iter().enumerate() {
+                let mut child = member;
+                if let Some(obj) = child.as_object_mut() {
+                    obj.insert("_child".into(), serde_json::json!(true));
+                    obj.insert("_index".into(), serde_json::json!(i + 1));
+                    obj.insert("_count".into(), serde_json::json!(1));
+                }
+                out.push(child);
+            }
+        }
+    }
+    out
+}
+
+/// Grouping spec for a data_table: explicit style `group_by` +
+/// `group_sum`, or the process-table shape the converter already
+/// emits (icon_action cached by `icon_key`, pid + name columns,
+/// numeric cpu/mem) which the web always groups by name with a
+/// counter. `group_by: false` in style opts out of the heuristic.
+fn table_group_spec(style: &serde_json::Value,
+                    spec: &[serde_json::Value],
+                    rows: &[serde_json::Value])
+                    -> Option<(String, Vec<String>)> {
+    if sty_val(style, &["group_by", "groupBy"])
+        .and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let fields: Vec<String> = spec.iter()
+        .filter_map(|c| c.get("field").and_then(|f| f.as_str())
+            .map(|f| f.to_string())).collect();
+    let explicit = sty_val(style, &["group_by", "groupBy"])
+        .and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let group_by = match explicit {
+        Some(g) => g,
+        None => {
+            let icon_key = spec.iter().find_map(|c| {
+                let action = c.get("icon_action")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                let key = c.get("icon_key")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                (!action.is_empty() && !key.is_empty())
+                    .then(|| key.to_string())
+            })?;
+            let numeric = rows.iter().any(|r| {
+                ["cpu", "mem"].iter().any(|f| r.get(*f)
+                    .map(|v| v.is_number()).unwrap_or(false))
+            });
+            if !fields.iter().any(|f| f == "pid")
+                || !fields.iter().any(|f| f == &icon_key) || !numeric {
+                return None;
+            }
+            icon_key
+        }
+    };
+    let mut sum_fields: Vec<String> =
+        sty_val(style, &["group_sum", "groupSum"])
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()
+                .map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+    if sum_fields.is_empty() {
+        for f in &fields {
+            if f == &group_by || matches!(f.as_str(), "pid" | "id") {
+                continue;
+            }
+            if rows.iter().any(|r| resolve_path(r, f)
+                .map(|v| v.is_number()).unwrap_or(false))
+                && !sum_fields.contains(f) {
+                sum_fields.push(f.clone());
+            }
+        }
+        if rows.iter().any(|r| r.get("mem_rss")
+            .map(|v| v.is_number()).unwrap_or(false))
+            && !sum_fields.iter().any(|f| f == "mem_rss") {
+            sum_fields.push("mem_rss".into());
+        }
+    }
+    Some((group_by, sum_fields))
+}
+
+/// Stable initial-letter tile for a row icon that resolved nowhere:
+/// (background, letter). Colour derives from the name so a process
+/// keeps its tile across frames and restarts.
+fn initial_tile(name: &str) -> (egui::Color32, String) {
+    let clean = name.trim().trim_end_matches(".exe");
+    let initial = clean.chars().find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    let mut hash = 2166136261u32;
+    for b in clean.to_ascii_lowercase().bytes() {
+        hash = (hash ^ b as u32).wrapping_mul(16777619);
+    }
+    const PALETTE: [(u8, u8, u8); 8] = [
+        (0x1d, 0x4e, 0x89), (0x5b, 0x2d, 0x8e), (0x0f, 0x66, 0x4d),
+        (0x8e, 0x3b, 0x1d), (0x6d, 0x5a, 0x0f), (0x8e, 0x1d, 0x4e),
+        (0x1d, 0x6d, 0x8e), (0x3d, 0x5a, 0x1d),
+    ];
+    let (r, g, b) = PALETTE[(hash % 8) as usize];
+    (egui::Color32::from_rgb(r, g, b), initial)
+}
+
+/// Font size for a data_table process-emoji fallback: the web
+/// paints the glyph at the icon cell's CSS font-size (widget
+/// `.proc-icon` 14px, modal 16px), while the exe-icon image box
+/// beside it is 16px. Painting the emoji at a flat 16 made every
+/// widget row read bigger than the web's. draw_rich_text colours
+/// emoji at 1.3em, hence the division at the call site.
+fn process_emoji_px(col_font_size: Option<f32>) -> f32 {
+    col_font_size.unwrap_or(16.0).clamp(8.0, 32.0)
+}
+
+/// Category emoji for a process name, mirroring the web shell's
+/// `getProcessIcon`: the web paints this until the real exe icon
+/// arrives (on Linux it never does), so the native fallback for a
+/// `process_emoji` column is the same glyph, not an initial tile.
+fn process_emoji(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    if has(&["chrome", "edge", "firefox", "opera", "safari", "brave",
+             "vivaldi", "msedge", "iexplore", "navigator"]) { "🌐" }
+    else if has(&["code", "cursor", "windsurf", "sublime", "atom",
+                  "notepad", "textedit", "gedit", "vim", "nvim", "nano"]) { "📝" }
+    else if has(&["terminal", "cmd", "powershell", "gitbash", "wsl",
+                  "bash", "zsh", "conhost"]) { "💻" }
+    else if has(&["spotify", "music", "wmplayer", "itunes", "audacity"]) { "🎵" }
+    else if has(&["discord", "slack", "telegram", "whatsapp", "signal",
+                  "messenger", "wechat", "teams", "thunderbird", "outlook"]) { "💬" }
+    else if has(&["vlc", "mpv", "mplayer", "potplayer", "plex"]) { "🎬" }
+    else if has(&["steam", "epic", "battlenet", "origin", "uplay",
+                  "gog", "game", "unity", "ue4", "unreal"]) { "🎮" }
+    else if has(&["winword", "excel", "powerpoint", "word", "ppt",
+                  "onenote", "office", "libreoffice", "acrobat", "pdf",
+                  "acrord"]) { "📄" }
+    else if has(&["explorer", "finder", "nautilus", "thunar", "dolphin",
+                  "totalcmd", "filezilla"]) { "📁" }
+    else if has(&["python", "node", "java", "javaw", "dotnet", "rustc",
+                  "gcc", "clang", "make", "cmake", "gradle", "mvn",
+                  "rake"]) { "⚙️" }
+    else if has(&["mysqld", "postgres", "mongod", "redis", "sqlservr",
+                  "oracle", "mariadb"]) { "🗄️" }
+    else if has(&["nginx", "apache", "httpd", "iis", "tomcat", "jenkins",
+                  "docker", "containerd"]) { "🌍" }
+    else if has(&["sshd", "ssh", "putty", "kitty", "winscp", "bitvise"]) { "🔐" }
+    else if has(&["photoshop", "illustrator", "figma", "gimp", "blender",
+                  "paint", "mspaint", "coreldraw", "affinity",
+                  "sketchup"]) { "🎨" }
+    else if has(&["system", "kernel", "svchost", "services", "lsass",
+                  "wininit", "systemd", "init", "kthreadd", "kworker",
+                  "kern"]) { "⚡" }
+    else if has(&["sleep", "idle", "suspended", "stopped", "parked"]) { "💤" }
+    else { "⚪" }
+}
+
+/// Grid row heights from content, like CSS auto rows: each row is as
+/// tall as its tallest child, leftover goes only to grow rows, and
+/// overflow shrinks rows proportionally. Dividing the whole card
+/// height equally stretched a 29px level-button row into giant bars.
+/// Infinite avail = natural height (no distribution, no shrink).
+fn grid_row_heights(estimates: &[f32], grows: &[f32], cols: usize,
+                    rows: usize, avail_h: f32, gap: f32) -> Vec<f32> {
+    let cols = cols.max(1);
+    let mut heights = vec![0.0f32; rows];
+    let mut row_grow = vec![0.0f32; rows];
+    for (i, estimate) in estimates.iter().enumerate() {
+        let row = i / cols;
+        if row >= rows { break; }
+        heights[row] = heights[row].max(estimate.max(0.0));
+        row_grow[row] = row_grow[row]
+            .max(grows.get(i).copied().unwrap_or(0.0).max(0.0));
+    }
+    if !avail_h.is_finite() || rows == 0 {
+        return heights;
+    }
+    let gaps = gap * rows.saturating_sub(1) as f32;
+    let used: f32 = heights.iter().sum::<f32>() + gaps;
+    if used > avail_h && used > gaps {
+        let scale = ((avail_h - gaps).max(0.0) / (used - gaps)).min(1.0);
+        for h in &mut heights {
+            *h *= scale;
+        }
+    } else if used < avail_h {
+        let grow_sum: f32 = row_grow.iter().sum();
+        if grow_sum > 0.0 {
+            let leftover = avail_h - used;
+            for (h, g) in heights.iter_mut().zip(&row_grow) {
+                if *g > 0.0 {
+                    *h += leftover * g / grow_sum;
+                }
+            }
+        }
+    }
+    heights
+}
+
+
+/// Height of a column's children where `$item:`-gated variants of the
+/// same kind/gate-keys count once (result-card detail lines): only one
+/// variant paints per item, summing all inflated every card.
+fn variant_children_height(children: &[WidgetDef], avail_h: f32,
+                           measure: &dyn Fn(&WidgetDef, f32) -> f32) -> (f32, usize) {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    let mut groups: std::collections::HashMap<String, f32> =
+        std::collections::HashMap::new();
+    for c in children {
+        let h = measure(c, avail_h);
+        let gate_keys: Vec<String> = ["visible_when", "hide_when"].iter()
+            .filter_map(|k| sty_val(&c.style, &[k])
+                .and_then(|v| v.as_object())
+                .map(|o| o.keys().filter(|key| key.starts_with("$item:"))
+                    .cloned().collect::<Vec<_>>()))
+            .flatten().collect();
+        if gate_keys.is_empty() {
+            sum += h;
+            count += 1;
+        } else {
+            let key = gate_keys.join(",");
+            let e = groups.entry(key).or_insert(0.0);
+            *e = e.max(h);
+        }
+    }
+    (sum + groups.values().sum::<f32>(), count + groups.len())
+}
+
+/// CSS line-height:1 gives an 11px box for 11px text (spotzero
+/// player times), but the egui galley row is ~1.25em and the leaf
+/// clip is the box: glyph tops/bottoms were shaved flat. The web
+/// ink fits its line box; native must reserve the font row.
+fn text_line_box(font_size: f32, line_height: Option<f32>) -> f32 {
+    line_height.unwrap_or(font_size * 1.5).max(font_size * 1.25)
+}
+
 fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
     let st = BoxStyle::parse(&w.style);
     if let Some(h) = st.height {
@@ -4242,26 +6449,53 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
     let body = match kind {
         "spacer" => if st.grow > 0.0 { 0.0 } else { 8.0 },
         "divider" => 9.0,
-        "heading" | "title" => st.line_height
-            .unwrap_or(st.font_size.unwrap_or(16.0) * 1.5) + 2.0,
-        "paragraph" | "subtitle" | "muted" | "caption" => st.line_height
-            .unwrap_or(st.font_size.unwrap_or(12.0) * 1.5),
-        "button" => st.height.map(|h| h.resolve(avail_h))
-            .unwrap_or_else(|| st.font_size.unwrap_or(11.0) * 1.33
-                            + st.pad_t + st.pad_b + 2.0),
-        "input" | "dropdown" | "select" | "slider" | "range" => 26.0,
-        "field" | "text_entry" | "choice" => 26.0,
+        "heading" | "title" =>
+            text_line_box(st.font_size.unwrap_or(16.0), st.line_height) + 2.0,
+        // Empty static text paints nothing on the web (error line under
+        // the folder panel, save-state row): no line box, no height.
+        // Dynamic text (action/slot bound) keeps its line.
+        "paragraph" | "subtitle" | "muted" | "caption" =>
+            if w.label.is_empty() && w.action.is_empty()
+                && w.from_slot.is_empty() && w.watch_action.is_empty() {
+                0.0
+            } else {
+                text_line_box(st.font_size.unwrap_or(12.0), st.line_height)
+            },
+        // Body excludes padding: total adds pad_v once below. Counting
+        // it here too made every padded button ~6px taller/wider than
+        // web and squeezed the brightness slider in the status row.
+        "button" => st.font_size.unwrap_or(11.0) * 1.33 + 2.0,
+        "slider" | "range" => 18.0,
+        "input" | "field" | "text_entry" => {
+            // CSS box: line + vertical padding + border; 26 only as the
+            // no-style fallback the engine always used.
+            if st.font_size.is_some() || pad_v > 0.0 {
+                st.font_size.unwrap_or(12.0) * 1.2
+                    + if pad_v > 0.0 { 0.0 } else { 6.0 } + 2.0
+            } else { 26.0 }
+        }
+        // A UA select is taller than a same-font input: Chrome gives
+        // it a ~1.5em content box (13.333px font, 6px padding -> 34px
+        // buscador box), while the shared 1.2em control formula
+        // painted 29-30px and shifted every following row up.
+        "dropdown" | "select" | "choice" =>
+            select_box_height(&st, avail_h) - pad_v,
         "audio_time" => 18.0,
         "dot" => 14.0,
         "image_grid" => 120.0,
         "media_list" => 120.0,
         "icon_button" | "iconbutton" => 30.0,
         "icon" => 22.0,
-        "checkbox" | "toggle" | "switch" => 24.0,
+        "checkbox" | "toggle" | "switch" =>
+            st.font_size.map(|f| f * 1.4).unwrap_or(24.0),
         "textarea" => st.height.map(|h| h.resolve(avail_h))
             .or_else(|| st.min_h.map(|h| h.resolve(avail_h)))
             .unwrap_or(64.0),
-        "badge" | "status" | "alert" | "notice" => 22.0,
+        "badge" | "status" | "alert" | "notice" =>
+            if st.font_size.is_some() || pad_v > 0.0 {
+                st.font_size.unwrap_or(10.0) * 1.4
+                    + if pad_v > 0.0 { 0.0 } else { 4.0 }
+            } else { 22.0 },
         "chips" | "tags" => 24.0,
         "bar" | "gauge" => 8.0,
         "progress" => 24.0,
@@ -4275,10 +6509,14 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
             .unwrap_or(140.0),
         "image_viewer" => st.height.map(|h| h.resolve(avail_h))
             .unwrap_or(120.0),
+        "image_editor" => st.height.map(|h| h.resolve(avail_h))
+            .unwrap_or(200.0),
         "canvas" => st.height.map(|h| h.resolve(avail_h))
             .unwrap_or(200.0),
         "terminal" => 80.0,
-        "image" => 80.0,
+        // A declared CSS height (56x34 history thumb) is the box;
+        // the 80px default made the repeat row taller than web.
+        "image" => st.height.map(|h| h.resolve(avail_h)).unwrap_or(80.0),
         "tiles" | "cards" => {
             let th = st.tile_height.unwrap_or(86.0);
             let rows = st.rows.unwrap_or(1).max(1);
@@ -4296,21 +6534,42 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
             let n = w.children.len().max(1);
             let rows = st.rows.unwrap_or_else(|| (n + cols - 1) / cols).max(1);
             let gap = st.gap.unwrap_or(6.0);
-            let row_h = w.children.iter().take(cols)
-                .map(|c| estimate_node_height(c, inner)).fold(26.0f32, f32::max);
-            row_h * rows as f32 + gap * (rows.saturating_sub(1)) as f32
+            let estimates: Vec<f32> = w.children.iter()
+                .map(|c| estimate_node_height(c, inner)).collect();
+            let grows: Vec<f32> = w.children.iter()
+                .map(|c| BoxStyle::parse(&c.style).grow.max(0.0)).collect();
+            grid_row_heights(&estimates, &grows, cols, rows, f32::INFINITY, gap)
+                .iter().sum::<f32>()
+                + gap * (rows.saturating_sub(1)) as f32
         }
         "tabs" => {
             let body_h = w.children.iter()
                 .map(|c| estimate_node_height(c, inner)).fold(26.0f32, f32::max);
             30.0 + body_h
         }
-        "repeat" => (inner * 0.6).max(80.0),
+        // Intrinsic measurement passes an infinite avail: 60% of it
+        // is infinite, and one infinite child height turned the
+        // whole column shrink distribution into NaN rects (network
+        // dialog painted empty). Unbounded means the floor.
+        // A row repeat is one line of chips/tags, not a list: the
+        // 80px list floor made every workspace row reserve a tall
+        // empty band under its name.
+        "repeat" if sty_val(&w.style, &["direction"])
+            .and_then(|x| x.as_str()) == Some("row") => {
+            w.children.iter()
+                .map(|c| estimate_node_height(c, inner))
+                .fold(0.0f32, f32::max).max(16.0)
+        }
+        "repeat" => if inner.is_finite() {
+            (inner * 0.6).max(80.0)
+        } else {
+            80.0
+        },
         "center" => {
             let gap = st.gap.unwrap_or(6.0);
-            let sum: f32 = w.children.iter()
-                .map(|c| estimate_node_height(c, inner)).sum();
-            sum + gap * w.children.len().saturating_sub(1) as f32
+            let (sum, n) = variant_children_height(
+                &w.children, inner, &estimate_node_height);
+            sum + gap * n.saturating_sub(1) as f32
         }
         "details" => {
             // Collapsed by default, like the web rows: the header is the box.
@@ -4322,9 +6581,9 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
             let title_h = if matches!(kind, "section" | "card") && !w.label.is_empty() {
                 st.font_size.unwrap_or(12.0) * 1.4 + 6.0
             } else { 0.0 };
-            let sum: f32 = w.children.iter()
-                .map(|c| estimate_node_height(c, inner)).sum();
-            title_h + sum + gap * (w.children.len().saturating_sub(1)) as f32
+            let (sum, n) = variant_children_height(
+                &w.children, inner, &estimate_node_height);
+            title_h + sum + gap * (n.saturating_sub(1)) as f32
         }
         _ => 24.0,
     };
@@ -4350,6 +6609,58 @@ fn estimate_item_height(w: &WidgetDef, avail_h: f32) -> f32 {
     estimate_node_height(w, avail_h)
 }
 
+/// Total box height of a UA `<select>`: content + vertical padding
+/// + border. Chrome's select content box is ~1.5em for the sans UI
+/// face (13.333px -> 20px, so buscador padding 6px paints 34px and
+/// dictado/tiempo padding 5px paint 32px); a mono select's content
+/// is ~1.36em (11px, padding 5px -> 27px). `line-height` does not
+/// move it (computed style stays `normal`), so only an explicit CSS
+/// height/min/max overrides the UA box. Estimator and painter share
+/// this: they each had the 1.2em input formula and agreed on the
+/// wrong 29-30px.
+fn select_box_height(st: &BoxStyle, avail_h: f32) -> f32 {
+    let pad_v = st.pad_t + st.pad_b;
+    let mut h = if let Some(height) = st.height {
+        height.resolve(avail_h).max(0.0)
+    } else if st.font_size.is_some() || pad_v > 0.0 {
+        let fs = st.font_size.unwrap_or(12.0);
+        let content = fs * if st.mono.unwrap_or(true) { 1.36 } else { 1.5 };
+        content + pad_v + st.border_w.unwrap_or(1.0) * 2.0
+    } else {
+        26.0
+    };
+    if let Some(minh) = st.min_h { h = h.max(minh.resolve(avail_h)); }
+    if let Some(maxh) = st.max_h { h = h.min(maxh.resolve(avail_h)); }
+    h
+}
+
+/// Chrome's UA select arrow is a filled ~9x5px triangle whose right
+/// edge sits 5px from the border, in the text colour. A feather
+/// chevron-down is an open stroke ~11px wide ending ~9px from the
+/// border, so it read as a different, smaller control glyph.
+fn draw_select_arrow(p: &egui::Painter, rect: egui::Rect,
+                     color: egui::Color32) {
+    let cx = rect.max.x - 9.0;
+    let cy = rect.center().y;
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx - 4.5, cy - 2.5),
+             egui::pos2(cx + 4.5, cy - 2.5),
+             egui::pos2(cx, cy + 2.5)],
+        color, egui::Stroke::NONE));
+}
+
+/// Body width of a `<select>` (the caller adds `pad_h` once): the
+/// longest option's CSS advance + border/arrow zone. Measured in
+/// Chrome with the shell font stack: Documentos 79.9px in a 114px
+/// box (padding 6px), Cualquier fecha 98.1 in 133, Español 49.2 in
+/// 82 (padding 5px), 25 at 15.2 in 58 (padding 5px 10px) — a 22.5px
+/// allowance beyond padding in each case. The 48px floor is on the
+/// TOTAL box, not the body.
+fn select_body_width(longest: f32, pad_h: f32, inner: f32) -> f32 {
+    let floor = (48.0 - pad_h).max(0.0);
+    (longest + 22.5).clamp(floor, inner.max(floor))
+}
+
 fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
     let st = BoxStyle::parse(&w.style);
     let pad_h = st.pad_l + st.pad_r;
@@ -4365,8 +6676,16 @@ fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
     } else { w.kind.as_str() };
     let body = match kind {
         "heading" | "title" | "paragraph" | "subtitle" | "muted" | "caption" => {
-            if w.label.is_empty() {
-                if !w.action.is_empty() { inner } else { 0.0 }
+            if st.ellipsis && (!w.action.is_empty() || !w.from_slot.is_empty()) {
+                // Dynamic one-line text (status): its content width is the
+                // live value, not the short fallback label; claim the row
+                // and let flex shrink cut it like the web ellipsis does.
+                inner
+            } else if w.label.is_empty() {
+                // Empty dynamic text: reserve a value-sized slot, not
+                // the whole row, or it starves grow siblings (the
+                // process search field collapsed to zero width).
+                if !w.action.is_empty() { inner.min(160.0) } else { 0.0 }
             } else {
                 let heading = matches!(kind, "heading" | "title");
                 let fs = st.font_size.unwrap_or(if heading { 16.0 } else { 12.0 });
@@ -4378,15 +6697,30 @@ fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
             }
         }
         "button" => {
+            // Padding is added once by the caller (pad_h); adding it
+            // here too widened every padded button by its full padding
+            // (Reconectar/Dormir/Despertar pushed Madrid/search right
+            // and compressed the slider). 16 is only the no-padding
+            // fallback.
             let label = if w.label.is_empty() { &w.action } else { &w.label };
             let fs = st.font_size.unwrap_or(11.0);
-            let pad = if st.pad_l + st.pad_r > 0.0 {
-                st.pad_l + st.pad_r
-            } else { 16.0 };
-            text_width(p, label, mono(fs), 0.5) + pad
+            let content_w = if w.label_segments.is_empty() {
+                text_width(p, label, button_font(&st, fs), 0.0)
+            } else {
+                label_segments_width(p, &w.label_segments, fs,
+                                     st.mono.unwrap_or(true))
+            };
+            content_w + if pad_h > 0.0 { 2.0 } else { 16.0 }
         }
         "icon_button" | "iconbutton" | "icon" => 28.0,
-        "field" | "text_entry" | "choice" => 60.0,
+        "field" | "text_entry" => {
+            // Sized by its placeholder like the web input, not a stub.
+            // Padding joins once via pad_h below.
+            let text = if w.placeholder.is_empty() { &w.label } else { &w.placeholder };
+            (text_width(p, text, sans(st.font_size.unwrap_or(12.0)), 0.0)
+                + if pad_h > 0.0 { 2.0 } else { 18.0 })
+                .clamp(60.0, 220.0)
+        }
         "audio_time" => 56.0,
         "dot" => 14.0,
         "image_grid" => inner,
@@ -4401,18 +6735,61 @@ fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
         "input" => inner,
         "badge" | "status" | "alert" | "notice" => {
             if w.label.is_empty() { inner } else {
-                text_width(p, &w.label, mono(13.0), 0.0) + 18.0
+                text_width(p, &w.label,
+                           sans(st.font_size.unwrap_or(10.0)), 0.0)
+                    + if pad_h > 0.0 { 0.0 } else { 16.0 }
             }
         }
         "bar" | "gauge" => inner,
         "spacer" => 0.0,
         "divider" => inner,
-        "row" | "column" | "section" | "card" | "center" | "grid" | "tabs" |
-        "details" | "tiles" | "cards" | "chips" | "tags" | "list" | "table" |
+        // Containers measure their content: claiming the whole row
+        // starved spacers (geo search never reached the right edge).
+        "row" => {
+            let gap = st.gap.unwrap_or(6.0);
+            let sum: f32 = w.children.iter()
+                .map(|c| estimate_node_width(p, c, avail_w)).sum();
+            sum + gap * w.children.len().saturating_sub(1) as f32
+        }
+        "column" | "section" | "card" | "center" | "details" => {
+            w.children.iter()
+                .map(|c| estimate_node_width(p, c, avail_w))
+                .fold(0.0f32, f32::max)
+        }
+        "grid" | "tabs" |
+        "tiles" | "cards" | "chips" | "tags" | "list" | "table" |
         "kv" | "progress" | "chart" | "terminal" | "image" | "form" |
         "lines" | "vector" | "edges" | "data_table" |
-        "dropdown" | "select" | "textarea" | "slider" | "range" |
-        "checkbox" | "toggle" | "switch" => inner,
+        "textarea" | "slider" | "range" => inner,
+        // Web select width follows its longest option (+chevron), it
+        // does not claim the row unless flex-grow says so.
+        "dropdown" | "select" | "choice" => {
+            if st.grow > 0.0 { inner } else {
+                let fs = st.font_size.unwrap_or(12.0);
+                // Measure with the face that paints (mono selects
+                // measured as sans came out the wrong width), at CSS
+                // advance width: the snapped egui layout of a single
+                // word (Documentos) is ~2px off Chrome's advance sum,
+                // which is the whole buscador width error.
+                let font = if st.mono.unwrap_or(true) { mono(fs) }
+                           else { sans(fs) };
+                let longest = w.options.iter()
+                    .map(|(label, _)| css_advance_width(p, label, font.clone()))
+                    .fold(css_advance_width(p, &w.label, font.clone()), f32::max);
+                select_body_width(longest, pad_h, inner)
+            }
+        }
+        // A checkbox is its box plus its label; claiming the whole row
+        // starved the sibling text label to zero width.
+        "checkbox" | "toggle" | "switch" => {
+            // 13px browser box (+4px label gap); a toggle is 32px.
+            // Claiming 22px for a bare box pushed the sibling label
+            // text ~9px right of the web position.
+            let control = if kind == "checkbox" { 13.0 } else { 32.0 };
+            control + if w.label.is_empty() { 0.0 } else {
+                4.0 + text_width(p, &w.label, sans(st.font_size.unwrap_or(12.0)), 0.0)
+            }
+        }
         _ => {
             if w.label.is_empty() { inner } else {
                 text_width(p, &w.label, sans(12.0), 0.0)
@@ -4423,6 +6800,34 @@ fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
     if let Some(minw) = st.min_w { out = out.max(minw.resolve(avail_w)); }
     if let Some(maxw) = st.max_w { out = out.min(maxw.resolve(avail_w)); }
     out
+}
+
+/// Options for a dynamic `<select>`: rows from the action value,
+/// label/value from the converter's option templates.
+fn dynamic_select_options(value: &serde_json::Value, w: &WidgetDef)
+    -> Vec<(String, serde_json::Value)> {
+    let rows = data_array(value, &w.data_key, &w.style).unwrap_or_default();
+    let label_tmpl = sty_val(&w.style, &["option_label_template"])
+        .and_then(|x| x.as_str()).unwrap_or("{name}");
+    let value_field = sty_val(&w.style, &["option_value_field"])
+        .and_then(|x| x.as_str()).unwrap_or("");
+    let value_tmpl = sty_val(&w.style, &["option_value_template"])
+        .and_then(|x| x.as_str()).unwrap_or("");
+    rows.iter().map(|row| {
+        let label = apply_item_template(label_tmpl, row);
+        let val = if !value_field.is_empty() {
+            resolve_path(row, value_field).cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else if !value_tmpl.is_empty() {
+            serde_json::Value::String(apply_item_template(value_tmpl, row))
+        } else if row.is_string() {
+            row.clone()
+        } else {
+            resolve_path(row, "id").cloned()
+                .unwrap_or_else(|| serde_json::Value::String(label.clone()))
+        };
+        (label, val)
+    }).collect()
 }
 
 fn add_font(fonts: &mut egui::FontDefinitions, key: &str,
@@ -4442,9 +6847,14 @@ fn add_font(fonts: &mut egui::FontDefinitions, key: &str,
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // Web stack is Inter/'Segoe UI'/system-ui; on Linux that resolves
+    // to Noto Sans. DejaVu Sans is ~8% wider and wraps lines the web
+    // keeps whole (actualizador apt note), so it is the last resort.
     add_font(&mut fonts, "SegoeUI", &[
         r"C:\Windows\Fonts\segoeui.ttf",
         "/usr/share/fonts/truetype/msttcorefonts/segoeui.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ], egui::FontFamily::Proportional, 0);
     // Web CSS prefers Cascadia Code before Consolas.
@@ -4454,11 +6864,57 @@ fn configure_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\consola.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ], egui::FontFamily::Monospace, 0);
+    // Terminal face: the xterm stack (Caskaydia/Cascadia/Consolas/
+    // Courier/monospace). On Linux egui rasterises DejaVu Sans Mono
+    // much heavier than Chrome's hinted/subpixel rendering of the
+    // same face, so the prompt read bold; Noto Sans Mono has the
+    // same 0.6em advance; its Light weight lands at the web's ink
+    // coverage once egui's unhinted rasteriser is done with it. The
+    // generic mono family stays behind it for glyph fallback.
+    let terminal_family = egui::FontFamily::Name("terminal".into());
+    add_font(&mut fonts, "TerminalMono", &[
+        r"C:\Windows\Fonts\CascadiaCode.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\cour.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Light.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ], terminal_family.clone(), 0);
+    let mono_fallback = fonts.families.get(&egui::FontFamily::Monospace)
+        .cloned().unwrap_or_default();
+    fonts.families.entry(terminal_family).or_default()
+        .extend(mono_fallback);
+    // Symbol fallback: arrows and misc glyphs (↑ ↓ ✕ ↻) the main face
+    // may lack, instead of tofu boxes, in the order fontconfig
+    // resolves them for Chrome on Linux: DejaVu Sans first (⌘ U+2318,
+    // ✕ U+2715, ☀, ⚙, ↻ — Symbols2's ⌘/✕ are larger and heavier, so
+    // command_palette's icons read brighter than web), then Noto
+    // Sans Symbols2 for the text-presentation pictographs DejaVu
+    // lacks (🌤 U+1F324, 🗓 U+1F5D3), then Noto Sans Symbols.
+    // add_font loads the first existing candidate only, so each
+    // fallback face gets its own slot, in web-resolution order.
+    // Slots sit right behind the primary face: egui's bundled
+    // defaults otherwise win glyphs like ↻ with a larger outline
+    // than the DejaVu face Chrome resolves on Linux.
+    add_font(&mut fonts, "SymbolFallback", &[
+        r"C:\Windows\Fonts\seguisym.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ], egui::FontFamily::Proportional, 1);
+    add_font(&mut fonts, "SymbolFallback2", &[
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    ], egui::FontFamily::Proportional, 2);
+    add_font(&mut fonts, "SymbolFallback3", &[
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ], egui::FontFamily::Proportional, 3);
     // Bold text: a real bold face, falling back to the regular family.
     let bold_family = egui::FontFamily::Name("bold".into());
     add_font(&mut fonts, "SegoeUIBold", &[
         r"C:\Windows\Fonts\segoeuib.ttf",
         "/usr/share/fonts/truetype/msttcorefonts/segoeuib.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ], bold_family.clone(), 0);
     let regular = fonts.families.get(&egui::FontFamily::Proportional)
@@ -4467,7 +6923,60 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// CSS advance width of a string: measure at 4x and divide, so
+/// epaint's whole-pixel cursor snapping (which drifts a 13px layout
+/// by up to ~2px) shrinks below a quarter pixel. Select intrinsic
+/// width follows Chrome's advance sum, not the snapped layout.
+fn css_advance_width(p: &egui::Painter, s: &str, font: egui::FontId) -> f32 {
+    if s.is_empty() || emoji::has_color_emoji(s) {
+        return text_width(p, s, font, 0.0);
+    }
+    let scaled = egui::FontId::new(font.size * 4.0, font.family);
+    p.layout_no_wrap(s.to_string(), scaled, egui::Color32::WHITE)
+        .size().x / 4.0
+}
+
 fn text_width(p: &egui::Painter, s: &str, font: egui::FontId, spacing: f32) -> f32 {
+    // Colour emoji paint at 1.3em (draw_rich_text); measuring the
+    // monochrome glyph made rows clip the last character. Text-
+    // presentation symbols (☀/🌤/🗓) measure as plain glyphs.
+    if emoji::has_color_emoji(s) {
+        let em = font.size * 1.3;
+        return emoji::split_color_emoji(s).iter().map(|seg| match seg {
+            emoji::Segment::Emoji(_) => em,
+            emoji::Segment::Text(t) =>
+                text_width(p, t, font.clone(), spacing),
+        }).sum();
+    }
+    // Multi-word strings are summed per word: epaint snaps its layout
+    // cursor to a whole pixel after every glyph, so one long layout's
+    // width drifts from the CSS advance sum by up to ~2% (dictado's
+    // 13px paragraph measured 727px with a trailing "se" the web
+    // wraps; true advance 745px in a 730px box). Per-word measurement
+    // resets the snapping each word and lands within ~1% of the CSS
+    // sum, so allocation and wrap points match the web. Allocation
+    // and wrap must use the same measure or a one-line row paragraph
+    // allocated by the old width wraps and ellipsizes itself. But
+    // the drift inverts at small sizes: at 10px the snapped whole
+    // layout paints wider than the per-word sum, so a right-aligned
+    // counts line allocated by the sum clipped its last glyph at
+    // the card edge. Take the wider of the CSS estimate and the
+    // painted layout; wrap still accumulates per word, so wrap
+    // points keep matching the web.
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.len() > 1 && !s.contains('\n') {
+        let space_w = p.layout_no_wrap(" ".to_string(), font.clone(),
+                                       egui::Color32::WHITE).size().x;
+        let sum: f32 = words.iter().map(|w| {
+            p.layout_no_wrap(w.to_string(), font.clone(),
+                             egui::Color32::WHITE).size().x
+        }).sum();
+        let css = sum + space_w * (words.len() - 1) as f32;
+        let painted = p.layout_no_wrap(s.to_string(), font.clone(),
+                                       egui::Color32::WHITE).size().x;
+        return css.max(painted)
+            + spacing * s.chars().count().saturating_sub(1) as f32;
+    }
     let g = p.layout_no_wrap(s.to_string(), font, egui::Color32::WHITE);
     g.size().x + spacing * s.chars().count().saturating_sub(1) as f32
 }
@@ -4546,31 +7055,43 @@ fn split_long_word(p: &egui::Painter, word: &str, font: &egui::FontId,
 
 /// Word-wrap measured against the real font so narrow cards never clip
 /// mid-word; the last kept line gets an ellipsis when text is cut.
+///
+/// Candidate widths accumulate per word (see text_width for why a
+/// single long layout measurement drifts from the CSS advance sum).
 fn wrap_text_px(p: &egui::Painter, text: &str, font: &egui::FontId,
                 max_width: f32, max_lines: usize) -> Vec<String> {
     if max_width <= 1.0 || max_lines == 0 {
         return Vec::new();
     }
+    let space_w = text_width(p, " ", font.clone(), 0.0);
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let mut cur = String::new();
+        let mut cur_w = 0.0f32;
         for word in raw.split_whitespace() {
-            let candidate = if cur.is_empty() {
-                word.to_string()
+            let word_w = text_width(p, word, font.clone(), 0.0);
+            let candidate_w = if cur.is_empty() {
+                word_w
             } else {
-                format!("{cur} {word}")
+                cur_w + space_w + word_w
             };
-            if text_width(p, &candidate, font.clone(), 0.0) <= max_width {
-                cur = candidate;
+            if candidate_w <= max_width {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+                cur_w = candidate_w;
                 continue;
             }
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
             }
             let chunks = split_long_word(p, word, font, max_width);
             if let Some((last, rest)) = chunks.split_last() {
                 lines.extend(rest.iter().cloned());
                 cur = last.clone();
+                cur_w = text_width(p, &cur, font.clone(), 0.0);
             }
         }
         lines.push(cur);
@@ -4810,6 +7331,11 @@ fn ext_icon_name(ext: &Extension) -> String {
 /// hover fill 0.15, border cyan, glow shadow.
 fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
                  id: &str) -> bool {
+    widget_button_resp(ui, rect, label, id).clicked()
+}
+
+fn widget_button_resp(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
+                      id: &str) -> egui::Response {
     let resp = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
     let p = ui.painter();
     let clip = p.with_clip_rect(rect.expand(6.0));
@@ -4831,7 +7357,7 @@ fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
     let x = (rect.center().x - w / 2.0).max(rect.min.x + 4.0);
     draw_spaced(&clip, egui::pos2(x, rect.center().y - 7.0),
                 &label, font, ACCENT_CYAN, 1.0);
-    resp.clicked()
+    resp
 }
 
 /// .topbar-reload / .scene-btn: 28-32px square, border, radius 4/2px.
@@ -4950,31 +7476,225 @@ fn icon_button_name(ui: &mut egui::Ui, rect: egui::Rect, icon_name: &str,
     resp
 }
 
+/// Inline painted runs in a button label (`Open palette
+/// <kbd>Alt+Space</kbd>`): each run measures at its own CSS font,
+/// painted runs (bg/border in their style) get their chip box.
+fn label_segment_font(st: &BoxStyle, base_fs: f32, base_mono: bool)
+    -> egui::FontId {
+    let fs = st.font_size.unwrap_or(base_fs);
+    let chip = st.bg.is_some() || st.border.is_some();
+    // <kbd>/<code> keep the UA mono face unless CSS says otherwise.
+    let mono_face = st.mono.unwrap_or(chip || base_mono);
+    if st.bold {
+        egui::FontId::new(fs, egui::FontFamily::Name("bold".into()))
+    } else if mono_face { mono(fs) } else { sans(fs) }
+}
+
+fn label_segments_width(p: &egui::Painter,
+                        segments: &[(String, serde_json::Value)],
+                        base_fs: f32, base_mono: bool) -> f32 {
+    let mut total = 0.0;
+    for (i, (text, style)) in segments.iter().enumerate() {
+        if i > 0 { total += 4.0; }
+        let st = BoxStyle::parse(style);
+        total += text_width(p, text,
+                            label_segment_font(&st, base_fs, base_mono), 0.0)
+            + st.pad_l + st.pad_r;
+    }
+    total
+}
+
+fn paint_label_segments(p: &egui::Painter, start_x: f32, center_y: f32,
+                        segments: &[(String, serde_json::Value)],
+                        base_fs: f32, base_mono: bool,
+                        fg: egui::Color32, opacity: f32) {
+    let mut x = start_x;
+    for (i, (text, style)) in segments.iter().enumerate() {
+        if i > 0 { x += 4.0; }
+        let st = BoxStyle::parse(style);
+        let font = label_segment_font(&st, base_fs, base_mono);
+        let tw = text_width(p, text, font.clone(), 0.0);
+        let chip_w = tw + st.pad_l + st.pad_r;
+        if st.bg.is_some() || st.border.is_some() {
+            let fs = st.font_size.unwrap_or(base_fs);
+            let chip_h = (fs * 1.33 + st.pad_t + st.pad_b)
+                .max(fs + 4.0);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, center_y - chip_h / 2.0),
+                egui::vec2(chip_w, chip_h));
+            let radius = st.radius.unwrap_or(3.0);
+            if let Some(bg) = st.bg {
+                p.rect_filled(rect, radius, dim(bg, opacity));
+            }
+            if let Some(border) = st.border {
+                p.rect_stroke(rect, radius,
+                    egui::Stroke::new(st.border_w.unwrap_or(1.0),
+                                      dim(border, opacity)),
+                    egui::StrokeKind::Inside);
+            }
+        }
+        // fg arrives already dimmed by the button painter.
+        let color = st.color.map(|c| dim(c, opacity)).unwrap_or(fg);
+        p.text(egui::pos2(x + st.pad_l, center_y),
+               egui::Align2::LEFT_CENTER, text, font, color);
+        x += chip_w;
+    }
+}
+
 /// Text input styled as .widget-input / reset.css input.
 fn text_input(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
               hint: &str, password: bool, id: &str) -> egui::Response {
+    text_input_styled(ui, rect, text, hint, password, id, None)
+}
+
+/// A converted <input> carries its CSS box (bg/border/radius/padding/
+/// font, mono:false for the sans UI face); painting every field as
+/// mono 11 on BG_PRIMARY made buscador's big rounded search box a
+/// black square with the placeholder glued to the top. The margin
+/// is the CSS padding, so the text sits where the web puts it.
+fn text_input_styled(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
+              hint: &str, password: bool, id: &str,
+              st: Option<&BoxStyle>) -> egui::Response {
+    text_edit_styled(ui, rect, text, hint, password, id, st, false)
+}
+
+/// Same CSS box for a converted <textarea>: painting it as a bare
+/// mono TextEdit made command_palette's bordered sans textareas
+/// tall black slabs with no border.
+fn text_area_styled(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
+              hint: &str, id: &str,
+              st: Option<&BoxStyle>) -> egui::Response {
+    text_edit_styled(ui, rect, text, hint, false, id, st, true)
+}
+
+/// Rows a multiline edit may ask for inside its allocated CSS box:
+/// egui's default is 4 rows whatever the box, so a 52px web textarea
+/// (2 rows, 5px padding) painted a ~68px slab over the next row even
+/// though layout allocated exactly 52.
+fn text_edit_rows(rect_h: f32, margin_v: f32, row_h: f32) -> usize {
+    if row_h <= 0.0 { return 1; }
+    (((rect_h - margin_v).max(row_h)) / row_h).floor().max(1.0) as usize
+}
+
+fn text_edit_styled(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
+              hint: &str, password: bool, id: &str,
+              st: Option<&BoxStyle>, multiline: bool) -> egui::Response {
     // Stable child id: the auto id depends on how many widgets preceded this
     // one, which changes with dynamic content and would drop keyboard focus
     // every frame (fields in dialogs became untypable).
     ui.scope_builder(egui::UiBuilder::new().id_salt(id), |ui| {
+        let fs = st.and_then(|st| st.font_size).unwrap_or(11.0);
+        // Fields keep the mono theme face; a textarea inherits the
+        // sans UI font unless its CSS asks for mono (JSON editors).
+        let font = if st.and_then(|st| st.mono).unwrap_or(!multiline) {
+            mono(fs)
+        } else { sans(fs) };
+        let border = st.and_then(|st| st.border).unwrap_or(BORDER_COLOR);
+        let border_w = st.and_then(|st| st.border_w).unwrap_or(1.0);
+        let radius = egui::CornerRadius::same(
+            st.and_then(|st| st.radius).unwrap_or(2.0).round() as u8);
         let v = &mut ui.style_mut().visuals;
-        v.extreme_bg_color = BG_PRIMARY;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_COLOR);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_COLOR);
-        v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
-        v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
+        v.extreme_bg_color = st.and_then(|st| st.bg).unwrap_or(BG_PRIMARY);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered,
+                  &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = radius;
+        }
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(border_w, border);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(border_w, border);
+        // Declared :focus border wins over the theme cyan: a
+        // half-alpha cyan (command_palette) or green outline
+        // (razer) must not paint full accent.
+        v.widgets.active.bg_stroke = egui::Stroke::new(
+            st.and_then(|st| st.focus_border_w).unwrap_or(border_w),
+            st.and_then(|st| st.focus_border).unwrap_or(ACCENT_CYAN));
+        // egui paints a focused TextEdit frame with selection.stroke,
+        // not widgets.active: that is where the declared :focus
+        // border colour/width must land.
+        v.selection.stroke = egui::Stroke::new(
+            st.and_then(|st| st.focus_border_w).unwrap_or(1.0),
+            st.and_then(|st| st.focus_border).unwrap_or(ACCENT_CYAN));
         ui.style_mut().spacing.button_padding = egui::vec2(8.0, 5.0);
+        let margin = egui::Margin {
+            left: st.map(|st| st.pad_l).unwrap_or(8.0).round() as i8,
+            right: st.map(|st| st.pad_r).unwrap_or(8.0).round() as i8,
+            top: st.map(|st| st.pad_t).unwrap_or(5.0).round() as i8,
+            bottom: st.map(|st| st.pad_b).unwrap_or(5.0).round() as i8,
+        };
         // Explicit id: auto ids clash when generic cards shift layout
         // as values arrive (egui paints the red ID-clash warning).
-        let mut edit = egui::TextEdit::singleline(text)
+        let mut edit = if multiline {
+            egui::TextEdit::multiline(text)
+        } else {
+            egui::TextEdit::singleline(text)
+        }
             .id_salt(id.to_string())
-            .hint_text(egui::RichText::new(hint).font(mono(11.0))
+            .hint_text(egui::RichText::new(hint).font(font.clone())
                        .color(alpha(TEXT_SECONDARY, 160)))
-            .font(mono(11.0))
-            .text_color(TEXT_PRIMARY)
+            .font(font.clone())
+            .text_color(st.and_then(|st| st.color)
+                        .unwrap_or(TEXT_PRIMARY))
+            .margin(margin)
             .frame(true);
+        if multiline {
+            // The allocated rect is the CSS box: ask only for the
+            // rows that fit it and fill it exactly (min_size), or
+            // egui's 4-row default paints past the box. Clip so a
+            // long text cannot paint over the siblings below either;
+            // the web box scrolls internally instead.
+            let row_h = ui.fonts(|f| f.row_height(&font));
+            edit = edit
+                .desired_rows(text_edit_rows(
+                    rect.height(),
+                    (margin.top + margin.bottom) as f32, row_h))
+                .min_size(rect.size());
+            ui.set_clip_rect(rect);
+        }
         if password { edit = edit.password(true); }
-        ui.put(rect, edit)
+        let resp = ui.put(rect, edit);
+        // egui paints the focused frame only while the OS window is
+        // focused (Response::has_focus); CSS :focus matches either
+        // way, and an autofocused filter must show its ring in a
+        // headless capture like the web does. Paint the declared
+        // focus border ourselves when memory focus is on this edit.
+        let memory_focused =
+            ui.ctx().memory(|m| m.focused()) == Some(resp.id);
+        if memory_focused {
+            if let Some(focus_border) = st.and_then(|st| st.focus_border) {
+                ui.painter().rect_stroke(
+                    rect, radius,
+                    egui::Stroke::new(
+                        st.and_then(|st| st.focus_border_w)
+                            .unwrap_or(border_w),
+                        focus_border),
+                    egui::StrokeKind::Inside);
+            }
+        }
+        // Declared :focus box-shadow glow: strokes expanding past
+        // the box, fading over blur+spread (a spread ring stays
+        // solid for its first pixels). Painted after the edit so
+        // it rings the border like the web shadow.
+        if memory_focused {
+            if let Some(glow) = st.and_then(|st| st.focus_glow) {
+                let spread = st.map(|st| st.focus_glow_spread).unwrap_or(0.0);
+                let blur = st.map(|st| st.focus_glow_blur).unwrap_or(0.0);
+                let reach = (spread + blur).ceil().max(1.0) as i32;
+                let painter = ui.painter();
+                for i in 1..=reach {
+                    let d = i as f32;
+                    let fade = if d <= spread { 1.0 }
+                        else { (1.0 - (d - spread) / blur.max(1.0)).max(0.0) };
+                    if fade <= 0.0 { continue; }
+                    if glow.a() == 0 { continue; }
+                    painter.rect_stroke(
+                        rect.expand(d - 0.5),
+                        egui::CornerRadius::same(
+                            radius.nw.saturating_add(d as u8)),
+                        egui::Stroke::new(1.0, dim(glow, fade)),
+                        egui::StrokeKind::Outside);
+                }
+            }
+        }
+        resp
     }).inner
 }
 
@@ -4984,6 +7704,10 @@ impl eframe::App for App {
     /// handlers run exactly like with a real mouse.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.inject_steps(raw);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_chart_history();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -4999,9 +7723,16 @@ impl eframe::App for App {
                       self.screenshot_path.is_some(), self.connected);
         }
         self.drop_handled = false;
+        self.autofocus_seen.retain(|k| self.autofocus_painted.contains(k));
+        self.autofocus_painted_prev = std::mem::take(&mut self.autofocus_painted);
         let ss = ctx.screen_rect().size();
         self.screen_size = (ss.x, ss.y);
         self.pump(ctx);
+        if self.chart_hist_dirty_since
+            .map(|t| t.elapsed() >= Duration::from_secs(15))
+            .unwrap_or(false) {
+            self.flush_chart_history();
+        }
         if self.last_poll.elapsed() > Duration::from_secs(2) { self.poll(); }
         // Idle repaint 1 s (clock tick); input events repaint immediately.
         // At 250 ms the software-GL frame cost dominated idle CPU in Xvfb.
@@ -5080,9 +7811,13 @@ impl eframe::App for App {
                     let _ = buf.save(path);
                     eprintln!("SCREENSHOT_SAVED={path}");
                 }
+                self.flush_chart_history();
                 std::process::exit(0);
             }
-            if self.frames > 1800 { std::process::exit(2); }
+            if self.frames > 1800 {
+                self.flush_chart_history();
+                std::process::exit(2);
+            }
         }
 
         let mut style = (*ctx.style()).clone();
@@ -5096,10 +7831,13 @@ impl eframe::App for App {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         ctx.set_style(style);
 
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K))
-            || ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Space)) {
+        if !self.term_focused
+            && (ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K))
+                || ctx.input(|i| i.modifiers.alt
+                             && i.key_pressed(egui::Key::Space))) {
             self.palette = !self.palette;
         }
+        self.term_focused = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_PRIMARY).inner_margin(0.0))
@@ -5645,8 +8383,14 @@ impl App {
     fn card_generic(&mut self, ui: &mut egui::Ui, ext_id: &str, rect: egui::Rect) {
         let hovered = self.hover(ui, rect, &format!("card-{ext_id}"));
         let p = ui.painter().clone();
-        paint_card(&p, rect, hovered);
         let ext = self.ext(ext_id).cloned();
+        // Full-bleed cards stripped the host chrome in web CSS
+        // (transparent, borderless, padding 0): no card paint under
+        // their own surface, which starts at the card edge.
+        let full_bleed = ext.as_ref().map(|e| e.full_bleed).unwrap_or(false);
+        if !full_bleed {
+            paint_card(&p, rect, hovered);
+        }
         let name = match &ext {
             Some(e) => e.name.clone(),
             None => ext_id.to_string(),
@@ -5660,9 +8404,57 @@ impl App {
                                       1.5, (rect.width() - 20.0).max(0.0));
             draw_spaced(&head, egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0),
                         &name_fit, mono(9.0), TEXT_MUTED, 1.5);
+            // Header widgets the web JS appends to .widget-header
+            // (Metadata reset refresh-cw, 30x30 at the right edge).
+            if let Some(e) = &ext {
+                let mut hx = rect.max.x - 10.0;
+                for hw in e.header_widgets.iter().rev() {
+                    let hst = BoxStyle::parse(&hw.style);
+                    let hw_w = hst.width.map(|w| w.resolve(rect.width()))
+                        .unwrap_or(30.0);
+                    let hw_h = hst.height.map(|h| h.resolve(rect.height()))
+                        .unwrap_or(30.0);
+                    hx -= hw_w;
+                    // Web header flow: widget padding puts the 30px
+                    // button ~11px below the card top, level with title.
+                    let hr = egui::Rect::from_min_size(
+                        egui::pos2(hx, rect.min.y + 11.0),
+                        egui::vec2(hw_w, hw_h));
+                    let resp = ui.interact(hr, ui.id().with(
+                        ("hdr-widget", ext_id, &hw.id)), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    hst.paint_box(&p, hr, &hw.kind);
+                    if resp.hovered() {
+                        p.rect_stroke(hr, hst.radius.unwrap_or(6.0),
+                            egui::Stroke::new(1.0, ACCENT_CYAN),
+                            egui::StrokeKind::Inside);
+                    }
+                    let icon = feather::normalize(&hw.icon)
+                        .unwrap_or_else(|| "refresh-cw".to_string());
+                    // Same content-box fit as body icon buttons:
+                    // the reset's 4px 10px padding squeezes the
+                    // 16px feather svg to a 10px glyph on the web.
+                    let glyph = icon_glyph_fit(
+                        hr, &hst, hst.icon_size.unwrap_or(16.0));
+                    feather::draw(&p, &icon, hr.center(), glyph,
+                                  dim(hst.color.unwrap_or(TEXT_PRIMARY),
+                                      hst.opacity));
+                    if resp.clicked() {
+                        let label = if hw.label.is_empty() {
+                            hw.id.clone()
+                        } else { hw.label.clone() };
+                        self.trigger_widget_action(ext_id, hw, &label, None);
+                    }
+                    hx -= 6.0;
+                }
+            }
         }
 
-        let inner = if hide_header {
+        let inner = if full_bleed {
+            rect
+        } else if hide_header {
             // .widget padding 10px with the header absent (custom JS/UIs
             // hide .widget-header and the body fills the content box).
             egui::Rect::from_min_max(
@@ -5931,7 +8723,10 @@ impl App {
                 self.ensure_value(ext, action, w.poll_interval_ms.or(Some(800)));
                 let value = self.value_of(&ext.id, action)
                     .and_then(|s| s.value.clone())
-                    .map(|v| condition_data_value(&v, path))
+                    .and_then(|v| {
+                        resolve_path_templated(&v, path, &self.inputs, &ext.id)
+                            .cloned()
+                    })
                     .unwrap_or(serde_json::Value::Null);
                 data_values.insert(key.clone(), value);
             }
@@ -5941,10 +8736,22 @@ impl App {
                                          item_value.as_ref(), &data_values,
                                          &self.slots);
         let st = BoxStyle::parse(&effective);
-        st.paint_box(p, rect, &w.kind);
-        let content = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + st.pad_l, rect.min.y + st.pad_t),
-            egui::pos2(rect.max.x - st.pad_r, rect.max.y - st.pad_b));
+        // Self-boxed leaves (button/field/select/badge...) paint their own
+        // bg+border in the leaf painter; painting the box here too and
+        // insetting by padding gave every editor button a double frame
+        // and made it taller than the web button.
+        let self_boxed = w.children.is_empty() && matches!(w.kind.as_str(),
+            "button" | "icon_button" | "iconbutton" | "choice" | "field" |
+            "text_entry" | "select" | "dropdown" | "badge" | "slider" |
+            "range" | "checkbox" | "toggle" | "switch" | "textarea" | "dot");
+        if !self_boxed {
+            st.paint_box(p, rect, &w.kind);
+        }
+        let content = if self_boxed { rect } else {
+            egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + st.pad_l, rect.min.y + st.pad_t),
+                egui::pos2(rect.max.x - st.pad_r, rect.max.y - st.pad_b))
+        };
         if content.width() <= 1.0 || content.height() <= 1.0 {
             return;
         }
@@ -6023,37 +8830,89 @@ impl App {
         }
     }
 
+    /// Drop descendants hidden by visible_when from a cloned flow
+    /// child, so width/height estimates do not reserve space for
+    /// them (a hidden Ordenar button pushed Abrir off the right edge).
+    fn prune_hidden(&mut self, ext: &Extension, w: &mut WidgetDef) {
+        // Inside a repeat template there is no item yet: `$item:` gates
+        // resolve per item when the repeat paints, so pruning them here
+        // (item_stack empty) deleted result-card badges/details/tags.
+        let item_gated = |ch: &WidgetDef| {
+            ["visible_when", "hide_when"].iter().any(|k| {
+                sty_val(&ch.style, &[k]).and_then(|v| v.as_object())
+                    .map(|o| o.keys().any(|key| key.starts_with("$item:")))
+                    .unwrap_or(false)
+            })
+        };
+        let mut kept = Vec::new();
+        for mut ch in std::mem::take(&mut w.children) {
+            if (self.item_stack.is_empty() && item_gated(&ch))
+                || self.node_visible(ext, &ch) {
+                self.prune_hidden(ext, &mut ch);
+                kept.push(ch);
+            }
+        }
+        w.children = kept;
+    }
+
     fn layout_column(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
                      rect: egui::Rect, ext: &Extension, w: &WidgetDef,
                      st: &BoxStyle) {
-        let flow: Vec<WidgetDef> = w.children.iter()
+        let mut flow: Vec<WidgetDef> = w.children.iter()
             .filter(|c| !is_absolute(c) && self.node_visible(ext, c))
             .cloned().collect();
+        for ch in &mut flow { self.prune_hidden(ext, ch); }
         let n = flow.len();
         if n == 0 { return; }
         let gap = st.gap.unwrap_or(6.0);
         let avail = rect.height();
         let gaps = gap * n.saturating_sub(1) as f32;
+        // Scroll containers keep natural heights and offset their rows:
+        // a grow child there bases on its content, not on zero.
+        let scrollable = sty_val(&w.style, &["scroll", "overflow", "scroll_y"])
+            .map(|v| v.as_bool()
+                .unwrap_or_else(|| !matches!(v.as_str(), Some("hidden") | Some("visible"))))
+            .unwrap_or(false);
         let mut heights = Vec::with_capacity(n);
         let mut grow = Vec::with_capacity(n);
         let mut shrink = Vec::with_capacity(n);
-        let mut grow_sum = 0.0f32;
         for ch in &flow {
             let cst = BoxStyle::parse(&ch.style);
             let g = cst.grow.max(0.0);
             grow.push(g);
             shrink.push(cst.shrink.max(0.0));
-            grow_sum += g;
             let basis = cst.height.or(cst.basis);
             if let Some(b) = basis {
                 let mut h = b.resolve(avail).max(0.0);
                 if let Some(minh) = cst.min_h { h = h.max(minh.resolve(avail)); }
                 if let Some(maxh) = cst.max_h { h = h.min(maxh.resolve(avail)); }
                 heights.push(h);
-            } else if g > 0.0 {
+            } else if ch.kind == "image_grid" {
+                let cols = sty_val(&ch.style, &["columns"]).and_then(|x| x.as_u64())
+                    .unwrap_or(6).max(1) as f32;
+                let rows = sty_val(&ch.style, &["rows"]).and_then(|x| x.as_u64())
+                    .unwrap_or(3).max(1) as f32;
+                let ggap = sty_val(&ch.style, &["gap"]).and_then(parse_f32_value)
+                    .unwrap_or(5.0);
+                let cell = ((rect.width() - ggap * (cols - 1.0)) / cols).max(6.0);
+                let aspect = parse_aspect(&ch.style).unwrap_or(1.0);
+                heights.push(cell / aspect * rows + ggap * (rows - 1.0));
+            } else if g > 0.0 && !scrollable {
                 heights.push(0.0);
             } else {
                 let mut h = estimate_node_height(ch, avail);
+                let text_h = self.text_measured_height(p, ext, ch, rect.width());
+                if let Some(mh) = text_h {
+                    h = h.max(mh);
+                }
+                if let Some(mh) = self.measured_container_height(
+                        p, ext, ch, rect.width(), 0) {
+                    // Measured beats estimated: the estimate prices a
+                    // nested repeat at 60% of the available height,
+                    // so a one-row table in a max-height scroll body
+                    // reserved ~400px of empty dialog (network).
+                    h = mh.max(text_h.unwrap_or(0.0));
+                }
                 if let Some(mh) = self.tiles_measured_height(ext, ch, rect.width()) {
                     h = mh;
                 }
@@ -6065,7 +8924,15 @@ impl App {
                 heights.push(h.max(0.0));
             }
         }
-        let used: f32 = heights.iter().sum::<f32>() + gaps;
+        // Vertical margins: px margins consume space like gaps; auto
+        // margins (margin-top:auto, pin_bottom) absorb what is left
+        // after grow, pinning footers to the card bottom.
+        let child_styles: Vec<BoxStyle> = flow.iter()
+            .map(|ch| BoxStyle::parse(&ch.style)).collect();
+        let margin_px: Vec<(f32, f32)> = child_styles.iter()
+            .map(|c| (c.margin_t.px(), c.margin_b.px())).collect();
+        let margin_total: f32 = margin_px.iter().map(|(t, b)| t + b).sum();
+        let used: f32 = heights.iter().sum::<f32>() + gaps + margin_total;
         if std::env::var("CF_DEBUG_RECTS").is_ok() {
             let kids: Vec<&str> = w.children.iter().take(6)
                 .map(|c| c.id.as_str()).collect();
@@ -6073,11 +8940,11 @@ impl App {
                       ext.id, w.id, kids, rect, heights, used, avail);
         }
         let leftover = (avail - used).max(0.0);
-        // Scroll containers keep natural heights and offset their rows.
-        let scrollable = sty_val(&w.style, &["scroll", "overflow", "scroll_y"])
-            .map(|v| v.as_bool()
-                .unwrap_or_else(|| !matches!(v.as_str(), Some("hidden") | Some("visible"))))
-            .unwrap_or(false);
+        let mins: Vec<f32> = flow.iter().map(|ch| {
+            BoxStyle::parse(&ch.style).min_h.map(|m| m.resolve(avail)).unwrap_or(0.0)
+        }).collect();
+        resolve_column_heights(&mut heights, &grow, &shrink, &mins,
+                               avail, gaps + margin_total, scrollable);
         let mut scroll_off = 0.0;
         if scrollable {
             let max_off = (used - avail).max(0.0);
@@ -6095,38 +8962,6 @@ impl App {
                           w.id, off, max_off, used, avail,
                           ui.input(|i| i.smooth_scroll_delta.y));
             }
-        } else if used > avail {
-            // flex-shrink respecting declared minimums: a child never goes
-            // below its min_h, the rest absorbs the overflow.
-            let mins: Vec<f32> = flow.iter().map(|ch| {
-                BoxStyle::parse(&ch.style).min_h.map(|m| m.resolve(avail)).unwrap_or(0.0)
-            }).collect();
-            let mut overflow = used - avail;
-            for _ in 0..4 {
-                if overflow <= 0.0 {
-                    break;
-                }
-                let capacity: f32 = (0..n)
-                    .map(|i| (heights[i] - mins[i]).max(0.0) * shrink[i].max(0.01))
-                    .sum();
-                if capacity <= 0.0 {
-                    break;
-                }
-                for i in 0..n {
-                    let reducible = (heights[i] - mins[i]).max(0.0);
-                    if reducible <= 0.0 {
-                        continue;
-                    }
-                    heights[i] -= overflow * reducible * shrink[i].max(0.01) / capacity;
-                }
-                overflow = ((heights.iter().sum::<f32>() + gaps) - avail).max(0.0);
-            }
-        } else if grow_sum > 0.0 {
-            for i in 0..n {
-                if grow[i] > 0.0 {
-                    heights[i] += leftover * grow[i] / grow_sum;
-                }
-            }
         }
         // flexbox never crosses a declared min/max, whatever the distribution
         for i in 0..n {
@@ -6138,9 +8973,39 @@ impl App {
                 heights[i] = heights[i].min(maxh.resolve(avail));
             }
         }
-        // CSS justify-content on the main (vertical) axis when no flex
-        // grow consumed the free space.
-        let free = if grow_sum > 0.0 || scrollable { 0.0 } else { leftover };
+        // Auto margins first (after grow), then justify-content with
+        // whatever free space remains.
+        let remaining = (avail - heights.iter().sum::<f32>()
+            - gaps - margin_total).max(0.0);
+        let mut auto_top: Vec<bool> = child_styles.iter()
+            .map(|c| c.margin_t.is_auto() || c.pin_bottom).collect();
+        let auto_bottom: Vec<bool> = child_styles.iter()
+            .map(|c| c.margin_b.is_auto()).collect();
+        let has_auto = auto_top.iter().chain(&auto_bottom).any(|a| *a);
+        if !has_auto && !scrollable {
+            let ids: Vec<String> = flow.iter().map(|c| c.id.clone()).collect();
+            let justify_start = matches!(st.justify,
+                None | Some(Justify::Start));
+            if let Some(i) = footer_pin_index(
+                    &ids, justify_start, scrollable,
+                    false, remaining) {
+                auto_top[i] = true;
+            }
+        }
+        let mut auto_slots: Vec<bool> = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            auto_slots.push(auto_top[i]);
+            auto_slots.push(auto_bottom[i]);
+        }
+        let auto_extra = if scrollable {
+            vec![0.0; 2 * n]
+        } else {
+            auto_margin_shares(remaining, &auto_slots)
+        };
+        let auto_used: f32 = auto_extra.iter().sum();
+        let free = if scrollable { 0.0 }
+            else { (remaining - auto_used).max(0.0) };
+        let _ = leftover;
         let (mut y, add_gap) = if scrollable {
             (rect.min.y - scroll_off, 0.0)
         } else {
@@ -6175,24 +9040,32 @@ impl App {
                 _ => rect.min.x,
             };
             let h = heights[i].max(0.0);
+            y += margin_px[i].0 + auto_extra[2 * i];
             if y > rect.max.y { break; }
             let draw_h = h.min((rect.max.y - y).max(0.0));
             if draw_h > 0.5 && cw > 0.5 {
+                // Horizontal px margins inset a stretched child.
+                let (mx, mw) = if align == Align::Stretch {
+                    (cx + cst.margin_l.px(),
+                     (cw - cst.margin_l.px() - cst.margin_r.px()).max(0.0))
+                } else { (cx, cw) };
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(cx, y), egui::vec2(cw, draw_h));
+                    egui::pos2(mx, y), egui::vec2(mw, draw_h));
                 let cr = p.with_clip_rect(r.intersect(rect));
                 self.paint_layout_node(ui, &cr, r, ext, ch);
             }
-            y += h + gap + add_gap;
+            y += h + margin_px[i].1 + auto_extra[2 * i + 1]
+                + gap + add_gap;
         }
     }
 
     fn layout_center(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
                      rect: egui::Rect, ext: &Extension, w: &WidgetDef,
                      st: &BoxStyle) {
-        let flow: Vec<WidgetDef> = w.children.iter()
+        let mut flow: Vec<WidgetDef> = w.children.iter()
             .filter(|c| !is_absolute(c) && self.node_visible(ext, c))
             .cloned().collect();
+        for ch in &mut flow { self.prune_hidden(ext, ch); }
         if flow.is_empty() { return; }
         let gap = st.gap.unwrap_or(6.0);
         let mut heights = Vec::with_capacity(flow.len());
@@ -6248,19 +9121,27 @@ impl App {
                 cw = cw.max(0.0);
                 let _ = r;
             }
+            // No offsets: the static position of an abspos child of a
+            // flex container follows align/justify (the capture
+            // empty-state is centred by its canvas box on the web,
+            // and painted top-left here).
+            let pst = BoxStyle::parse(&w.style);
+            let (dx, dy) = absolute_static_offset(
+                &w.kind, pst.align, pst.justify,
+                base.width(), base.height(), cw, chh);
             let x = if let Some(l) = cst.left {
                 base.min.x + l.resolve(base.width())
             } else if let Some(r) = cst.right {
                 base.max.x - r.resolve(base.width()) - cw
             } else {
-                base.min.x
+                base.min.x + dx
             };
             let y = if let Some(t) = cst.top {
                 base.min.y + t.resolve(base.height())
             } else if let Some(b) = cst.bottom {
                 base.max.y - b.resolve(base.height()) - chh
             } else {
-                base.min.y
+                base.min.y + dy
             };
             cw = cw.clamp(0.0, base.width());
             chh = chh.max(0.0);
@@ -6276,18 +9157,23 @@ impl App {
     fn layout_row(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
                   rect: egui::Rect, ext: &Extension, w: &WidgetDef,
                   st: &BoxStyle) {
-        let flow: Vec<WidgetDef> = w.children.iter()
+        let mut flow: Vec<WidgetDef> = w.children.iter()
             .filter(|c| !is_absolute(c) && self.node_visible(ext, c))
             .cloned().collect();
+        for ch in &mut flow { self.prune_hidden(ext, ch); }
         let n = flow.len();
         if n == 0 { return; }
         let gap = st.gap.unwrap_or(6.0);
         let avail_w = rect.width();
-        let usable = (avail_w - gap * n.saturating_sub(1) as f32).max(0.0);
+        let row_styles: Vec<BoxStyle> = flow.iter()
+            .map(|ch| BoxStyle::parse(&ch.style)).collect();
+        let margin_px_w: f32 = row_styles.iter()
+            .map(|c| c.margin_l.px() + c.margin_r.px()).sum();
+        let usable = (avail_w - gap * n.saturating_sub(1) as f32
+            - margin_px_w).max(0.0);
         let mut fixed = Vec::with_capacity(n);
         let mut weights = Vec::with_capacity(n);
         let mut fixed_sum = 0.0f32;
-        let mut flex_sum = 0.0f32;
         for ch in &flow {
             let cst = BoxStyle::parse(&ch.style);
             let basis = cst.width.or(cst.basis);
@@ -6297,19 +9183,23 @@ impl App {
                 if zero_basis && cst.grow > 0.0 {
                     fixed.push(None);
                     weights.push(cst.grow);
-                    flex_sum += cst.grow;
                 } else {
                     let mut fw = wd.resolve(avail_w).clamp(0.0, avail_w);
                     if let Some(minw) = cst.min_w { fw = fw.max(minw.resolve(avail_w)); }
                     if let Some(maxw) = cst.max_w { fw = fw.min(maxw.resolve(avail_w)); }
                     fixed.push(Some(fw));
-                    weights.push(0.0);
+                    // `flex: 1 1 60px`: the basis is the base size,
+                    // grow still absorbs the leftover (the SpotZero
+                    // seek bar shrank to its 60px basis).
+                    let weight = if cst.basis.is_some() && cst.grow > 0.0 {
+                        cst.grow
+                    } else { 0.0 };
+                    weights.push(weight);
                     fixed_sum += fw;
                 }
             } else if cst.grow > 0.0 {
                 fixed.push(None);
                 weights.push(cst.grow);
-                flex_sum += cst.grow;
             } else {
                 // CSS flex:0 1 auto -> intrinsic content width.
                 let iw = self.natural_node_width(p, ext, ch, avail_w).clamp(0.0, avail_w);
@@ -6318,20 +9208,63 @@ impl App {
                 fixed_sum += iw;
             }
         }
-        let remaining = (usable - fixed_sum).max(0.0);
-        let mut widths = Vec::with_capacity(n);
-        for i in 0..n {
-            if let Some(fw) = fixed[i] {
-                widths.push(fw);
-            } else if flex_sum > 0.0 {
-                widths.push(remaining * weights[i] / flex_sum);
-            } else {
-                widths.push(0.0);
+        // Flex-shrink: items with shrink > 0 absorb the overflow (a
+        // status line truncates like the web) instead of the last button
+        // being clipped off the row. Intrinsic-width items only shrink
+        // when CSS lets them below content size (min-width: 0 /
+        // ellipsis), so buttons keep their label width.
+        if fixed_sum > usable {
+            let mut overflow = fixed_sum - usable;
+            for _ in 0..4 {
+                if overflow <= 0.0 { break; }
+                let capacity: f32 = flow.iter().enumerate().map(|(i, ch)| {
+                    let cst = BoxStyle::parse(&ch.style);
+                    match fixed[i] {
+                        Some(fw) if cst.shrink > 0.0
+                            && (cst.width.is_some() || cst.basis.is_some()
+                                || cst.ellipsis
+                                || matches!(cst.min_w, Some(Len::Px(v)) if v <= 0.01)) => {
+                            let floor = cst.min_w.map(|m| m.resolve(avail_w))
+                                .unwrap_or(0.0);
+                            (fw - floor).max(0.0) * cst.shrink
+                        }
+                        _ => 0.0,
+                    }
+                }).sum();
+                if capacity <= 0.0 { break; }
+                for (i, ch) in flow.iter().enumerate() {
+                    let cst = BoxStyle::parse(&ch.style);
+                    if let Some(fw) = fixed[i] {
+                        if cst.shrink > 0.0
+                            && (cst.width.is_some() || cst.basis.is_some()
+                                || cst.ellipsis
+                                || matches!(cst.min_w, Some(Len::Px(v)) if v <= 0.01)) {
+                            let floor = cst.min_w.map(|m| m.resolve(avail_w))
+                                .unwrap_or(0.0);
+                            let reducible = (fw - floor).max(0.0);
+                            fixed[i] = Some((fw - overflow * reducible
+                                * cst.shrink / capacity).max(floor));
+                        }
+                    }
+                }
+                fixed_sum = fixed.iter().flatten().sum();
+                overflow = (fixed_sum - usable).max(0.0);
             }
         }
+        let remaining = (usable - fixed_sum).max(0.0);
+        let widths = flex_row_widths(&fixed, &weights, remaining);
         let total_w: f32 = widths.iter().sum::<f32>()
-            + gap * n.saturating_sub(1) as f32;
-        let free = (avail_w - total_w).max(0.0);
+            + gap * n.saturating_sub(1) as f32 + margin_px_w;
+        // margin-left:auto pushes a toolbar item to the right edge.
+        let mut auto_slots_w: Vec<bool> = Vec::with_capacity(2 * n);
+        for c in &row_styles {
+            auto_slots_w.push(c.margin_l.is_auto());
+            auto_slots_w.push(c.margin_r.is_auto());
+        }
+        let auto_extra_w = auto_margin_shares(
+            (avail_w - total_w).max(0.0), &auto_slots_w);
+        let free = (avail_w - total_w
+            - auto_extra_w.iter().sum::<f32>()).max(0.0);
         let has_grow = weights.iter().any(|w| *w > 0.0);
         // justify-content only distributes free space when no item grew.
         let (mut x, between) = if has_grow {
@@ -6357,11 +9290,14 @@ impl App {
         let parent_align = st.align.unwrap_or(Align::Stretch);
         for (i, ch) in flow.iter().enumerate() {
             let cst = BoxStyle::parse(&ch.style);
+            x += cst.margin_l.px() + auto_extra_w[2 * i];
             let cw = widths[i].min((rect.max.x - x).max(0.0));
             if x > rect.max.x { break; }
             let align = cst.align_self.unwrap_or(parent_align);
+            // Stretch only fills an auto cross size: an explicit height
+            // (8px level bar in a 42px row) keeps its own box.
             let ch_h = match align {
-                Align::Stretch => rect.height(),
+                Align::Stretch if cst.height.is_none() => rect.height(),
                 _ => {
                     let natural = if let Some(h) = cst.height {
                         h.resolve(rect.height())
@@ -6382,7 +9318,8 @@ impl App {
                 let cr = p.with_clip_rect(r.intersect(rect));
                 self.paint_layout_node(ui, &cr, r, ext, ch);
             }
-            x += cw + between;
+            x += cw + cst.margin_r.px() + auto_extra_w[2 * i + 1]
+                + between;
         }
     }
 
@@ -6398,14 +9335,28 @@ impl App {
         let rows = st.rows.unwrap_or_else(|| (n + cols - 1) / cols).max(1);
         let gap = st.gap.unwrap_or(6.0);
         let cw = ((rect.width() - gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
-        let ch = ((rect.height() - gap * (rows as f32 - 1.0)) / rows as f32).max(0.0);
+        let estimates: Vec<f32> = children.iter().map(|c| {
+            let cst = BoxStyle::parse(&c.style);
+            cst.height.map(|h| h.resolve(rect.height()))
+                .unwrap_or_else(|| estimate_node_height(c, rect.height()))
+        }).collect();
+        let grows: Vec<f32> = children.iter()
+            .map(|c| BoxStyle::parse(&c.style).grow.max(0.0)).collect();
+        let row_heights = grid_row_heights(
+            &estimates, &grows, cols, rows, rect.height(), gap);
+        let mut row_y = Vec::with_capacity(rows);
+        let mut y = rect.min.y;
+        for h in &row_heights {
+            row_y.push(y);
+            y += h + gap;
+        }
         for (i, child) in children.iter().enumerate().take(cols * rows) {
             let col = i % cols;
             let row = i / cols;
             let r = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x + col as f32 * (cw + gap),
-                           rect.min.y + row as f32 * (ch + gap)),
-                egui::vec2(cw, ch));
+                           row_y[row]),
+                egui::vec2(cw, row_heights[row]));
             if r.width() > 0.5 && r.height() > 0.5 {
                 let cr = p.with_clip_rect(r.intersect(rect));
                 self.paint_layout_node(ui, &cr, r, ext, child);
@@ -6512,9 +9463,11 @@ impl App {
             open = !open;
             self.inputs.insert(key, if open { "1".into() } else { "0".into() });
         }
-        let arrow = if open { "chevron-down" } else { "chevron-right" };
-        feather::draw(p, arrow, egui::pos2(hr.min.x + 7.0, hr.center().y),
-                      12.0, TEXT_SECONDARY);
+        // Web UA marker is a filled triangle, not a chevron.
+        let arrow = if open { "\u{25bc}" } else { "\u{25b6}" };
+        p.text(egui::pos2(hr.min.x + 2.0, hr.center().y),
+               egui::Align2::LEFT_CENTER, arrow, sans(9.0),
+               TEXT_SECONDARY);
         let fs = st.font_size.unwrap_or(13.0);
         let raw_label = if let Some(ctx) = self.item_stack.last() {
             apply_item_template(&w.label, &ctx.value)
@@ -6562,9 +9515,10 @@ impl App {
             "row" => w.children.iter()
                 .map(|c| self.intrinsic_height(c, avail_w)).fold(0.0, f32::max),
             "column" | "section" | "card" | "details" | "repeat" | "tabs" => {
-                let sum: f32 = w.children.iter()
-                    .map(|c| self.intrinsic_height(c, avail_w)).sum();
-                sum + gap * w.children.len().saturating_sub(1) as f32
+                let (sum, n) = variant_children_height(
+                    &w.children, avail_w,
+                    &|c, a| self.intrinsic_height(c, a));
+                sum + gap * n.saturating_sub(1) as f32
             }
             "grid" => {
                 let cols = st.columns.unwrap_or(1).max(1);
@@ -6576,7 +9530,12 @@ impl App {
                 }
                 rows + gap * w.children.len().div_ceil(cols).saturating_sub(1) as f32
             }
-            _ => estimate_node_height(w, avail_w.max(1.0)),
+            // estimate_node_height already adds the leaf's own padding
+            // once; adding it again below made a padded chip 24.5px
+            // tall inside a 20.5px row-repeat rect, so the row repeat
+            // broke before painting its first item (workspace chips).
+            _ => (estimate_node_height(w, avail_w.max(1.0))
+                  - st.pad_t - st.pad_b).max(0.0),
         };
         let mut total = body + st.pad_t + st.pad_b;
         if let Some(h) = st.height {
@@ -6594,17 +9553,61 @@ impl App {
     fn layout_repeat(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
                      rect: egui::Rect, ext: &Extension, w: &WidgetDef,
                      st: &BoxStyle) {
-        if w.action.is_empty() || w.children.is_empty() {
+        if w.children.is_empty()
+            || (w.action.is_empty() && w.from_slot.is_empty()
+                && w.data_key.is_empty()) {
             return;
         }
-        self.ensure_value(ext, &w.action, w.poll_interval_ms);
-        let Some(value) = self.value_of(&ext.id, &w.action)
-            .and_then(|s| s.value.clone()) else { return };
-        let arr = data_array(&value, &w.data_key, &w.style).unwrap_or_default();
+        let arr = if w.action.is_empty() && w.from_slot.is_empty() {
+            // Nested repeat over an item field (`removed` tags inside
+            // a result card): the parent repeat's item is the source.
+            match self.item_stack.last()
+                .and_then(|ctx| resolve_path(&ctx.value, &w.data_key)) {
+                Some(serde_json::Value::Array(a)) => a.clone(),
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            }
+        } else if !w.from_slot.is_empty() {
+            match self.slots.get(&format!("{}/{}", ext.id, w.from_slot)) {
+                Some(v) if !w.data_key.is_empty() =>
+                    data_array(v, &w.data_key, &w.style).unwrap_or_default(),
+                Some(serde_json::Value::Array(a)) => a.clone(),
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            }
+        } else {
+            // A query-bound repeat re-POSTs with the sibling inputs;
+            // GET polling would overwrite the typed query's results
+            // with backend defaults every poll tick.
+            if w.query_inputs.is_empty() {
+                self.ensure_value(ext, &w.action, w.poll_interval_ms);
+            } else {
+                self.ensure_query(ext, w);
+            }
+            let Some(value) = self.value_of(&ext.id, &w.action)
+                .and_then(|s| s.value.clone()) else { return };
+            data_array(&value, &w.data_key, &w.style).unwrap_or_default()
+        };
+        let arr = if w.filter_input.is_empty() { arr } else {
+            let query = self.inputs
+                .get(&format!("{}/{}", ext.id, w.filter_input))
+                .cloned().unwrap_or_default();
+            filter_data_rows(arr, &query)
+        };
         if arr.is_empty() {
-            let text = sty_val(&w.style, &["empty_text", "emptyText"])
-                .and_then(|x| x.as_str()).unwrap_or("(no items)");
-            p.text(rect.min, egui::Align2::LEFT_TOP, text, sans(11.0), TEXT_SECONDARY);
+            // Result-empty copy speaks only once the click result
+            // landed; the static empty copy owns the initial paint.
+            let slot_present = !w.from_slot.is_empty() && self.slots
+                .contains_key(&format!("{}/{}", ext.id, w.from_slot));
+            let keys: &[&str] = if slot_present {
+                &["empty_text_result", "empty_text", "emptyText"]
+            } else { &["empty_text", "emptyText"] };
+            if let Some(text) = sty_val(&w.style, keys)
+                .and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    self.paint_empty_text(ui, p, rect, text, &w.style);
+                }
+            }
             return;
         }
         let id_field = sty_val(&w.style, &["item_id", "itemId"])
@@ -6612,6 +9615,52 @@ impl App {
         let max_items = sty_val(&w.style, &["max_items", "maxItems"])
             .and_then(parse_f32_value).unwrap_or(50.0) as usize;
         let gap = st.gap.unwrap_or(4.0);
+        // Row repeat (tag chips): items flow left-to-right and wrap,
+        // like the web flex-wrap tag row, not a vertical list.
+        if sty_val(&w.style, &["direction"]).and_then(|x| x.as_str())
+            == Some("row") {
+            let mut x = rect.min.x;
+            let mut y = rect.min.y;
+            let mut row_h = 0.0f32;
+            for (index, item) in arr.iter().take(max_items).enumerate() {
+                let mut children = w.children.clone();
+                for child in &mut children {
+                    scope_item_ids(child, &index.to_string());
+                    if child.label.contains('{') {
+                        child.label = apply_item_template(&child.label, item);
+                    }
+                }
+                let width: f32 = children.iter()
+                    .map(|c| estimate_node_width(p, c, rect.width()))
+                    .sum::<f32>()
+                    + gap * children.len().saturating_sub(1) as f32;
+                let height: f32 = children.iter()
+                    .map(|c| self.intrinsic_height(c, rect.width()))
+                    .fold(0.0f32, f32::max).max(16.0);
+                if x + width > rect.max.x + 0.5 && x > rect.min.x {
+                    x = rect.min.x;
+                    y += row_h + gap;
+                    row_h = 0.0;
+                }
+                if y + height > rect.max.y + 0.5 { break; }
+                let item_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y), egui::vec2(width, height));
+                self.item_stack.push(ItemCtx {
+                    id: index.to_string(), value: item.clone() });
+                let template = WidgetDef {
+                    kind: "row".into(), children,
+                    style: serde_json::json!({ "gap": gap }),
+                    ..Default::default()
+                };
+                let inner_style = BoxStyle::parse(&template.style);
+                self.layout_row(ui, p, item_rect, ext, &template,
+                                &inner_style);
+                self.item_stack.pop();
+                x += width + gap;
+                row_h = row_h.max(height);
+            }
+            return;
+        }
         let avail = rect.height();
         let mut y = rect.min.y;
         for (index, item) in arr.iter().take(max_items).enumerate() {
@@ -6631,6 +9680,22 @@ impl App {
             let h = height.max(24.0);
             let item_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x, y), egui::vec2(rect.width(), h));
+            // Row click stores the item in a slot (history row loads
+            // the capture into the editor). Registered before the
+            // children so a delete button inside wins its own rect.
+            if let Some(slot) = sty_val(&w.style, &["item_slot"])
+                .and_then(|x| x.as_str()) {
+                let resp = ui.interact(item_rect,
+                    ui.id().with(("repeat-item", ext.id.as_str(), &w.id, index)),
+                    egui::Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    self.slots.insert(
+                        format!("{}/{}", ext.id, slot), item.clone());
+                }
+            }
             self.item_stack.push(ItemCtx { id: item_id, value: item.clone() });
             if std::env::var("CF_DEBUG_RECTS").is_ok() && index < 6 {
                 eprintln!("repeat {} rect={:?} item={} intrinsic={} allocated={}",
@@ -6673,29 +9738,106 @@ impl App {
         let custom_text = matches!(kind, "heading" | "title" | "paragraph" |
                                          "subtitle" | "muted" | "caption");
         let no_sublabel = custom_text || matches!(kind, "button" | "image" |
+                                             "textarea" |
                                              "checkbox" | "toggle" | "switch" |
                                              "icon" | "icon_button" | "iconbutton" |
                                              "count" | "choice" | "audio_time" |
-                                             "media_list" | "image_grid" | "dot");
+                                             "media_list" | "image_grid" | "dot" |
+                                             "badge");
         let mut body = content;
         if !no_sublabel && !w.label.is_empty() {
             let lf = mono(8.5);
             let label = fit_spaced(p, &w.label.to_uppercase(), &lf, 1.5, body.width());
+            // Web .widget-sub-label is always --text-secondary; a
+            // chart's style color is the line color, not the label.
+            let label_color = if kind == "chart" {
+                TEXT_SECONDARY
+            } else {
+                st.color.unwrap_or(TEXT_SECONDARY)
+            };
             draw_spaced(p, egui::pos2(body.min.x, body.min.y), &label,
-                        lf, st.color.unwrap_or(TEXT_SECONDARY), 1.5);
+                        lf, label_color, 1.5);
             body.min.y += 14.0;
             if body.height() <= 1.0 { return; }
         }
         match kind {
             "button" => {
                 let busy = self.is_pending(&ext.id, &w.action);
+                let slot_label = if w.from_slot.is_empty()
+                    || !w.slot_payload.is_empty()
+                    || !w.local_action.is_empty() { String::new() } else {
+                    self.slots.get(&format!("{}/{}", ext.id, w.from_slot))
+                        .and_then(|v| {
+                            let target = if w.value_path.is_empty() { v.clone() }
+                                else { resolve_path(v, &w.value_path).cloned()
+                                       .unwrap_or(serde_json::Value::Null) };
+                            let txt = scalar_text(&target);
+                            if txt.is_empty() { None } else { Some(txt) }
+                        }).unwrap_or_default()
+                };
+                // Live label from a watched action (table header
+                // totals: `<strong id=cpu-total>` inside the th).
+                let watch_label = if w.watch_action.is_empty() {
+                    String::new()
+                } else {
+                    self.ensure_value(ext, &w.watch_action,
+                                      w.poll_interval_ms);
+                    self.value_of(&ext.id, &w.watch_action)
+                        .and_then(|sv| {
+                            let base = if w.value_path.starts_with("$response") {
+                                sv.response.clone()
+                            } else { sv.value.clone() };
+                            base.and_then(|v| leaf_value_text(w, &v))
+                        }).unwrap_or_default()
+                };
+                // Sort header arrow follows the state once clicked
+                // (converter bakes the web's initial ▾/▴ in the label).
+                let sort_arrow_label = |text: String| -> String {
+                    if w.state_key.is_empty() || w.state_cycle.len() != 2 {
+                        return text;
+                    }
+                    let cur = self.inputs.get(&format!(
+                        "{}/state/{}", ext.id, w.state_key))
+                        .cloned().unwrap_or_default();
+                    if cur.is_empty() || cur == "0" { return text; }
+                    let base = text.trim_end_matches(['\u{25be}', '\u{25b4}'])
+                        .trim_end().to_string();
+                    if cur == w.state_cycle[0] {
+                        format!("{base} \u{25b4}")
+                    } else if cur == w.state_cycle[1] {
+                        format!("{base} \u{25be}")
+                    } else { base }
+                };
                 let label = if busy { "…".to_string() }
-                    else if w.label.is_empty() { w.action.clone() } else { w.label.clone() };
+                    else if !watch_label.is_empty() {
+                        sort_arrow_label(watch_label)
+                    }
+                    else if !slot_label.is_empty() {
+                        format!("{slot_label} {}", w.label).trim().to_string()
+                    }
+                    else if w.label.is_empty() { w.action.clone() }
+                    else {
+                        // Repeat-row button labels carry item
+                        // templates (`{pinned?Unpin:Pin}`); painting
+                        // the raw template truncated it to `{pinne…`.
+                        let raw = match self.item_stack.last() {
+                            Some(ctx) if w.label.contains('{') =>
+                                apply_item_template(&w.label, &ctx.value),
+                            _ => w.label.clone(),
+                        };
+                        sort_arrow_label(raw)
+                    };
                 let resp = ui.interact(
                     body, ui.id().with(("lay-btn", ext.id.as_str(), &w.id,
                                          body.min.x as i32, body.min.y as i32)),
                     egui::Sense::click());
-                if resp.hovered() {
+                // Web :disabled: only the declared :disabled opacity
+                // dims (none declared = full opacity); no hover lift,
+                // no fire while disabled.
+                let disabled = self.widget_disabled(ext, w);
+                let opacity = button_opacity(&st, disabled);
+                let hovered = resp.hovered() && !disabled;
+                if hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if std::env::var("CF_DEBUG_TEXT").is_ok() {
@@ -6703,22 +9845,71 @@ impl App {
                               w.id, resp.hovered(), resp.clicked(),
                               resp.is_pointer_button_down_on());
                 }
-                let fg = st.color.unwrap_or(ACCENT_CYAN);
-                let bg = st.bg.unwrap_or_else(|| alpha(ACCENT_CYAN, 15));
-                let border = st.border.unwrap_or_else(|| alpha(ACCENT_CYAN, 38));
+                let held = self.hold_button(&ext.id, w, &resp, &label);
+                let fg = dim(st.color.unwrap_or(ACCENT_CYAN), opacity);
+                let bg = dim(st.bg.unwrap_or_else(|| alpha(ACCENT_CYAN, 15)),
+                             opacity);
+                let border = dim(st.border
+                    .unwrap_or_else(|| alpha(ACCENT_CYAN, 38)), opacity);
                 let radius = st.radius.unwrap_or(2.0);
-                p.rect_filled(body, radius, if resp.hovered() {
-                    alpha(fg, 38)
-                } else { bg });
-                p.rect_stroke(body, radius,
-                    egui::Stroke::new(st.border_w.unwrap_or(1.0),
-                        if resp.hovered() { fg } else { border }),
-                    egui::StrokeKind::Inside);
+                let no_box = st.border_w == Some(0.0) && bg.a() == 0;
+                if !no_box {
+                    p.rect_filled(body, radius, if held {
+                        alpha(fg, 64)
+                    } else if hovered {
+                        alpha(fg, 38)
+                    } else { bg });
+                }
+                if st.border_w != Some(0.0) {
+                    if st.border_dashed {
+                        paint_dashed_rect(p, body, st.border_w.unwrap_or(1.0),
+                            radius, if hovered { fg } else { border });
+                    } else {
+                        p.rect_stroke(body, radius,
+                            egui::Stroke::new(st.border_w.unwrap_or(1.0),
+                                if hovered { fg } else { border }),
+                            egui::StrokeKind::Inside);
+                    }
+                }
                 let fs = st.font_size.unwrap_or(11.0);
-                let font = if st.mono.unwrap_or(true) { mono(fs) } else { sans(fs) };
-                let txt = fit_text(p, &label, &font, (body.width() - 8.0).max(0.0));
-                p.text(body.center(), egui::Align2::CENTER_CENTER, &txt, font, fg);
-                if resp.clicked() {
+                let font = button_font(&st, fs);
+                // Inline painted runs (kbd chips) replace the flat
+                // label only while it is the static label, not a
+                // busy/watch/slot replacement.
+                if !w.label_segments.is_empty() && label == w.label {
+                    let base_mono = st.mono.unwrap_or(true);
+                    let total = label_segments_width(
+                        p, &w.label_segments, fs, base_mono);
+                    let start_x = match st.text_align {
+                        Some(Align::Start) => body.min.x + st.pad_l.max(7.0),
+                        Some(Align::End) =>
+                            body.max.x - st.pad_r.max(7.0) - total,
+                        _ => body.center().x - total / 2.0,
+                    };
+                    paint_label_segments(p, start_x, body.center().y,
+                        &w.label_segments, fs, base_mono, fg, opacity);
+                } else {
+                // A one-glyph button (↑, ↻) never ellipsizes to dots.
+                let txt = if label.chars().count() <= 2 { label.clone() }
+                    else { fit_text(p, &label, &font, (body.width() - 8.0).max(0.0)) };
+                // CSS text-align: a pick button reads left, not centred.
+                match st.text_align {
+                    Some(Align::Start) => self.draw_rich_text(
+                        ui, p, egui::pos2(body.min.x + st.pad_l.max(7.0),
+                                          body.center().y),
+                        egui::Align2::LEFT_CENTER, &txt, font, fg),
+                    Some(Align::End) => self.draw_rich_text(
+                        ui, p, egui::pos2(body.max.x - st.pad_r.max(7.0),
+                                          body.center().y),
+                        egui::Align2::RIGHT_CENTER, &txt, font, fg),
+                    _ => self.draw_rich_text(
+                        ui, p, body.center(), egui::Align2::CENTER_CENTER,
+                        &txt, font, fg),
+                }
+                }
+                // A hold button's phases replace the click action.
+                if resp.clicked() && !disabled
+                    && w.press_action.is_empty() && w.release_action.is_empty() {
                     self.trigger_widget_action(&ext.id, w, &label, None);
                 }
                 // Debounced autosave: run the action when a mapped input
@@ -6762,25 +9953,32 @@ impl App {
                 return;
             }
             "icon_button" | "iconbutton" => {
+                let disabled = self.widget_disabled(ext, w);
                 let resp = ui.interact(
                     body, ui.id().with(("lay-iconbtn", ext.id.as_str(), &w.id,
                                          body.min.x as i32, body.min.y as i32)),
                     egui::Sense::click());
-                if resp.hovered() {
+                if resp.hovered() && !disabled {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let fg = st.color.unwrap_or(if resp.hovered() { ACCENT_CYAN } else { TEXT_SECONDARY });
-                let bg = st.bg.unwrap_or(if resp.hovered() {
+                let hovered = resp.hovered() && !disabled;
+                // Live disabled (slot/data gate) dims only by the
+                // declared :disabled opacity; enabled paints base.
+                let opacity = button_opacity(&st, disabled);
+                let fg = dim(st.color.unwrap_or(
+                    if hovered { ACCENT_CYAN } else { TEXT_SECONDARY }),
+                    opacity);
+                let bg = dim(st.bg.unwrap_or(if hovered {
                     alpha(ACCENT_CYAN, 30)
-                } else { egui::Color32::TRANSPARENT });
-                let border = st.border.unwrap_or(if resp.hovered() {
+                } else { egui::Color32::TRANSPARENT }), opacity);
+                let border = dim(st.border.unwrap_or(if hovered {
                     ACCENT_CYAN
-                } else { alpha(ACCENT_CYAN, 38) });
+                } else { alpha(ACCENT_CYAN, 38) }), opacity);
                 let radius = st.radius.unwrap_or(4.0);
-                if bg.a() > 0 || resp.hovered() {
+                if bg.a() > 0 || hovered {
                     p.rect_filled(body, radius, bg);
                 }
-                if st.border.is_some() || resp.hovered() || st.border_w.is_some() {
+                if st.border.is_some() || hovered || st.border_w.is_some() {
                     p.rect_stroke(body, radius,
                         egui::Stroke::new(st.border_w.unwrap_or(1.0), border),
                         egui::StrokeKind::Inside);
@@ -6803,16 +10001,22 @@ impl App {
                 };
                 let icon = feather::normalize(&icon_name)
                     .unwrap_or_else(|| "settings".to_string());
-                let sz = st.font_size.unwrap_or(15.0)
-                    .min((body.width().min(body.height()) * 0.75).max(8.0));
+                // Explicit icon_size is the feather width attribute
+                // (16 in the web markup); only fall back to a scaled
+                // font-size when the manifest declares neither.
+                let sz = st.icon_size.unwrap_or_else(||
+                        st.font_size.unwrap_or(15.0) * 0.85);
                 if self.is_pending(&ext.id, &w.action) {
                     p.text(body.center(), egui::Align2::CENTER_CENTER, "…",
                            sans(sz.max(11.0)), fg);
                 } else {
-                    feather::draw(p, &icon, body.center(), sz, fg);
+                    let g = icon_glyph_fit(body, &st, sz);
+                    feather::draw_wh(p, &icon, body.center(), g, g, fg);
                 }
-                if resp.clicked() {
-                    let label = if w.label.is_empty() { w.action.clone() } else { w.label.clone() };
+                let label = if w.label.is_empty() { w.action.clone() } else { w.label.clone() };
+                self.hold_button(&ext.id, w, &resp, &label);
+                if resp.clicked() && !disabled
+                    && w.press_action.is_empty() && w.release_action.is_empty() {
                     self.trigger_widget_action(&ext.id, w, &label, None);
                 }
                 return;
@@ -6843,6 +10047,18 @@ impl App {
                     } else { opt_val(&opts[0].1) };
                     self.inputs.insert(key.clone(), init);
                 }
+                if !w.from_slot.is_empty() {
+                    if let Some(v) = self.slots.get(
+                            &format!("{}/{}", ext.id, w.from_slot)) {
+                        let target = if w.value_path.is_empty() { v.clone() }
+                            else { resolve_path(v, &w.value_path).cloned()
+                                   .unwrap_or(serde_json::Value::Null) };
+                        let txt = scalar_text(&target);
+                        if !txt.is_empty() {
+                            self.inputs.insert(key.clone(), txt);
+                        }
+                    }
+                }
                 let cur_val = self.inputs.get(&key).cloned().unwrap_or_default();
                 let mut idx = opts.iter().position(|(l, v)| {
                     opt_val(v) == cur_val || l == &cur_val
@@ -6864,14 +10080,16 @@ impl App {
                     egui::Stroke::new(st.border_w.unwrap_or(1.0), border),
                     egui::StrokeKind::Inside);
                 let fs = st.font_size.unwrap_or(11.0);
-                let font = if st.mono.unwrap_or(true) { mono(fs) } else { sans(fs) };
-                p.text(egui::pos2(body.min.x + 8.0, body.center().y),
+                let font = button_font(&st, fs);
+                // UA select text starts ~5.5px inside the padding
+                // edge (buscador pad 6 -> ink at 11, dictado pad 5
+                // -> 11); a fixed 8px inset started it 3px early.
+                p.text(egui::pos2(body.min.x + st.pad_l + 5.5, body.center().y),
                        egui::Align2::LEFT_CENTER,
-                       fit_text(p, &cur_label, &font, (body.width() - 26.0).max(10.0)),
+                       fit_text(p, &cur_label, &font,
+                                (body.width() - st.pad_l - 24.0).max(10.0)),
                        font, fg);
-                feather::draw(p, "chevron-down",
-                              egui::pos2(body.max.x - 11.0, body.center().y),
-                              11.0, TEXT_SECONDARY);
+                draw_select_arrow(p, body, fg);
                 if resp.clicked() {
                     idx = (idx + 1) % opts.len();
                     self.inputs.insert(key, opt_val(&opts[idx].1));
@@ -7117,17 +10335,22 @@ impl App {
                 return;
             }
             "terminal_live" => {
+                // Focused typing polls fast so PTY echo feels direct;
+                // idle terminals keep the converter's cadence.
+                let poll = if self.term_focused {
+                    Some(120)
+                } else { w.poll_interval_ms };
                 if !w.action.is_empty() && w.method == "POST" {
                     let body = if w.data.is_null() {
                         serde_json::json!({})
                     } else { w.data.clone() };
-                    self.ensure_value_post(ext, &w.action, body, w.poll_interval_ms);
+                    self.ensure_value_post(ext, &w.action, body, poll);
                 } else if !w.action.is_empty() {
-                    self.ensure_value(ext, &w.action, w.poll_interval_ms);
+                    self.ensure_value(ext, &w.action, poll);
                 }
                 let val = self.value_of(&ext.id, &w.action)
                     .and_then(|s| s.value.clone());
-                let out = val.as_ref().map(|v| {
+                if let Some(v) = val.as_ref() {
                     // PTY polls deliver incremental output: append each new
                     // (seq, gen) chunk to a local scrollback instead of
                     // replacing what is already on screen.
@@ -7159,41 +10382,167 @@ impl App {
                         screen.feed(chunk);
                         self.term_last.insert(key.clone(), (seq, gen, chunk.len()));
                     }
-                    self.vt.get(&key).map(|s| s.text()).unwrap_or_default()
-                }).unwrap_or_default();
+                }
+                let key = format!("{}/{}", ext.id, w.id);
+                let (lines, cursor, screen_cursor_initialized) =
+                    match self.vt.get(&key) {
+                        Some(screen) => (screen.paint_rows(),
+                            screen.cursor_visible
+                                .then_some((screen.cx, screen.cy)),
+                            screen.cursor_initialized),
+                        None => (Vec::new(), None, false),
+                    };
                 let fs = st.font_size.unwrap_or(11.0);
-                let font = mono(fs);
-                let row_h = fs * 1.45;
-                let input_h = if w.write_action.is_empty() { 0.0 } else { 30.0 };
-                let text_h = (body.height() - input_h).max(0.0);
-                let max_lines = ((text_h / row_h).floor() as usize).max(1);
-                let lines: Vec<&str> = out.lines()
-                    .filter(|l| !l.trim().is_empty()).collect();
-                let start = lines.len().saturating_sub(max_lines);
+                let font = terminal_font(fs);
+                let row_h = terminal_row_height(fs,
+                    sty_val(&w.style, &["line_height"])
+                        .and_then(parse_f32_value));
+                let fg = st.color.unwrap_or(ACCENT_GREEN);
+                // Direct typing like xterm: click focuses the grid and
+                // every keystroke goes to the write action at once, no
+                // bottom input line eating a row of the screen.
+                let mut focused = false;
+                if !w.write_action.is_empty() {
+                    let resp = ui.interact(body, ui.id().with(
+                        ("lay-term", ext.id.as_str(), &w.id)),
+                        egui::Sense::click());
+                    if resp.clicked() {
+                        resp.request_focus();
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                    }
+                    focused = resp.has_focus();
+                    if focused {
+                        self.term_focused = true;
+                        self.term_cursor_initialized.insert(key.clone());
+                        let mut batch = String::new();
+                        ui.input(|i| {
+                            for event in &i.events {
+                                match event {
+                                    egui::Event::Text(text) => {
+                                        batch.push_str(text);
+                                    }
+                                    egui::Event::Paste(text) => {
+                                        batch.push_str(text);
+                                    }
+                                    egui::Event::Key { key, pressed: true,
+                                                       modifiers, .. } => {
+                                        if let Some(bytes) =
+                                            terminal_key_bytes(*key, *modifiers) {
+                                            batch.push_str(&bytes);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                        if !batch.is_empty() {
+                            self.run_action(&ext.id, &w.write_action,
+                                Some(serde_json::json!({ "data": batch })),
+                                &w.write_action, false, None);
+                            // Echo comes back on the next poll: make it due.
+                            self.term_polled.remove(
+                                &format!("{}\0{}", ext.id, w.action));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                let max_lines = ((body.height() / row_h).floor() as usize).max(1);
+                // Keep the cursor row in view when the card is shorter
+                // than the VT grid.
+                let start = match cursor {
+                    Some((_, cy)) if cy >= max_lines => cy + 1 - max_lines,
+                    _ => lines.len().saturating_sub(max_lines)
+                        .min(cursor.map(|(_, cy)| cy).unwrap_or(usize::MAX)),
+                };
                 let clip = p.with_clip_rect(body);
-                for (i, line) in lines[start..].iter().enumerate() {
+                for (i, line) in lines.iter().skip(start).take(max_lines)
+                        .enumerate() {
                     clip.text(egui::pos2(body.min.x, body.min.y + i as f32 * row_h),
                               egui::Align2::LEFT_TOP,
                               fit_line_raw(&clip, line, &font, body.width()),
-                              font.clone(), st.color.unwrap_or(ACCENT_GREEN));
+                              font.clone(), fg);
                 }
-                if !w.write_action.is_empty() {
-                    let key = format!("{}/term/{}", ext.id, w.id);
-                    let mut text = self.inputs.get(&key).cloned().unwrap_or_default();
-                    let r = egui::Rect::from_min_size(
-                        egui::pos2(body.min.x, body.max.y - 24.0),
-                        egui::vec2(body.width(), 24.0));
-                    let resp = text_input(ui, r, &mut text, "Escribe y pulsa Enter…",
-                                          false, &format!("term-{}-{}", ext.id, w.id));
-                    self.inputs.insert(key.clone(), text.clone());
-                    let enter = resp.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter && !text.is_empty() {
-                        self.run_action(&ext.id, &w.write_action,
-                                        Some(serde_json::json!({ "data": format!("{text}\r") })),
-                                        &w.write_action, false, None);
-                        self.inputs.insert(key, String::new());
+                if let Some((cx, cy)) = cursor {
+                    if cy >= start && cy < start + max_lines {
+                        let char_w = text_width(&clip, "M", font.clone(), 0.0)
+                            .max(1.0);
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(body.min.x + cx as f32 * char_w,
+                                       body.min.y + (cy - start) as f32 * row_h),
+                            egui::vec2(char_w, row_h));
+                        let cursor_color = sty_val(&w.style, &["cursor_color"])
+                            .and_then(|x| x.as_str())
+                            .and_then(parse_css_color).unwrap_or(fg);
+                        let cursor_accent =
+                            sty_val(&w.style, &["cursor_accent"])
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color)
+                                .unwrap_or_else(|| st.bg.unwrap_or(BG_PRIMARY));
+                        let blink = sty_val(&w.style, &["cursor_blink"])
+                            .and_then(|x| x.as_bool()).unwrap_or(false);
+                        let phase_on =
+                            (ui.ctx().input(|i| i.time) * 2.0) % 2.0 < 1.0;
+                        let cursor_style =
+                            sty_val(&w.style, &["cursor_style"])
+                                .and_then(|x| x.as_str()).unwrap_or("block");
+                        let inactive_style =
+                            sty_val(&w.style, &["cursor_inactive_style"])
+                                .and_then(|x| x.as_str()).unwrap_or("outline");
+                        let initialized = screen_cursor_initialized
+                            || self.term_cursor_initialized.contains(&key);
+                        let paint = terminal_cursor_paint(focused, initialized,
+                            blink, phase_on, cursor_style, inactive_style);
+                        let cursor_width =
+                            sty_val(&w.style, &["cursor_width"])
+                                .and_then(parse_f32_value).unwrap_or(1.0)
+                                .clamp(1.0, char_w);
+                        match paint {
+                            Some("bar") => {
+                                let bar = egui::Rect::from_min_size(
+                                    rect.min,
+                                    egui::vec2(cursor_width, rect.height()));
+                                clip.rect_filled(bar, 0.0, cursor_color);
+                            }
+                            Some("underline") => {
+                                let line = egui::Rect::from_min_size(
+                                    egui::pos2(rect.min.x,
+                                               rect.max.y - cursor_width),
+                                    egui::vec2(rect.width(), cursor_width));
+                                clip.rect_filled(line, 0.0, cursor_color);
+                            }
+                            Some("outline") => {
+                                clip.rect_stroke(rect, 0.0,
+                                    egui::Stroke::new(1.0, cursor_color),
+                                    egui::StrokeKind::Inside);
+                            }
+                            Some(_) => {
+                                // Block cursor over the cell, glyph in
+                                // the theme's cursorAccent colour.
+                                clip.rect_filled(rect, 0.0, cursor_color);
+                                if let Some(ch) = lines.get(cy)
+                                    .and_then(|l| l.chars().nth(cx)) {
+                                    if ch != ' ' {
+                                        clip.text(rect.min,
+                                                  egui::Align2::LEFT_TOP,
+                                                  ch.to_string(), font.clone(),
+                                                  cursor_accent);
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        if blink && focused {
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_millis(500));
+                        }
                     }
+                }
+                if focused {
+                    p.rect_stroke(body, 0.0,
+                        egui::Stroke::new(1.0, alpha(fg, 120)),
+                        egui::StrokeKind::Inside);
                 }
                 return;
             }
@@ -7215,6 +10564,17 @@ impl App {
                             serde_json::Value::Null => false,
                             _ => true,
                         });
+                    }
+                }
+                // A converted status dot carries its CSS colour in
+                // bg (per state variant) and no action: paint that
+                // flat, full-size circle like the web, not a grey
+                // halo dot over a square bg box.
+                if w.action.is_empty() {
+                    if let Some(bg) = st.bg {
+                        let r = body.height().min(body.width()) / 2.0;
+                        p.circle_filled(body.center(), r, bg);
+                        return;
                     }
                 }
                 let color_on = st.color.unwrap_or(ACCENT_GREEN);
@@ -7914,7 +11274,23 @@ impl App {
                     else { self.value_of(&ext.id, &w.action)
                         .and_then(|s| s.value.clone()) };
                 let map = val.as_ref().and_then(|v| v.as_object());
-                let cols = st.columns.unwrap_or(6).clamp(1, 12);
+                // Photo-array payloads (gallery get_config
+                // {per_row, images, thumbs}) vs map payloads (MSD
+                // slots, icon packs): arrays win when present, or the
+                // config keys themselves became grey named cells.
+                let array_cells: Option<Vec<String>> = val.as_ref()
+                    .and_then(|v| {
+                        if w.data_key.is_empty() {
+                            image_grid_array(v)
+                        } else {
+                            resolve_path(v, &w.data_key)
+                                .and_then(image_grid_array)
+                                .or_else(|| image_grid_array(v))
+                        }
+                    });
+                let cols = val.as_ref().and_then(image_grid_columns)
+                    .unwrap_or_else(|| st.columns.unwrap_or(6))
+                    .clamp(1, 12);
                 let gap = st.gap.unwrap_or(5.0);
                 let max_key = map.map(|o| o.keys().filter_map(|k| {
                     if k.chars().all(|c| c.is_ascii_digit()) {
@@ -7927,31 +11303,63 @@ impl App {
                 let has_numeric = map.map(|o| o.keys().any(|k| {
                     k.chars().all(|c| c.is_ascii_digit())
                 })).unwrap_or(false);
-                let named: Vec<String> = if !has_numeric {
+                let named: Vec<String> = if array_cells.is_some() {
+                    Vec::new()
+                } else if !has_numeric {
                     let mut ks: Vec<String> = map.map(|o| o.keys().cloned()
                         .collect()).unwrap_or_default();
                     ks.sort();
                     ks
                 } else { Vec::new() };
-                let slot_count = sty_val(&w.style, &["slots"])
-                    .and_then(|x| x.as_u64()).map(|n| n as usize)
-                    .unwrap_or(if named.is_empty() { max_key } else { named.len() })
-                    .min(96);
+                let slots_style = sty_val(&w.style, &["slots"])
+                    .and_then(|x| x.as_u64()).map(|n| n as usize);
+                let slot_count = match &array_cells {
+                    // Real photos are never truncated by a stale slots
+                    // count; slots only pads an array grid with empties.
+                    Some(cells) => cells.len()
+                        .max(slots_style.unwrap_or(0)).min(240),
+                    None => slots_style
+                        .unwrap_or(if named.is_empty() { max_key }
+                                   else { named.len() })
+                        .min(96),
+                };
                 if slot_count == 0 { return; }
                 if std::env::var("CF_DEBUG_RECTS").is_ok() {
-                    let with_images = map.map(|o| o.values()
-                        .filter(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
-                        .count()).unwrap_or(0);
+                    let with_images = match &array_cells {
+                        Some(cells) => cells.iter()
+                            .filter(|c| is_image_url(c)).count(),
+                        None => map.map(|o| o.values()
+                            .filter(|v| v.as_str()
+                                .map(|s| !s.is_empty()).unwrap_or(false))
+                            .count()).unwrap_or(0),
+                    };
                     eprintln!("image_grid {} {} cells={} images={} action={}",
                               ext.id, w.id, slot_count, with_images, w.action);
                 }
                 let rows = (slot_count + cols - 1) / cols;
                 let cw = ((body.width() - gap * (cols as f32 - 1.0)) / cols as f32).max(4.0);
                 let ch_avail = ((body.height() - gap * (rows as f32 - 1.0)) / rows as f32).max(4.0);
-                let side = sty_val(&w.style, &["cell_size", "cellSize"])
-                    .and_then(parse_f32_value)
-                    .map(|value| value.max(6.0))
-                    .unwrap_or_else(|| cw.min(ch_avail).max(6.0));
+                // Photo cells keep their aspect (web aspect-ratio
+                // 4/3 + object-fit cover); icon/slot maps stay square.
+                let aspect = parse_aspect(&w.style)
+                    .unwrap_or(if array_cells.is_some() { 4.0 / 3.0 }
+                               else { 1.0 });
+                let (cell_w, cell_h) =
+                    match sty_val(&w.style, &["cell_size", "cellSize"])
+                        .and_then(parse_f32_value) {
+                        Some(v) => {
+                            let wdt = v.max(6.0);
+                            (wdt, (wdt / aspect).max(6.0))
+                        }
+                        None => {
+                            // Fit every row inside the body: shrink
+                            // keeping aspect instead of dropping the
+                            // last row (6 placeholders became 4 tiles).
+                            let h = (cw / aspect).min(ch_avail).max(4.0);
+                            ((h * aspect).min(cw).max(4.0), h)
+                        }
+                    };
+                let side = cell_w.min(cell_h);
                 let cell_bg = sty_val(&w.style, &["cell_bg", "cellBg"])
                     .and_then(|x| x.as_str()).and_then(parse_css_color_loose)
                     .unwrap_or(egui::Color32::from_rgb(0x1b, 0x24, 0x30));
@@ -7960,6 +11368,13 @@ impl App {
                 } else {
                     self.ensure_value(ext, &w.cell_color_action, w.poll_interval_ms);
                     self.value_of(&ext.id, &w.cell_color_action)
+                        .and_then(|s| s.value.clone())
+                };
+                let cell_labels: Option<serde_json::Value> = if w.cell_label_action.is_empty() {
+                    None
+                } else {
+                    self.ensure_value(ext, &w.cell_label_action, w.poll_interval_ms);
+                    self.value_of(&ext.id, &w.cell_label_action)
                         .and_then(|s| s.value.clone())
                 };
                 let cell_border = sty_val(&w.style, &["cell_border", "cellBorder"])
@@ -7975,9 +11390,9 @@ impl App {
                     let col = i % cols;
                     let row = i / cols;
                     let r = egui::Rect::from_min_size(
-                        egui::pos2(body.min.x + col as f32 * (side + gap),
-                                   body.min.y + row as f32 * (side + gap)),
-                        egui::vec2(side, side));
+                        egui::pos2(body.min.x + col as f32 * (cell_w + gap),
+                                   body.min.y + row as f32 * (cell_h + gap)),
+                        egui::vec2(cell_w, cell_h));
                     if r.max.y > body.max.y + 1.0 { break; }
                     let cell_name = if named.is_empty() { i.to_string() }
                                     else { named.get(i).cloned().unwrap_or_default() };
@@ -7986,11 +11401,18 @@ impl App {
                     } else {
                         serde_json::json!(cell_name.clone())
                     };
-                    let img_url = map.and_then(|o| o.get(&cell_name))
-                        .and_then(|v| v.as_str()).unwrap_or("");
+                    let img_url_owned: String = match &array_cells {
+                        Some(cells) => cells.get(i).cloned()
+                            .unwrap_or_default(),
+                        None => map.and_then(|o| o.get(&cell_name))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("").to_string(),
+                    };
+                    let img_url = img_url_owned.as_str();
                     // Optional per-cell click (`item_action` + `item_payload`
                     // templates over {index, key, image}).
-                    let cell_resp = if w.item_action.is_empty() && w.drag_action.is_empty() {
+                    let cell_resp = if w.item_action.is_empty() && w.drag_action.is_empty()
+                        && w.open_dialog.is_empty() && w.slot.is_empty() {
                         None
                     } else {
                         let sense = if w.drag_action.is_empty() {
@@ -8042,20 +11464,87 @@ impl App {
                     if let Some(tex) = tex {
                         let inner = r.shrink(cell_pad);
                         let cr = clip.with_clip_rect(inner);
-                        cr.image(tex.id(), inner,
+                        let cover = array_cells.is_some()
+                            || sty_val(&w.style, &["object_fit", "objectFit"])
+                                .and_then(|x| x.as_str()) == Some("cover");
+                        let uv = if cover {
+                            cover_uv(tex.size_vec2(), inner.size())
+                        } else {
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
-                                                     egui::pos2(1.0, 1.0)),
+                                                     egui::pos2(1.0, 1.0))
+                        };
+                        cr.image(tex.id(), inner, uv,
                             egui::Color32::WHITE);
+                        // The web key number overlays the thumbnail
+                        // (.keynum absolute top-left); painting it only
+                        // in the no-texture branch lost every number
+                        // once cells carried LCD images.
+                        if sty_val(&w.style, &["show_index"])
+                            .and_then(|x| x.as_bool()).unwrap_or(false) {
+                            let fs = (side * 0.22).clamp(7.0, 12.0);
+                            clip.text(
+                                egui::pos2(r.min.x + 5.0, r.min.y + 3.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("{}", i + 1),
+                                mono(fs * 0.8), alpha(TEXT_SECONDARY, 140));
+                        }
                     } else {
                         let fs = (side * 0.22).clamp(7.0, 12.0);
-                        let label = format!("{}", i + 1);
-                        clip.text(egui::pos2(r.center().x, r.max.y - 4.0),
-                                  egui::Align2::CENTER_BOTTOM, label,
-                                  mono(fs), alpha(TEXT_SECONDARY, 130));
+                        let label = cell_label(cell_labels.as_ref(), &w.cell_label_path,
+                                               &key_text, i);
+                        let show_index = sty_val(&w.style, &["show_index"])
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(array_cells.is_none());
+                        if label.is_empty() {
+                            if show_index {
+                                clip.text(egui::pos2(r.min.x + 5.0, r.min.y + 3.0),
+                                          egui::Align2::LEFT_TOP, format!("{}", i + 1),
+                                          mono(fs * 0.8), alpha(TEXT_SECONDARY, 130));
+                            }
+                        } else {
+                            // Converter font_size is the CSS size; the
+                            // web glyphs measure ~1.25x that in the card
+                            // grid (Vol+ was visibly smaller natively).
+                            let label_fs = st.font_size
+                                .map(|f| (f * 1.25).min(side * 0.24))
+                                .unwrap_or_else(|| (side * 0.18).clamp(9.0, 14.0));
+                            clip.text(r.center(), egui::Align2::CENTER_CENTER, label,
+                                      sans(label_fs),
+                                      egui::Color32::from_rgb(220, 232, 245));
+                            if show_index {
+                                clip.text(egui::pos2(r.min.x + 5.0, r.min.y + 3.0),
+                                          egui::Align2::LEFT_TOP, format!("{}", i + 1),
+                                          mono(fs * 0.8), alpha(TEXT_SECONDARY, 150));
+                            }
+                            if let Some(strip) = sty_val(&w.style, &["mapped_strip"])
+                                .and_then(|x| x.as_str()).and_then(parse_css_color_loose) {
+                                let sr = egui::Rect::from_min_max(
+                                    egui::pos2(r.min.x + 2.0, r.max.y - 3.0),
+                                    egui::pos2(r.max.x - 2.0, r.max.y - 1.0));
+                                clip.rect_filled(sr, 1.0, strip);
+                            }
+                        }
                     }
+                    let hl = sty_val(&w.style, &["highlight_last_column"])
+                        .and_then(|x| x.as_str()).and_then(parse_css_color_loose);
+                    let border_col = if hl.is_some() && col == cols - 1 {
+                        hl.unwrap()
+                    } else { cell_border };
                     clip.rect_stroke(r, radius,
-                        egui::Stroke::new(1.0_f32, cell_border),
+                        egui::Stroke::new(1.0_f32, border_col),
                         egui::StrokeKind::Inside);
+                    // Selected cell (slot index): thick cyan frame, like
+                    // the web editor's .sel key.
+                    let selected = if w.slot.is_empty() { None } else {
+                        self.slots.get(&format!("{}/{}", ext.id, w.slot))
+                            .and_then(|v| v.get("index"))
+                            .and_then(|v| v.as_u64())
+                    };
+                    if selected == Some(i as u64) {
+                        clip.rect_stroke(r.shrink(1.0), radius,
+                            egui::Stroke::new(2.0_f32, ACCENT_CYAN),
+                            egui::StrokeKind::Inside);
+                    }
                     if let Some(resp) = cell_resp {
                         if resp.hovered() {
                             clip.rect_stroke(r, radius,
@@ -8063,8 +11552,42 @@ impl App {
                                 egui::StrokeKind::Inside);
                         }
                         if resp.clicked() {
+                            let cell_obj = {
+                                let root = cell_labels.as_ref()
+                                    .map(|v| v.get("value").unwrap_or(v));
+                                let active = root.and_then(|r| r.get("active"))
+                                    .map(scalar_text).unwrap_or_default();
+                                let tmpl = w.cell_label_path
+                                    .strip_suffix(".label")
+                                    .unwrap_or(&w.cell_label_path);
+                                let path = tmpl.replace("{key}", &key_text)
+                                    .replace("{index}", &i.to_string())
+                                    .replace("{active}", &active);
+                                root.and_then(|r| resolve_path(r, &path).cloned())
+                                    .unwrap_or(serde_json::Value::Null)
+                            };
+                            let first_action = cell_obj.get("actions")
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.first()).cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let action_keys = first_action.get("keys")
+                                .and_then(|k| k.as_array())
+                                .map(|a| a.iter().map(scalar_text)
+                                     .collect::<Vec<_>>().join("+"))
+                                .unwrap_or_default();
                             let ctxv = serde_json::json!({
-                                "index": i, "key": cell_key, "image": img_url });
+                                "index": i, "key": cell_key, "image": img_url,
+                                "label": cell_label(cell_labels.as_ref(),
+                                    &w.cell_label_path, &key_text, i),
+                                "action_type": first_action.get("type")
+                                    .map(scalar_text).unwrap_or_default(),
+                                "action_keys": if action_keys.is_empty() {
+                                    "Elegir teclas\u{2026}".to_string()
+                                } else { action_keys },
+                                "color": cell_obj.get("color")
+                                    .map(scalar_text).unwrap_or_default(),
+                                "has_icon": cell_obj.get("icon").is_some()
+                                    || cell_obj.get("builtin").is_some() });
                             let mut obj = serde_json::Map::new();
                             if let Some(m) = w.data.as_object() {
                                 for (k, v) in m { obj.insert(k.clone(), v.clone()); }
@@ -8096,8 +11619,26 @@ impl App {
                                 self.slots.insert(
                                     format!("{}/{}", ext.id, w.slot), ctxv.clone());
                             }
-                            self.run_action(&ext.id, &w.item_action, body,
-                                            &w.item_action, w.show_result, None);
+                            if !w.open_dialog.is_empty() {
+                                self.dialog_open = Some((ext.id.clone(),
+                                                         w.open_dialog.clone()));
+                                self.slots.insert(
+                                    format!("{}/selected_key", ext.id), ctxv.clone());
+                            }
+                            if !w.item_action.is_empty() {
+                                if w.confirm_text.is_empty() {
+                                    self.run_action(&ext.id, &w.item_action, body,
+                                                    &w.item_action, w.show_result, None);
+                                } else {
+                                    self.confirm_run = Some(ConfirmRun {
+                                        ext_id: ext.id.clone(),
+                                        action: w.item_action.clone(),
+                                        body: body.unwrap_or(serde_json::Value::Null),
+                                        label: w.item_action.clone(),
+                                        prompt: w.confirm_text.clone(),
+                                    });
+                                }
+                            }
                         }
                         if !w.drag_action.is_empty() {
                             if resp.drag_started() {
@@ -8258,6 +11799,20 @@ impl App {
                 return;
             }
             "image_editor" => {
+                // Seed the default tool even with no image loaded: the
+                // external tool buttons style themselves from this
+                // state (web `.on` on Lápiz at rest), and the empty
+                // return below used to skip the seed entirely.
+                {
+                    let tool_key =
+                        format!("{}/state/img_tool_{}", ext.id, w.id);
+                    if !self.inputs.contains_key(&tool_key) {
+                        if let Some(def) = sty_val(&w.style, &["default_tool"])
+                            .and_then(|x| x.as_str()) {
+                            self.inputs.insert(tool_key, def.to_string());
+                        }
+                    }
+                }
                 // Source URL: style `src`, or a field of a shared slot.
                 let mut src = sty_val(&w.style, &["src", "url"])
                     .and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -8279,8 +11834,8 @@ impl App {
                     }
                 }
                 if src.is_empty() {
-                    p.text(body.min, egui::Align2::LEFT_TOP, "(sin imagen)",
-                           mono(10.0), TEXT_SECONDARY);
+                    // Empty editor is transparent: the web canvas box
+                    // shows its empty-state copy over it.
                     return;
                 }
                 if !src.starts_with("data:")
@@ -8352,9 +11907,14 @@ impl App {
                     let s = &self.img_edit_cache[&src];
                     (s.tex.id(), s.w as f32, s.h as f32)
                 };
-                let show_export = !w.export_action.is_empty();
+                // External tools: the web card carries its own tool
+                // buttons / colour / save beside the canvas, so the
+                // editor paints only the image and strokes.
+                let external = sty_val(&w.style, &["external_tools"])
+                    .and_then(|x| x.as_bool()).unwrap_or(false);
+                let show_export = !w.export_action.is_empty() && !external;
                 let exp_h = if show_export { 22.0 } else { 0.0 };
-                let tool_h = 22.0;
+                let tool_h = if external { 0.0 } else { 22.0 };
                 let img_rect = egui::Rect::from_min_max(
                     egui::pos2(body.min.x, body.min.y + tool_h + 2.0),
                     egui::pos2(body.max.x, body.max.y - exp_h - 2.0));
@@ -8371,8 +11931,43 @@ impl App {
                 let pen_color = sty_val(&w.style, &["pen_color", "penColor"])
                     .and_then(|x| x.as_str()).and_then(parse_css_color)
                     .unwrap_or(ACCENT_RED);
+                {
+                    let e = self.img_edit.entry(edit_key.clone()).or_default();
+                    if e.src != src {
+                        // New source image: web loadImage clears undo.
+                        e.src = src.clone();
+                        e.strokes.clear();
+                        e.current = ImgStroke::default();
+                    }
+                    let tool_key =
+                        format!("{}/state/img_tool_{}", ext.id, w.id);
+                    if !self.inputs.contains_key(&tool_key) {
+                        if let Some(def) = sty_val(&w.style, &["default_tool"])
+                            .and_then(|x| x.as_str()) {
+                            self.inputs.insert(tool_key.clone(),
+                                               def.to_string());
+                        }
+                    }
+                    if let Some(tool) = self.inputs.get(&tool_key) {
+                        e.tool = match tool.as_str() {
+                            "rect" => ImgTool::Rect,
+                            "blur" => ImgTool::Blur,
+                            "crop" => ImgTool::Crop,
+                            _ => ImgTool::Pen,
+                        };
+                    }
+                    if let Some(input) = sty_val(&w.style, &["color_input"])
+                        .and_then(|x| x.as_str()) {
+                        if let Some(col) = self.inputs
+                            .get(&format!("{}/{}", ext.id, input))
+                            .and_then(|v| parse_css_color_loose(v)) {
+                            e.color = col;
+                        }
+                    }
+                }
                 let cur = self.img_edit.get(&edit_key).cloned().unwrap_or_default();
                 // Tool buttons: rect / pen / blur / crop / undo.
+                if !external {
                 let tools = [("?", ImgTool::Rect), ("?", ImgTool::Pen),
                              ("¦", ImgTool::Blur), ("?", ImgTool::Crop)];
                 let tool0 = egui::Rect::from_min_size(body.min, egui::vec2(26.0, 20.0));
@@ -8421,6 +12016,7 @@ impl App {
                        sans(11.0), TEXT_SECONDARY);
                 if undo.clicked() {
                     self.img_edit.entry(edit_key.clone()).or_default().strokes.pop();
+                }
                 }
                 // Drag on the image draws a stroke (image pixel coords).
                 let resp = ui.interact(view,
@@ -8609,6 +12205,26 @@ impl App {
             }
             "heading" | "title" | "paragraph" | "subtitle" | "muted" | "caption" => {
                 let mut text = w.label.clone();
+                // Selected-cell heading: style.slot_format over the
+                // selected_key slot index, alt format on one column.
+                if let Some(fmt) = sty_val(&w.style, &["slot_format"])
+                    .and_then(|x| x.as_str()) {
+                    let idx = self.slots
+                        .get(&format!("{}/selected_key", ext.id))
+                        .and_then(|v| v.get("index"))
+                        .and_then(|v| v.as_i64()).unwrap_or(0);
+                    let modulus = sty_val(&w.style, &["slot_format_mod"])
+                        .and_then(|x| x.as_i64()).unwrap_or(0);
+                    let eq = sty_val(&w.style, &["slot_format_eq"])
+                        .and_then(|x| x.as_i64()).unwrap_or(-1);
+                    let add = sty_val(&w.style, &["slot_format_add"])
+                        .and_then(|x| x.as_i64()).unwrap_or(0);
+                    let chosen = if modulus > 0 && idx % modulus == eq {
+                        sty_val(&w.style, &["slot_format_alt"])
+                            .and_then(|x| x.as_str()).unwrap_or(fmt)
+                    } else { fmt };
+                    text = chosen.replacen("{}", &(idx + add).to_string(), 1);
+                }
                 if let Some(ctx) = self.item_stack.last() {
                     if text.contains('{') {
                         text = apply_item_template(&text, &ctx.value);
@@ -8646,7 +12262,8 @@ impl App {
                         } else { sv.value.clone() };
                         if let Some(v) = &base {
                             if !w.value_path.is_empty() || !w.format.is_empty() {
-                                if let Some(s) = leaf_value_text(w, v) {
+                                if let Some(s) = leaf_value_text_ctx(
+                                    w, v, Some((&self.inputs, &ext.id))) {
                                     if !s.is_empty() { text = s; }
                                 }
                             } else {
@@ -8678,8 +12295,9 @@ impl App {
                 if st.bold {
                     font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
                 }
-                let col = self.color_when(&ext.id, w,
-                    st.color.unwrap_or(if heading { TEXT_PRIMARY } else { TEXT_SECONDARY }));
+                let col = dim(self.color_when(&ext.id, w,
+                    st.color.unwrap_or_else(|| text_default_color(kind))),
+                    st.opacity);
                 let row_h = ui.ctx().fonts(|fonts| fonts.row_height(&font));
                 if std::env::var("CF_DEBUG_SHOT").is_ok() {
                     eprintln!("text_metric {} {} row={} fs={}", ext.id, w.id, row_h, fs);
@@ -8691,11 +12309,20 @@ impl App {
                     .clamp(1, 200);
                 let mut yy = body.min.y;
                 let talign = st.text_align.or(st.align).unwrap_or(Align::Start);
-                let mut wrapped = wrap_text_px(p, &text, &font, body.width(), max_lines);
+                // CSS nowrap + ellipsis: one line, truncated with a
+                // single ellipsis, never wrapped onto a second line.
+                let mut wrapped = if st.ellipsis {
+                    vec![fit_text(p, &text, &font, body.width())]
+                } else {
+                    wrap_text_px(p, &text, &font, body.width(), max_lines)
+                };
                 // Clamp like the web: the last visible line ends with an ellipsis
-                // when the text does not fit.
-                let shown: usize = wrapped.iter().map(|line| line.chars().count()).sum();
-                if shown < text.chars().count() {
+                // when the text does not fit. Compare whitespace-normalised:
+                // wrapped lines drop the spaces between words, so a raw
+                // char count always looks truncated.
+                let shown = wrapped.join(" ");
+                let full = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !st.ellipsis && shown.chars().count() < full.chars().count() {
                     if let Some(last) = wrapped.last_mut() {
                         while last.chars().count() > 1
                             && p.layout_no_wrap(format!("{last}…"), font.clone(), col)
@@ -8711,16 +12338,16 @@ impl App {
                 }
                 for line in wrapped {
                     match talign {
-                        Align::Center => p.text(egui::pos2(body.center().x, yy),
-                                                egui::Align2::CENTER_TOP, &line,
-                                                font.clone(), col),
-                        Align::End => p.text(egui::pos2(body.max.x, yy),
-                                             egui::Align2::RIGHT_TOP, &line,
-                                             font.clone(), col),
-                        _ => p.text(egui::pos2(body.min.x, yy),
-                                    egui::Align2::LEFT_TOP, &line,
-                                    font.clone(), col),
-                    };
+                        Align::Center => self.draw_rich_text(
+                            ui, p, egui::pos2(body.center().x, yy),
+                            egui::Align2::CENTER_TOP, &line, font.clone(), col),
+                        Align::End => self.draw_rich_text(
+                            ui, p, egui::pos2(body.max.x, yy),
+                            egui::Align2::RIGHT_TOP, &line, font.clone(), col),
+                        _ => self.draw_rich_text(
+                            ui, p, egui::pos2(body.min.x, yy),
+                            egui::Align2::LEFT_TOP, &line, font.clone(), col),
+                    }
                     yy += step;
                 }
                 return;
@@ -8757,6 +12384,38 @@ impl App {
                 }
                 return;
             }
+            "textarea" => {
+                // Converted <textarea> in the layout tree: its CSS box
+                // (bg/border/radius/padding/sans font) and allocated
+                // rect, not the generic painter's tall mono slab.
+                let key = format!("{}/{}", ext.id, w.id);
+                if self.slot_field_text(ext, w).is_none()
+                    && !self.inputs.contains_key(&key) {
+                    if !w.watch_action.is_empty() {
+                        self.ensure_value(ext, &w.watch_action.clone(),
+                                          w.poll_interval_ms.or(Some(0)));
+                        if let Some(v) = self.value_of(&ext.id, &w.watch_action)
+                            .and_then(|s| s.value.clone()) {
+                            if let Some(t) = leaf_value_text(w, &v) {
+                                self.inputs.insert(key.clone(), t);
+                            }
+                        }
+                    } else {
+                        self.inputs.insert(key.clone(),
+                                           w.default_value.clone());
+                    }
+                }
+                let mut text = self.inputs.get(&key).cloned()
+                    .unwrap_or_else(|| w.default_value.clone());
+                let resp = text_area_styled(
+                    ui, body, &mut text, &w.placeholder,
+                    &format!("lay-textarea-{}-{}", ext.id, w.id), Some(st));
+                if w.autofocus { self.autofocus(&key, &resp); }
+                if resp.changed() || self.inputs.contains_key(&key) {
+                    self.inputs.insert(key, text);
+                }
+                return;
+            }
             "field" | "text_entry" => {
                 let key = format!("{}/{}", ext.id, w.id);
                 if self.slot_field_text(ext, w).is_none()
@@ -8784,19 +12443,81 @@ impl App {
                             if let Some(t) = leaf_value_text(w, &v) {
                                 self.inputs.insert(key.clone(), t);
                             }
-                        } else if !w.default_value.is_empty() {
-                            self.inputs.insert(key.clone(), w.default_value.clone());
                         }
+                        // No value yet: leave the key unset so the next
+                        // frame retries once get_state lands; caching an
+                        // empty default painted blank forever.
                     } else {
                         self.inputs.insert(key.clone(), w.default_value.clone());
                     }
                 }
                 let mut text = self.inputs.get(&key).cloned()
                     .unwrap_or_else(|| w.default_value.clone());
-                let resp = text_input(
+                if w.input_type == "color" {
+                    // <input type=color>: a swatch showing the current
+                    // colour (web: green bar for the Play key), click
+                    // opens a picker; the hex feeds inputs like a field.
+                    if parse_css_color_loose(&text).is_none() {
+                        text = if parse_css_color_loose(&w.default_value).is_some() {
+                            w.default_value.clone()
+                        } else { "#000000".to_string() };
+                    }
+                    let col = parse_css_color_loose(&text)
+                        .unwrap_or(egui::Color32::BLACK);
+                    let resp = ui.interact(
+                        body, ui.id().with(("lay-color", ext.id.as_str(), &w.id)),
+                        egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    // Box from the converted CSS (bg/border/radius/
+                    // padding), not the theme: web `.ce-bar input`
+                    // is a bordered rounded box and the colour well
+                    // sits inside its padding.
+                    let radius = st.radius.unwrap_or(3.0);
+                    p.rect_filled(body, radius, st.bg.unwrap_or(BG_SECONDARY));
+                    p.rect_stroke(body, radius, egui::Stroke::new(
+                        st.border_w.unwrap_or(1.0),
+                        if resp.hovered() { ACCENT_CYAN }
+                        else { st.border.unwrap_or(BORDER_COLOR) }),
+                        egui::StrokeKind::Inside);
+                    let inset_x = if st.pad_l > 0.0 { st.pad_l + 2.0 } else { 6.0 };
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(body.min.x + inset_x, body.center().y - 2.0),
+                        egui::pos2(body.max.x - inset_x, body.center().y + 2.0));
+                    p.rect_filled(bar, 1.0, col);
+                    let open_key = format!("{key}\u{1}color-open");
+                    if resp.clicked() {
+                        let open = self.inputs.get(&open_key)
+                            .map(|v| v == "1").unwrap_or(false);
+                        self.inputs.insert(open_key.clone(),
+                                           if open { "0" } else { "1" }.into());
+                    }
+                    if self.inputs.get(&open_key).map(|v| v == "1").unwrap_or(false) {
+                        let mut picked = col;
+                        egui::Area::new(ui.id().with(("color-pop", ext.id.as_str(), &w.id)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(egui::pos2(body.min.x, body.max.y + 4.0))
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    if egui::color_picker::color_picker_color32(
+                                            ui, &mut picked,
+                                            egui::color_picker::Alpha::Opaque) {
+                                        text = format!("#{:02x}{:02x}{:02x}",
+                                                       picked.r(), picked.g(),
+                                                       picked.b());
+                                    }
+                                });
+                            });
+                    }
+                    self.inputs.insert(key.clone(), text);
+                    return;
+                }
+                let resp = text_input_styled(
                     ui, body, &mut text, &w.placeholder,
                     w.input_type == "password",
-                    &format!("lay-field-{}-{}", ext.id, w.id));
+                    &format!("lay-field-{}-{}", ext.id, w.id), Some(st));
+                if w.autofocus { self.autofocus(&key, &resp); }
                 if std::env::var("CF_DEBUG_TEXT").is_ok() {
                     eprintln!("field {} id={:?} mem={:?} focus={} clicked={} text={:?}",
                               w.id, resp.id,
@@ -9015,6 +12736,13 @@ impl App {
             "image" => {
                 let mut src = sty_val(&w.style, &["src", "url", "image"])
                     .and_then(|x| x.as_str()).unwrap_or("").to_string();
+                // Repeat-row src template (`/ext-data/<id>/capturas/
+                // {file}`) resolves against the current item.
+                if src.contains('{') {
+                    if let Some(ctx) = self.item_stack.last() {
+                        src = apply_item_template(&src, &ctx.value);
+                    }
+                }
                 if !w.from_slot.is_empty() {
                     // Image from a shared result slot (e.g. a capture item):
                     // `value_path` picks the field, `image_prefix` the URL.
@@ -9051,21 +12779,58 @@ impl App {
                 } else { None };
                 if let Some(tex) = tex_any {
                     let ts = tex.size_vec2();
-                    let scale = if ts.x > 0.0 && ts.y > 0.0 {
-                        (body.width() / ts.x).min(body.height() / ts.y)
-                    } else { 1.0 };
-                    let size = egui::vec2(ts.x * scale, ts.y * scale);
-                    let dst = egui::Rect::from_center_size(body.center(), size);
+                    let fit = sty_val(&w.style,
+                        &["object_fit", "objectFit"])
+                        .and_then(|x| x.as_str()).unwrap_or("");
                     let cr = p.with_clip_rect(body);
-                    cr.image(tex.id(), dst,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
-                                                 egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE);
+                    if fit.eq_ignore_ascii_case("cover") {
+                        // CSS object-fit:cover fills the box and
+                        // centre-crops (history thumb 56x34).
+                        cr.image(tex.id(), body, cover_uv(ts, body.size()),
+                                 egui::Color32::WHITE);
+                    } else {
+                        let scale = if ts.x > 0.0 && ts.y > 0.0 {
+                            (body.width() / ts.x).min(body.height() / ts.y)
+                        } else { 1.0 };
+                        let size = egui::vec2(ts.x * scale, ts.y * scale);
+                        let dst = egui::Rect::from_center_size(
+                            body.center(), size);
+                        cr.image(tex.id(), dst,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                                     egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE);
+                    }
                     return;
                 }
-                p.text(body.center(), egui::Align2::CENTER_CENTER,
-                       if src.is_empty() { "(no image)" } else { &src },
-                       mono(10.0), TEXT_SECONDARY);
+                // While loading / on error the web paints the empty
+                // img box, never the src URL as copy.
+                let radius = st.radius.unwrap_or(4.0);
+                p.rect_filled(body, radius,
+                              alpha(TEXT_PRIMARY, 10));
+                if src.is_empty() {
+                    p.text(body.center(), egui::Align2::CENTER_CENTER,
+                           "(no image)", mono(10.0), TEXT_SECONDARY);
+                }
+                return;
+            }
+            "badge" => {
+                // Layout badge: a pill with its label as written (the
+                // generic status badge would uppercase it as a sublabel
+                // and paint a loading payload under it).
+                let fs = st.font_size.unwrap_or(10.0);
+                let text = self.item_stack.last()
+                    .map(|ctx| apply_item_template(&w.label, &ctx.value))
+                    .unwrap_or_else(|| w.label.clone());
+                let pill = egui::Rect::from_min_size(body.min,
+                    egui::vec2(body.width().min(
+                        text_width(p, &text, sans(fs), 0.0) + 16.0),
+                        body.height().min(fs + 8.0)));
+                if let Some(bg) = st.bg {
+                    p.rect_filled(pill, st.radius.unwrap_or(8.0), bg);
+                }
+                p.text(pill.center(), egui::Align2::CENTER_CENTER,
+                       fit_text(p, &text, &sans(fs), pill.width() - 8.0),
+                       sans(fs), st.color.unwrap_or(TEXT_SECONDARY));
                 return;
             }
             _ => {}
@@ -10002,33 +13767,21 @@ impl App {
         let filter_key = if widget.filter_input.is_empty() { String::new() }
             else { format!("{}/{}", ext_id, widget.filter_input) };
         let filter_val = if filter_key.is_empty() { String::new() }
-            else { self.inputs.get(&filter_key).cloned().unwrap_or_default()
-                .trim().to_lowercase() };
-        if !filter_val.is_empty() {
-            arr.retain(|it| it.to_string().to_lowercase().contains(&filter_val));
-        }
-        // `sort_by` (fixed) or `sort_by_input` (field name from a state
-        // input, `-` prefix for descending): order rows by a field.
-        let sort_spec: Option<String> = sty_val(&widget.style, &["sort_by", "sortBy"])
-            .and_then(|x| x.as_str()).map(|s| s.to_string())
-            .or_else(|| sty_val(&widget.style, &["sort_by_input", "sortByInput"])
+            else { self.inputs.get(&filter_key).cloned().unwrap_or_default() };
+        arr = filter_data_rows(arr, &filter_val);
+        let filter_val = filter_val.trim().to_lowercase();
+        // `sort_by_input` (header state, `-` = descending) wins once
+        // clicked; `sort_by` is the web's initial sort until then.
+        let sort_spec: Option<String> =
+            sty_val(&widget.style, &["sort_by_input", "sortByInput"])
                 .and_then(|x| x.as_str())
                 .and_then(|inp| self.inputs
                     .get(&format!("{ext_id}/state/{inp}")).cloned())
-                .filter(|s| !s.is_empty()));
+                .filter(|s| !s.is_empty() && s != "0")
+                .or_else(|| sty_val(&widget.style, &["sort_by", "sortBy"])
+                    .and_then(|x| x.as_str()).map(|s| s.to_string()));
         if let Some(spec) = sort_spec {
-            let desc = spec.starts_with('-');
-            let field = spec.trim_start_matches('-').to_string();
-            arr.sort_by(|a, b| {
-                let ka = resolve_path(a, &field).map(scalar_text).unwrap_or_default();
-                let kb = resolve_path(b, &field).map(scalar_text).unwrap_or_default();
-                match (ka.parse::<f64>(), kb.parse::<f64>()) {
-                    (Ok(x), Ok(y)) => x.partial_cmp(&y)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                    _ => ka.cmp(&kb),
-                }
-            });
-            if desc { arr.reverse(); }
+            sort_data_rows(&mut arr, &spec);
         }
         if arr.is_empty() {
             if sty_val(&widget.style, &["hide_empty", "hideEmpty"])
@@ -10042,8 +13795,12 @@ impl App {
                         .and_then(|x| x.as_str()).unwrap_or("(no items yet)")
                 }
             } else { "(no data)" };
-            p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
-                   empty_text, mono(11.0), TEXT_SECONDARY);
+            if empty_text.is_empty() {
+                return y;
+            }
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(inner.min.x, y), inner.max);
+            self.paint_empty_text(ui, p, rect, empty_text, &widget.style);
             return y + 20.0;
         }
         let st = BoxStyle::parse(&widget.style);
@@ -10410,7 +14167,16 @@ impl App {
                     }
                 }
             }
-            let tfont = sans(title_size);
+            // Card title weight comes from the template text node
+            // (`tile_title_bold`); painting regular made every tile
+            // title lighter than the web card.
+            let title_bold = sty_val(&widget.style,
+                    &["tile_title_bold", "tileTitleBold"])
+                .and_then(|x| x.as_bool()).unwrap_or(false);
+            let tfont = if title_bold {
+                egui::FontId::new(title_size,
+                    egui::FontFamily::Name("bold".into()))
+            } else { sans(title_size) };
             let sfont = sans(sub_size);
             if row_mode {
                 // Row layout: small icon left, title + subtitle stacked.
@@ -10741,34 +14507,46 @@ impl App {
             + tile_gap * rows_show.saturating_sub(1) as f32
     }
 
+    /// POST a `query_inputs` action with the current sibling input
+    /// values: immediately when the body changes (typing/selecting,
+    /// like the web listeners), and at the widget's poll cadence
+    /// otherwise (indexing state still refreshes). Identical bodies
+    /// from sibling widgets (results repeat + count line) send once.
+    fn ensure_query(&mut self, ext: &Extension, widget: &WidgetDef) {
+        let mut body = serde_json::Map::new();
+        if let Some(o) = widget.data.as_object() {
+            for (k, v) in o { body.insert(k.clone(), v.clone()); }
+        }
+        for (k, wid) in &widget.query_inputs {
+            let v = self.inputs.get(&format!("{}/{wid}", ext.id))
+                .cloned().unwrap_or_default();
+            body.insert(k.clone(), serde_json::Value::String(v));
+        }
+        let bv = serde_json::Value::Object(body);
+        let sig = bv.to_string();
+        let qk = format!("{}/{}/{sig}", ext.id, widget.action);
+        if self.query_sent.get(&qk) != Some(&sig) {
+            self.query_sent.insert(qk, sig);
+            let label = if widget.label.is_empty() {
+                widget.action.clone()
+            } else { widget.label.clone() };
+            self.run_action(&ext.id, &widget.action, Some(bv), &label,
+                            false, Some(format!("value:{}", widget.action)));
+        } else if widget.poll_interval_ms.is_some() {
+            self.ensure_value_post(ext, &widget.action, bv,
+                                   widget.poll_interval_ms);
+        }
+    }
+
     fn paint_widget(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
                     inner: egui::Rect, y: f32, ext: &Extension,
                     widget: &WidgetDef) -> f32 {
         let ext_id = &ext.id;
-        // Query-driven data widgets (`query_inputs`): POST the action with
-        // the current sibling field values whenever any of them changes,
-        // instead of GET-polling the action directly.
+        // Query-driven data widgets (`query_inputs`): POST the action
+        // with the current sibling field values whenever any of them
+        // changes, instead of GET-polling the action directly.
         if !widget.query_inputs.is_empty() && !widget.action.is_empty() {
-            let mut body = serde_json::Map::new();
-            if let Some(o) = widget.data.as_object() {
-                for (k, v) in o { body.insert(k.clone(), v.clone()); }
-            }
-            for (k, wid) in &widget.query_inputs {
-                let key = format!("{ext_id}/{wid}");
-                let v = self.inputs.get(&key).cloned().unwrap_or_default();
-                body.insert(k.clone(), serde_json::Value::String(v));
-            }
-            let bv = serde_json::Value::Object(body);
-            let sig = bv.to_string();
-            let qk = format!("{ext_id}/{}", widget.id);
-            if self.query_sent.get(&qk) != Some(&sig) {
-                self.query_sent.insert(qk, sig);
-                let label = if widget.label.is_empty() {
-                    widget.action.clone()
-                } else { widget.label.clone() };
-                self.run_action(ext_id, &widget.action, Some(bv), &label,
-                                false, Some(format!("value:{}", widget.action)));
-            }
+            self.ensure_query(ext, widget);
         } else if !widget.from_slot.is_empty() {
             // Value comes from a shared result slot written by another button.
         } else {
@@ -10776,8 +14554,15 @@ impl App {
             // commands, not data; form reads its config once.
             match widget.kind.as_str() {
                 "button" | "dropdown" | "input" | "icon_button" | "iconbutton" |
-                "checkbox" | "toggle" | "switch" | "select" | "textarea" |
+                "checkbox" | "toggle" | "switch" | "textarea" |
                 "slider" | "range" | "field" | "text_entry" => {}
+                // A dynamic select's action is its option source, not
+                // a command: fetch it like other data widgets.
+                "select" if !widget.data_key.is_empty() => {
+                    self.ensure_value(ext, &widget.action,
+                                      widget.poll_interval_ms);
+                }
+                "select" => {}
                 "form" => {
                     if !widget.config_action.is_empty() {
                         self.ensure_value(ext, &widget.config_action, Some(0));
@@ -10812,14 +14597,20 @@ impl App {
                     "…".to_string()
                 } else if widget.label.is_empty() {
                     widget.action.clone()
+                } else if let Some(ctx) = self.item_stack.last() {
+                    apply_item_template(&widget.label, &ctx.value)
                 } else {
                     widget.label.clone()
                 };
                 let btn = egui::Rect::from_min_size(
                     egui::pos2(inner.min.x, y),
                     egui::vec2(inner.width(), 26.0));
-                if widget_button(ui, btn, &label,
-                                 &format!("gen-btn-{ext_id}-{}", widget.id)) {
+                let resp = widget_button_resp(
+                    ui, btn, &label,
+                    &format!("gen-btn-{ext_id}-{}", widget.id));
+                self.hold_button(ext_id, widget, &resp, &label);
+                if resp.clicked() && widget.press_action.is_empty()
+                    && widget.release_action.is_empty() {
                     // GET like menu/dropdown actions: actions.py passes a
                     // data dict only on POST, which no-arg methods reject.
                     self.run_action(ext_id, &widget.action, None,
@@ -10852,8 +14643,10 @@ impl App {
                 let icon = feather::normalize(&widget.icon)
                     .unwrap_or_else(|| "settings".to_string());
                 feather::draw(p, &icon, r.center(), size * 0.55, fg);
-                if resp.clicked() {
-                    let label = if widget.label.is_empty() { &widget.action } else { &widget.label };
+                let label = if widget.label.is_empty() { &widget.action } else { &widget.label };
+                self.hold_button(ext_id, widget, &resp, label);
+                if resp.clicked() && widget.press_action.is_empty()
+                    && widget.release_action.is_empty() {
                     self.run_action(ext_id, &widget.action, None, label, false, None);
                 }
                 y + size + 2.0
@@ -10863,9 +14656,33 @@ impl App {
                 let key = format!("{}/check/{}", ext_id, widget.id);
                 let default_on = sty_val(&widget.style, &["checked", "default", "value"])
                     .and_then(|x| x.as_bool()).unwrap_or(false);
+                // Seed from the init-refresh binding (`box.checked =
+                // cfg.duplicates`) until the user toggles it.
+                if !self.inputs.contains_key(&key)
+                    && !widget.watch_action.is_empty() {
+                    self.ensure_value(ext, &widget.watch_action.clone(),
+                                      widget.poll_interval_ms.or(Some(0)));
+                    if let Some(v) = self.value_of(ext_id, &widget.watch_action)
+                        .and_then(|sv| sv.value.clone()) {
+                        let target = if widget.value_path.is_empty() { v }
+                            else { resolve_path(&v, &widget.value_path).cloned()
+                                   .unwrap_or(serde_json::Value::Null) };
+                        let on = target.as_bool().unwrap_or_else(||
+                            scalar_text(&target).eq_ignore_ascii_case("true"));
+                        self.inputs.insert(key.clone(),
+                                           if on { "1".into() } else { "0".into() });
+                    }
+                }
                 let mut on = self.inputs.get(&key).map(|s| s == "1").unwrap_or(default_on);
+                // In a layout leaf `inner` is the leaf rect itself
+                // (~19px row): centring in a fixed 24px row dropped
+                // the box below the sibling label baseline.
+                let row_h = if (inner.min.y - y).abs() < 0.5
+                    && inner.height() < 24.0 {
+                    inner.height().max(13.0)
+                } else { 24.0 };
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x, y), egui::vec2(inner.width(), 24.0));
+                    egui::pos2(inner.min.x, y), egui::vec2(inner.width(), row_h));
                 let resp = ui.interact(
                     r, ui.id().with(("gen-chk", ext_id.as_str(), &widget.id)),
                     egui::Sense::click());
@@ -10873,9 +14690,22 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let fg = st.color.unwrap_or(ACCENT_CYAN);
-                let label = if widget.label.is_empty() { &widget.action } else { &widget.label };
-                let label_w = text_width(p, label, mono(11.0), 0.0);
-                let control_w = if matches!(widget.kind.as_str(), "toggle" | "switch") { 32.0 } else { 16.0 };
+                // Browser-default checkbox (no accent-color in the
+                // CSS): 13px blue box, white check, white unchecked
+                // box. The cyan 16px theme box with a dark unchecked
+                // state read as a wide pill next to its label.
+                let accent = sty_val(&widget.style, &["accent_color"])
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_css_color)
+                    .unwrap_or(egui::Color32::from_rgb(0x0b, 0x57, 0xd0));
+                // No label means the text lives in a sibling widget (the
+                // web <label> pattern); never paint the action name.
+                let label = &widget.label;
+                let label_font = if st.mono == Some(false) {
+                    sans(st.font_size.unwrap_or(12.0))
+                } else { mono(11.0) };
+                let label_w = text_width(p, label, label_font.clone(), 0.0);
+                let control_w = if matches!(widget.kind.as_str(), "toggle" | "switch") { 32.0 } else { 13.0 };
                 if matches!(widget.kind.as_str(), "toggle" | "switch") {
                     let tr = egui::Rect::from_min_size(
                         egui::pos2(inner.min.x, r.center().y - 9.0), egui::vec2(32.0, 18.0));
@@ -10887,19 +14717,23 @@ impl App {
                                     if on { fg } else { TEXT_SECONDARY });
                 } else {
                     let br = egui::Rect::from_min_size(
-                        egui::pos2(inner.min.x, r.center().y - 8.0), egui::vec2(16.0, 16.0));
-                    p.rect_filled(br, 3.0, if on { fg } else { BG_TERTIARY });
-                    p.rect_stroke(br, 3.0, egui::Stroke::new(1.0,
-                        if on { fg } else { BORDER_COLOR }), egui::StrokeKind::Inside);
+                        egui::pos2(inner.min.x, r.center().y - 6.5), egui::vec2(13.0, 13.0));
+                    p.rect_filled(br, 2.0,
+                        if on { accent } else { egui::Color32::WHITE });
+                    p.rect_stroke(br, 2.0, egui::Stroke::new(1.0,
+                        if on { accent }
+                        else { egui::Color32::from_rgb(0x76, 0x76, 0x76) }),
+                        egui::StrokeKind::Inside);
                     if on {
-                        feather::draw(p, "check", br.center(), 11.0,
-                                      egui::Color32::from_rgb(4, 14, 22));
+                        feather::draw(p, "check", br.center(), 9.0,
+                                      egui::Color32::WHITE);
                     }
                 }
-                let tx = inner.min.x + control_w + 8.0;
+                let tx = inner.min.x + control_w
+                    + if matches!(widget.kind.as_str(), "toggle" | "switch") { 8.0 } else { 4.0 };
                 p.text(egui::pos2(tx, r.center().y), egui::Align2::LEFT_CENTER,
-                       fit_text(p, label, &mono(11.0), (r.max.x - tx).max(10.0)),
-                       mono(11.0), st.color.unwrap_or(TEXT_PRIMARY));
+                       fit_text(p, label, &label_font, (r.max.x - tx).max(10.0)),
+                       label_font, st.color.unwrap_or(TEXT_PRIMARY));
                 let _ = label_w;
                 if resp.clicked() {
                     on = !on;
@@ -10908,7 +14742,7 @@ impl App {
                     let body = serde_json::json!({ field: on });
                     self.run_action(ext_id, &widget.action, Some(body), label, false, None);
                 }
-                y + 24.0
+                y + row_h
             }
             "textarea" => {
                 let key = format!("{}/{}", ext_id, widget.id);
@@ -10916,19 +14750,27 @@ impl App {
                 let mut text = self.inputs.get(&key).cloned().unwrap_or_default();
                 let has_btn = !widget.action.is_empty();
                 let btn_h = if has_btn { 28.0 } else { 0.0 };
+                let st = BoxStyle::parse(&widget.style);
                 let avail_h = (inner.max.y - y).max(30.0);
-                let edit_h = if has_btn {
+                // CSS height/min/max wins over filling the card: a
+                // 52px web textarea painted as a 160px black slab.
+                let css_h = st.height.map(|h| h.resolve(avail_h))
+                    .or_else(|| st.max_h.map(|h| h.resolve(avail_h)))
+                    .or_else(|| st.min_h.map(|h| h.resolve(avail_h)));
+                let edit_h = if let Some(h) = css_h {
+                    h.clamp(24.0, avail_h.max(24.0))
+                } else if has_btn {
                     (avail_h - btn_h - 4.0).clamp(30.0, 140.0)
                 } else {
                     avail_h.clamp(30.0, 160.0)
                 };
                 let er = egui::Rect::from_min_size(
                     egui::pos2(inner.min.x, y), egui::vec2(inner.width(), edit_h));
-                let resp = ui.put(er, egui::TextEdit::multiline(&mut text)
-                    .id_salt(format!("gen-textarea-{ext_id}-{}", widget.id))
-                    .hint_text(egui::RichText::new(&widget.placeholder)
-                               .font(mono(10.5)).color(alpha(TEXT_SECONDARY, 160)))
-                    .font(mono(10.5)).text_color(TEXT_PRIMARY).frame(true));
+                let resp = text_area_styled(
+                    ui, er, &mut text, &widget.placeholder,
+                    &format!("gen-textarea-{ext_id}-{}", widget.id),
+                    Some(&st));
+                if widget.autofocus { self.autofocus(&key, &resp); }
                 self.inputs.insert(key.clone(), text.clone());
                 let mut below = y + edit_h + 4.0;
                 if has_btn {
@@ -10949,44 +14791,90 @@ impl App {
                 below
             }
             "select" => {
-                let options = &widget.options;
+                let dynamic_options;
+                let options: &Vec<(String, serde_json::Value)> =
+                    if widget.options.is_empty() && !widget.data_key.is_empty() {
+                        dynamic_options = value.as_ref()
+                            .map(|v| dynamic_select_options(v, widget))
+                            .unwrap_or_default();
+                        &dynamic_options
+                    } else {
+                        &widget.options
+                    };
                 if options.is_empty() {
                     p.text(egui::pos2(inner.min.x, y), egui::Align2::LEFT_TOP,
                            "(no options)", mono(10.5), TEXT_SECONDARY);
                     return y + 22.0;
                 }
                 let key = format!("{}/select/{}", ext_id, widget.id);
+                // `<option selected>` arrives as widget default; the
+                // first option is only the fallback (15 vs web 25).
+                let default_idx = options.iter().position(|(label, val)| {
+                    !widget.default_value.is_empty()
+                        && (scalar_text(val) == widget.default_value
+                            || label == &widget.default_value)
+                }).unwrap_or(0);
                 let mut idx = self.inputs.get(&key).and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0) % options.len();
+                    .unwrap_or(default_idx) % options.len();
+                if !widget.from_slot.is_empty() {
+                    if let Some(v) = self.slots.get(
+                            &format!("{}/{}", ext_id, widget.from_slot)) {
+                        let target = if widget.value_path.is_empty() { v.clone() }
+                            else { resolve_path(v, &widget.value_path).cloned()
+                                   .unwrap_or(serde_json::Value::Null) };
+                        let txt = scalar_text(&target);
+                        if let Some(pos) = options.iter().position(|(l, val)| {
+                            scalar_text(val) == txt || l == &txt }) {
+                            idx = pos;
+                        }
+                    }
+                }
+                // Publish the current value like `choice` does: sibling
+                // bindings (`models.{dg-lang}.label`, button input maps)
+                // read inputs[ext/id], not the select index key.
+                self.inputs.insert(format!("{ext_id}/{}", widget.id),
+                                   scalar_text(&options[idx].1));
+                let st = BoxStyle::parse(&widget.style);
+                // UA select box height, shared with the estimator.
+                let sel_h = select_box_height(&st, inner.height());
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x, y), egui::vec2(inner.width(), 26.0));
+                    egui::pos2(inner.min.x, y), egui::vec2(inner.width(), sel_h));
                 let resp = ui.interact(
                     r, ui.id().with(("gen-select", ext_id.as_str(), &widget.id)),
                     egui::Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let st = BoxStyle::parse(&widget.style);
                 let fill = st.bg.unwrap_or(BG_TERTIARY);
-                let border = if resp.hovered() { ACCENT_CYAN } else { st.border.unwrap_or(BORDER_COLOR) };
+                let border = if resp.has_focus() {
+                    st.focus_border.unwrap_or(ACCENT_CYAN)
+                } else if resp.hovered() { ACCENT_CYAN }
+                else { st.border.unwrap_or(BORDER_COLOR) };
                 p.rect_filled(r, st.radius.unwrap_or(4.0), fill);
                 p.rect_stroke(r, st.radius.unwrap_or(4.0),
                               egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-                p.text(egui::pos2(r.min.x + 8.0, r.center().y),
+                let fs = st.font_size.unwrap_or(11.0);
+                let font = if st.mono.unwrap_or(true) { mono(fs) }
+                           else { sans(fs) };
+                p.text(egui::pos2(r.min.x + st.pad_l + 5.5, r.center().y),
                        egui::Align2::LEFT_CENTER,
-                       fit_text(p, &options[idx].0, &mono(11.0), r.width() - 28.0),
-                       mono(11.0), st.color.unwrap_or(TEXT_PRIMARY));
-                feather::draw(p, "chevron-down",
-                              egui::pos2(r.max.x - 12.0, r.center().y), 11.0, TEXT_SECONDARY);
+                       fit_text(p, &options[idx].0, &font,
+                                (r.width() - st.pad_l - 24.0).max(10.0)),
+                       font, st.color.unwrap_or(TEXT_PRIMARY));
+                draw_select_arrow(p, r, st.color.unwrap_or(TEXT_PRIMARY));
                 if resp.clicked() {
                     idx = (idx + 1) % options.len();
                     self.inputs.insert(key, idx.to_string());
-                    let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
-                    let body = serde_json::json!({ field: options[idx].1.clone() });
-                    self.run_action(ext_id, &widget.action, Some(body),
-                                    &options[idx].0, false, None);
+                    self.inputs.insert(format!("{ext_id}/{}", widget.id),
+                                       scalar_text(&options[idx].1));
+                    if widget.data_key.is_empty() && !widget.action.is_empty() {
+                        let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
+                        let body = serde_json::json!({ field: options[idx].1.clone() });
+                        self.run_action(ext_id, &widget.action, Some(body),
+                                        &options[idx].0, false, None);
+                    }
                 }
-                y + 26.0
+                y + sel_h
             }
             "slider" | "range" => {
                 let st = BoxStyle::parse(&widget.style);
@@ -10995,15 +14883,42 @@ impl App {
                 let step = sty_val(&widget.style, &["step"]).and_then(parse_f32_value).unwrap_or(1.0).max(0.0001);
                 let span = (max - min).max(0.0001);
                 let default_v = sty_val(&widget.style, &["value", "default"])
-                    .and_then(parse_f32_value).unwrap_or(min);
+                    .and_then(parse_f32_value)
+                    .or_else(|| widget.default_value.parse::<f32>().ok())
+                    .unwrap_or(min);
+                let show_value = sty_val(&widget.style, &["show_value", "showValue"])
+                    .and_then(|x| x.as_bool()).unwrap_or(true);
                 let key = format!("{}/slider/{}", ext_id, widget.id);
+                // Initial value from the watched config action (the web
+                // sets the range from get_config on open), until the
+                // user drags it.
+                let watched = if widget.watch_action.is_empty() { None } else {
+                    self.ensure_value(ext, &widget.watch_action,
+                                      widget.poll_interval_ms);
+                    self.value_of(ext_id, &widget.watch_action)
+                        .and_then(|s| s.value.clone())
+                        .and_then(|v| {
+                            let base = v.get("value").cloned().unwrap_or(v);
+                            if widget.value_path.is_empty() { Some(base) }
+                            else { resolve_path(&base, &widget.value_path).cloned() }
+                        })
+                        .and_then(|v| scalar_f32(&v))
+                };
                 let mut val = self.inputs.get(&key).and_then(|s| s.parse::<f32>().ok())
+                    .or(watched)
                     .unwrap_or(default_v).clamp(min, max);
+                // A skin slider lives in its wrap's height (seekwrap
+                // 16px): painting the default 26px row centred the
+                // thumb at y+13 and the wrap clip cut its bottom half.
+                let slider_h = if inner.height() >= 8.0
+                    && inner.height() < 26.0 { inner.height() } else { 26.0 };
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x, y), egui::vec2(inner.width(), 26.0));
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(inner.width(), slider_h));
                 let track = egui::Rect::from_min_size(
                     egui::pos2(r.min.x, r.center().y - 2.0),
-                    egui::vec2((r.width() - 44.0).max(20.0), 4.0));
+                    egui::vec2((r.width() - if show_value { 44.0 } else { 0.0 })
+                        .max(20.0), 4.0));
                 let resp = ui.interact(
                     egui::Rect::from_min_max(r.min, egui::pos2(track.max.x + 4.0, r.max.y)),
                     ui.id().with(("gen-slider", ext_id.as_str(), &widget.id)),
@@ -11023,23 +14938,66 @@ impl App {
                     }
                 }
                 let frac = ((val - min) / span).clamp(0.0, 1.0);
-                p.rect_filled(track, 2.0, BG_TERTIARY);
-                p.rect_stroke(track, 2.0, egui::Stroke::new(1.0, BORDER_COLOR),
-                              egui::StrokeKind::Inside);
-                p.rect_filled(egui::Rect::from_min_size(track.min,
-                    egui::vec2((track.width() * frac).max(0.0), track.height())),
-                    2.0, ACCENT_CYAN);
-                p.circle_filled(egui::pos2(track.min.x + track.width() * frac, track.center().y),
-                                6.0, ACCENT_CYAN);
-                let vtxt = if step.fract() == 0.0 { format!("{val:.0}") } else { format!("{val:.1}") };
-                p.text(egui::pos2(r.max.x, r.center().y), egui::Align2::RIGHT_CENTER,
-                       vtxt, mono(10.0), st.color.unwrap_or(TEXT_SECONDARY));
+                // Browser-default range (no accent-color in the CSS):
+                // blue filled track, pale unfilled track, blue thumb.
+                // The cyan theme fill read as a different control.
+                let range_blue = sty_val(&widget.style, &["accent_color"])
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_css_color)
+                    .or(st.color)
+                    .unwrap_or(egui::Color32::from_rgb(0x0b, 0x57, 0xd0));
+                let track_bg = sty_val(&widget.style, &["track_bg", "trackBg"])
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_css_color)
+                    .unwrap_or(egui::Color32::from_rgb(0xe8, 0xea, 0xed));
+                // Hand-drawn skin measures absorbed by the converter
+                // (rail height/border, thumb size/border): paint those,
+                // not the browser-default white-ringed thumb.
+                let track_h = sty_val(&widget.style, &["track_height"])
+                    .and_then(parse_f32_value).unwrap_or(4.0).clamp(1.0, 16.0);
+                let track_r = sty_val(&widget.style, &["track_radius"])
+                    .and_then(parse_f32_value).unwrap_or(track_h / 2.0);
+                let thumb_r = (sty_val(&widget.style, &["thumb_size"])
+                    .and_then(parse_f32_value).unwrap_or(12.0) / 2.0)
+                    .clamp(3.0, 12.0);
+                let rail = egui::Rect::from_min_size(
+                    egui::pos2(track.min.x, track.center().y - track_h / 2.0),
+                    egui::vec2(track.width(), track_h));
+                p.rect_filled(rail, track_r, track_bg);
+                if let Some(bc) = sty_val(&widget.style, &["track_border"])
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_css_color_loose) {
+                    p.rect_stroke(rail, track_r,
+                                  egui::Stroke::new(1.0, bc),
+                                  egui::StrokeKind::Inside);
+                }
+                // Fill runs to the thumb centre, like the web skin's
+                // calc(var(--p) * 100%) under a thumb travelling
+                // (100% - thumb) of the rail.
+                let thumb_x = rail.min.x + thumb_r
+                    + (rail.width() - 2.0 * thumb_r).max(0.0) * frac;
+                p.rect_filled(egui::Rect::from_min_size(rail.min,
+                    egui::vec2((thumb_x - rail.min.x).max(0.0), rail.height())),
+                    track_r, range_blue);
+                let thumb = egui::pos2(thumb_x, rail.center().y);
+                p.circle_filled(thumb, thumb_r, range_blue);
+                let thumb_border = sty_val(&widget.style, &["thumb_border"])
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_css_color_loose)
+                    .unwrap_or(egui::Color32::WHITE);
+                p.circle_stroke(thumb, thumb_r,
+                                egui::Stroke::new(1.0, thumb_border));
+                if show_value {
+                    let vtxt = if step.fract() == 0.0 { format!("{val:.0}") } else { format!("{val:.1}") };
+                    p.text(egui::pos2(r.max.x, r.center().y), egui::Align2::RIGHT_CENTER,
+                           vtxt, mono(10.0), st.color.unwrap_or(TEXT_SECONDARY));
+                }
                 if changed && (resp.drag_stopped() || resp.clicked()) {
                     let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
                     let body = serde_json::json!({ field: val });
                     self.run_action(ext_id, &widget.action, Some(body), "slider", false, None);
                 }
-                y + 26.0
+                y + slider_h
             }
             "input" => {
                 let key = format!("{ext_id}/{}", widget.id);
@@ -11055,6 +15013,7 @@ impl App {
                     ui, input_rect, &mut text, &widget.placeholder,
                     widget.input_type == "password",
                     &format!("gen-input-text-{ext_id}-{}", widget.id));
+                if widget.autofocus { self.autofocus(&key, &resp); }
                 self.inputs.insert(key.clone(), text.clone());
                 let btn = egui::Rect::from_min_size(
                     egui::pos2(inner.max.x - btn_w, y),
@@ -11247,15 +15206,59 @@ impl App {
                 }
                 let val = self.value_of(&ext.id, &widget.action)
                     .and_then(|s| s.value.clone());
-                let rows = val.as_ref()
+                let mut rows = val.as_ref()
                     .and_then(|v| data_array(v, &widget.data_key, &widget.style))
                     .unwrap_or_default();
+                // Search field above the table (`filter_input`): the
+                // web re-renders filtered on every keystroke.
+                let filter_query = if widget.filter_input.is_empty() {
+                    String::new()
+                } else {
+                    self.inputs.get(&format!("{}/{}", ext.id,
+                                             widget.filter_input))
+                        .cloned().unwrap_or_default()
+                };
+                rows = filter_data_rows(rows, &filter_query);
+                // Sortable static headers cycle a state input; honor it
+                // here like tiles does, or the header buttons are dead.
+                // Header state wins once clicked; `sort_by` is the
+                // web's initial sort (sorted desc) until then.
+                let sort_spec: Option<String> =
+                    sty_val(&widget.style, &["sort_by_input", "sortByInput"])
+                        .and_then(|x| x.as_str())
+                        .and_then(|inp| self.inputs
+                            .get(&format!("{}/state/{inp}", ext.id)).cloned())
+                        .filter(|s| !s.is_empty() && s != "0")
+                        .or_else(|| sty_val(&widget.style,
+                                            &["sort_by", "sortBy"])
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string()));
+                if let Some(spec) = &sort_spec {
+                    sort_data_rows(&mut rows, spec);
+                }
                 let spec = sty_val(&widget.style, &["table_columns", "tableColumns"])
                     .and_then(|x| x.as_array()).cloned().unwrap_or_default();
                 if spec.is_empty() {
                     p.text(inner.min, egui::Align2::LEFT_TOP, "(no columns)",
                            sans(10.0), TEXT_SECONDARY);
                     return inner.min.y;
+                }
+                // Group by name with counter + summed metrics (web
+                // groupProcesses); click a multi row to expand its
+                // children, kill on a group ends every member.
+                let row_group = table_group_spec(&widget.style, &spec, &rows);
+                let row_group_by = row_group.as_ref()
+                    .map(|(g, _)| g.clone()).unwrap_or_default();
+                if let Some((group_by, sum_fields)) = &row_group {
+                    let inputs = &self.inputs;
+                    let ext_id_g = ext.id.clone();
+                    let widget_id_g = widget.id.clone();
+                    rows = group_data_rows(
+                        rows, group_by, sum_fields,
+                        sort_spec.as_deref(),
+                        &|key| inputs.get(&format!(
+                            "{ext_id_g}/state/group_expanded:{widget_id_g}:{key}"))
+                            .map(|v| v == "1").unwrap_or(false));
                 }
                 let weights: Vec<f32> = spec.iter()
                     .map(|col| col.get("width").and_then(parse_f32_value).unwrap_or(1.0))
@@ -11280,25 +15283,33 @@ impl App {
                     .unwrap_or(egui::Color32::TRANSPARENT);
                 let cell_pad = sty_val(&widget.style, &["cell_padding", "cellPadding"])
                     .and_then(parse_f32_value).unwrap_or(3.0);
-                if header_bg.a() > 0 {
-                    p.rect_filled(egui::Rect::from_min_size(
-                        inner.min, egui::vec2(inner.width(), header_h)), 0.0, header_bg);
+                // header_height 0: a static header row already paints
+                // above this table; do not paint a second one.
+                let mut y = inner.min.y;
+                if header_h > 0.0 {
+                    if header_bg.a() > 0 {
+                        p.rect_filled(egui::Rect::from_min_size(
+                            inner.min, egui::vec2(inner.width(), header_h)),
+                            0.0, header_bg);
+                    }
+                    let hy = inner.min.y + ((header_h - row_h) * 0.5).max(0.0);
+                    let mut offset = inner.min.x;
+                    for (index, col) in spec.iter().enumerate() {
+                        let label = col.get("label").and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let cell_w = inner.width() * weights[index] / total;
+                        let text = fit_text(p, label, &mono(10.0),
+                                            (cell_w - 6.0).max(4.0));
+                        p.text(egui::pos2(offset, hy), egui::Align2::LEFT_TOP,
+                               text, mono(10.0), TEXT_SECONDARY);
+                        offset += cell_w;
+                    }
+                    y = inner.min.y + header_h;
+                    p.line_segment([egui::pos2(inner.min.x, y - 2.0),
+                                    egui::pos2(inner.max.x, y - 2.0)],
+                                   egui::Stroke::new(1.0,
+                                       alpha(BORDER_COLOR, 160)));
                 }
-                let mut y = inner.min.y + ((header_h - row_h) * 0.5).max(0.0);
-                let mut offset = inner.min.x;
-                for (index, col) in spec.iter().enumerate() {
-                    let label = col.get("label").and_then(|x| x.as_str()).unwrap_or("");
-                    let cell_w = inner.width() * weights[index] / total;
-                    let text = fit_text(p, label, &mono(10.0),
-                                        (cell_w - 6.0).max(4.0));
-                    p.text(egui::pos2(offset, y), egui::Align2::LEFT_TOP, text,
-                           mono(10.0), TEXT_SECONDARY);
-                    offset += cell_w;
-                }
-                y = inner.min.y + header_h;
-                p.line_segment([egui::pos2(inner.min.x, y - 2.0),
-                                egui::pos2(inner.max.x, y - 2.0)],
-                               egui::Stroke::new(1.0, alpha(BORDER_COLOR, 160)));
                 let group_field = sty_val(&widget.style, &["group_field", "groupField"])
                     .and_then(|x| x.as_str()).unwrap_or("");
                 let muted_field = sty_val(&widget.style, &["row_muted_field", "rowMutedField"])
@@ -11337,7 +15348,12 @@ impl App {
                     if row_index % 2 == 1 && alt_bg.a() > 0 {
                         p.rect_filled(row_rect, 0.0, alt_bg);
                     }
-                    let row_resp = if widget.item_action.is_empty() {
+                    let is_multi_group = item.get("_count")
+                        .and_then(|v| v.as_u64()).unwrap_or(1) > 1
+                        && item.get("_child").and_then(|v| v.as_bool())
+                            != Some(true);
+                    let row_resp = if widget.item_action.is_empty()
+                        && !is_multi_group {
                         None
                     } else {
                         let resp = ui.interact(
@@ -11350,6 +15366,7 @@ impl App {
                         Some(resp)
                     };
                     let mut x = inner.min.x;
+                    let mut cell_clicked = false;
                     for (index, col) in spec.iter().enumerate() {
                         let field = col.get("field").and_then(|x| x.as_str()).unwrap_or("");
                         let cell_w = inner.width() * weights[index] / total;
@@ -11361,7 +15378,11 @@ impl App {
                         let value = resolve_path(item, field).cloned()
                             .unwrap_or(serde_json::Value::Null);
                         let text = scalar_text(&value);
-                        let mut display = text.clone();
+                        // Column format from the web template
+                        // (`{:.1}%`, `{:bytes_rate}`, glyph literals).
+                        let col_format = col.get("format")
+                            .and_then(|v| v.as_str()).unwrap_or("");
+                        let mut display = format_table_cell(&value, col_format);
                         let mut text_color = st.color.unwrap_or(TEXT_PRIMARY);
                         if let Some(map) = col.get("value_map").and_then(|m| m.as_object()) {
                             let lookup = [text.clone(), text.to_lowercase()];
@@ -11375,10 +15396,153 @@ impl App {
                                 }
                             }
                         }
-                        let mut text_x = x;
+                        // Group counter / child index on the group
+                        // field's text column (web `name (3)`, `name #1`).
+                        if field == row_group_by && !row_group_by.is_empty()
+                            && col.get("icon_action").is_none() {
+                            let count = item.get("_count")
+                                .and_then(|v| v.as_u64()).unwrap_or(1);
+                            if item.get("_child")
+                                .and_then(|v| v.as_bool()) == Some(true) {
+                                let idx = item.get("_index")
+                                    .and_then(|v| v.as_u64()).unwrap_or(1);
+                                display = format!("{display} #{idx}");
+                            } else if count > 1 {
+                                // Only paint the expand arrow the web
+                                // template paints (converter flag); a
+                                // bare `name (4)` row has none.
+                                let glyph = sty_val(&widget.style,
+                                    &["group_expand_glyph"])
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                if glyph {
+                                    let expanded = self.inputs.get(&format!(
+                                        "{}/state/group_expanded:{}:{}",
+                                        ext.id, widget.id, text))
+                                        .map(|v| v == "1").unwrap_or(false);
+                                    display = format!("{} {display} ({count})",
+                                        if expanded { "\u{25be}" }
+                                        else { "\u{25b8}" });
+                                } else {
+                                    display = format!("{display} ({count})");
+                                }
+                            }
+                        }
+                        let pad_left = col.get("padding_left")
+                            .and_then(parse_f32_value).unwrap_or(0.0);
+                        let mut text_x = x + pad_left;
+                        if field == row_group_by
+                            && sty_val(&widget.style,
+                                       &["group_expand_glyph"])
+                                .and_then(|v| v.as_bool()).unwrap_or(true)
+                            && item.get("_child")
+                                .and_then(|v| v.as_bool()) == Some(true) {
+                            text_x += 12.0;
+                        }
                         let icon_field = col.get("icon_field")
                             .and_then(|v| v.as_str()).unwrap_or("");
-                        if !icon_field.is_empty() {
+                        let icon_action = col.get("icon_action")
+                            .and_then(|v| v.as_str()).unwrap_or("");
+                        if !icon_action.is_empty() {
+                            // Per-row icon fetched by action
+                            // (`get_process_icon({pid})` -> data URL),
+                            // cached per item like the web's lazy load.
+                            display.clear();
+                            // Group rows carry no pid: the icon comes
+                            // from the first member, cached by the
+                            // icon_key value (name) like the web.
+                            let icon_item = item.get("_members")
+                                .and_then(|m| m.as_array())
+                                .and_then(|m| m.first()).unwrap_or(item);
+                            let body = expand_data_templates(
+                                col.get("icon_payload")
+                                    .unwrap_or(&serde_json::Value::Null),
+                                Some(icon_item), None);
+                            let icon_key = col.get("icon_key")
+                                .and_then(|v| v.as_str()).unwrap_or("");
+                            let icon_name = if icon_key.is_empty() {
+                                text.clone()
+                            } else {
+                                resolve_path(item, icon_key)
+                                    .map(scalar_text).unwrap_or_default()
+                            };
+                            let cache_key = if icon_key.is_empty() {
+                                format!("{}\0{}\0{}", ext.id, icon_action, body)
+                            } else {
+                                format!("{}\0{}\0key:{icon_name}",
+                                        ext.id, icon_action)
+                            };
+                            if !self.item_images.contains_key(&cache_key) {
+                                self.item_images
+                                    .insert(cache_key.clone(), None);
+                                if self.connected {
+                                    let _ = self.act_tx.send(ActCmd::Run {
+                                        ext: ext.id.clone(),
+                                        action: icon_action.to_string(),
+                                        body: Some(body.clone()),
+                                        label: icon_action.to_string(),
+                                        show_result: false,
+                                        input_key: Some(format!(
+                                            "itemimg:{cache_key}")),
+                                    });
+                                }
+                            }
+                            let url = self.item_images.get(&cache_key)
+                                .cloned().flatten().unwrap_or_default();
+                            let mut tex = if url.starts_with("data:") {
+                                self.data_image(&url, ui.ctx())
+                            } else if url.starts_with('/') {
+                                self.host_image(&url)
+                            } else { None };
+                            if tex.is_none() {
+                                // Backend icon is Windows-only; on
+                                // Linux resolve the freedesktop icon
+                                // locally (procicon), cached per name.
+                                let pid = body.get("pid")
+                                    .and_then(|v| v.as_u64())
+                                    .or_else(|| icon_item.get("pid")
+                                        .and_then(|v| v.as_u64()));
+                                tex = self.local_process_icon(
+                                    ui.ctx(), pid, &icon_name);
+                            }
+                            let icon_rect = egui::Rect::from_min_size(
+                                egui::pos2(x + pad_left.max(2.0),
+                                           y + ((row_h - 16.0) * 0.5).max(0.0)),
+                                egui::vec2(16.0, 16.0));
+                            if let Some(tex) = tex {
+                                p.image(tex.id(), icon_rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                                             egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE);
+                            } else {
+                                if col.get("icon_fallback")
+                                    .and_then(|v| v.as_str())
+                                    == Some("process_emoji") {
+                                    // Same category emoji the web
+                                    // paints while no exe icon exists,
+                                    // in colour like the web.
+                                    self.draw_rich_text(
+                                        ui, p, icon_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        process_emoji(&icon_name),
+                                        sans(process_emoji_px(
+                                            col.get("font_size")
+                                                .and_then(parse_f32_value))
+                                            / 1.3),
+                                        egui::Color32::WHITE);
+                                } else {
+                                    // Never a blank cell: initial-letter
+                                    // tile in a stable per-name colour.
+                                    let (bg, initial) =
+                                        initial_tile(&icon_name);
+                                    p.rect_filled(icon_rect, 3.0, bg);
+                                    p.text(icon_rect.center(),
+                                           egui::Align2::CENTER_CENTER,
+                                           initial, sans(10.0),
+                                           egui::Color32::WHITE);
+                                }
+                            }
+                        } else if !icon_field.is_empty() {
                             let url = resolve_path(item, icon_field).map(scalar_text)
                                 .unwrap_or_default();
                             let tex = if url.starts_with("data:") {
@@ -11417,12 +15581,145 @@ impl App {
                         let muted = !muted_field.is_empty()
                             && resolve_path(item, muted_field).map(json_truthy)
                                 .map(|on| !on).unwrap_or(false);
-                        p.text(egui::pos2(text_x, y), egui::Align2::LEFT_TOP, fitted,
-                               cell_font, if muted { muted_color } else { cell_color });
+                        // Glyph action button skin (web kill `✕`:
+                        // red wash + border, 22px box): paint the
+                        // box the column carries, glyph centred.
+                        let cell_bg = col.get("bg").and_then(|v| v.as_str())
+                            .and_then(parse_css_color_loose);
+                        let cell_border = col.get("border")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_css_color_loose);
+                        if col.get("action").is_some()
+                            && (cell_bg.is_some() || cell_border.is_some()) {
+                            let box_size = (row_h - 2.0).min(22.0).max(12.0);
+                            let box_rect = egui::Rect::from_min_size(
+                                egui::pos2(x + ((cell_w - box_size) * 0.5)
+                                               .max(0.0),
+                                           y + ((row_h - box_size) * 0.5)
+                                               .max(0.0)),
+                                egui::vec2(box_size, box_size));
+                            let radius = col.get("radius")
+                                .and_then(parse_f32_value).unwrap_or(3.0);
+                            if let Some(bg) = cell_bg {
+                                p.rect_filled(box_rect, radius, bg);
+                            }
+                            if let Some(border) = cell_border {
+                                p.rect_stroke(box_rect, radius,
+                                    egui::Stroke::new(1.0, border),
+                                    egui::StrokeKind::Inside);
+                            }
+                            p.text(box_rect.center(),
+                                   egui::Align2::CENTER_CENTER, fitted,
+                                   cell_font,
+                                   if muted { muted_color } else { cell_color });
+                        } else {
+                            // Web td vertical-align: middle.
+                            let text_y = y + ((row_h
+                                - cell_font.size * 1.3) * 0.5).max(0.0);
+                            p.text(egui::pos2(text_x, text_y),
+                                   egui::Align2::LEFT_TOP, fitted,
+                                   cell_font,
+                                   if muted { muted_color } else { cell_color });
+                        }
+                        // Per-row action button cell (kill `✕`): only
+                        // this cell is clickable, with the native
+                        // confirmation the web asks before ending.
+                        let cell_action = col.get("action")
+                            .and_then(|v| v.as_str()).unwrap_or("");
+                        if !cell_action.is_empty() {
+                            let cell_rect = egui::Rect::from_min_size(
+                                egui::pos2(x, y), egui::vec2(cell_w, row_h));
+                            let resp = ui.interact(
+                                cell_rect,
+                                ui.id().with(("dt-cell", ext.id.as_str(),
+                                              &widget.id, row_index, index)),
+                                egui::Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(
+                                    egui::CursorIcon::PointingHand);
+                                p.rect_filled(cell_rect, 3.0,
+                                              alpha(ACCENT_RED, 28));
+                            }
+                            if resp.clicked() {
+                                cell_clicked = true;
+                                let confirm = col.get("confirm")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                // Group row: act on every member
+                                // (web killGroupProcesses), one
+                                // confirmation for the batch.
+                                let members: Vec<serde_json::Value> =
+                                    item.get("_members")
+                                        .and_then(|m| m.as_array())
+                                        .filter(|m| m.len() > 1)
+                                        .cloned().unwrap_or_default();
+                                if members.is_empty() {
+                                    let body = expand_data_templates(
+                                        col.get("payload")
+                                            .unwrap_or(&serde_json::Value::Null),
+                                        Some(item), None);
+                                    if confirm.is_empty() {
+                                        self.run_action(
+                                            &ext.id, cell_action, Some(body),
+                                            cell_action, false, None);
+                                    } else {
+                                        self.confirm_run = Some(ConfirmRun {
+                                            ext_id: ext.id.clone(),
+                                            action: cell_action.to_string(),
+                                            body,
+                                            label: cell_action.to_string(),
+                                            prompt: apply_item_template(
+                                                confirm, item),
+                                        });
+                                    }
+                                } else {
+                                    let bodies: Vec<serde_json::Value> =
+                                        members.iter().map(|m| {
+                                            expand_data_templates(
+                                                col.get("payload")
+                                                    .unwrap_or(&serde_json::Value::Null),
+                                                Some(m), None)
+                                        }).collect();
+                                    if confirm.is_empty() {
+                                        for body in bodies {
+                                            self.run_action(
+                                                &ext.id, cell_action,
+                                                Some(body), cell_action,
+                                                false, None);
+                                        }
+                                    } else {
+                                        let name = resolve_path(
+                                            item, &row_group_by)
+                                            .map(scalar_text)
+                                            .unwrap_or_default();
+                                        self.confirm_run = Some(ConfirmRun {
+                                            ext_id: ext.id.clone(),
+                                            action: cell_action.to_string(),
+                                            body: serde_json::Value::Array(
+                                                bodies),
+                                            label: cell_action.to_string(),
+                                            prompt: format!(
+                                                "End all {} instances of {name}?",
+                                                members.len()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         x += cell_w;
                     }
                     if let Some(resp) = row_resp {
-                        if resp.clicked() {
+                        if resp.clicked() && !cell_clicked && is_multi_group {
+                            let key_name = resolve_path(item, &row_group_by)
+                                .map(scalar_text).unwrap_or_default();
+                            let skey = format!(
+                                "{}/state/group_expanded:{}:{}",
+                                ext.id, widget.id, key_name);
+                            let cur = self.inputs.get(&skey)
+                                .map(|v| v == "1").unwrap_or(false);
+                            self.inputs.insert(skey,
+                                if cur { "0".into() } else { "1".into() });
+                        } else if resp.clicked() && !cell_clicked
+                            && !widget.item_action.is_empty() {
                             let mut body = serde_json::Map::new();
                             if let Some(map) = widget.item_payload.as_object() {
                                 for (key, template) in map {
@@ -11444,39 +15741,81 @@ impl App {
                 y
             }
             "chart" => {
-                let chart_h = 64.0f32.min((inner.max.y - y).max(30.0));
+                // Web chart-container is height:100%; a grow chart
+                // fills its cell instead of a fixed 64px strip
+                // floating in a tall grid cell (system_monitor).
+                let bs0 = BoxStyle::parse(&widget.style);
+                let avail_h = (inner.max.y - y).max(30.0);
+                let chart_h = if bs0.grow > 0.0 {
+                    avail_h
+                } else if let Some(h) = bs0.height {
+                    h.resolve(avail_h).clamp(30.0, avail_h)
+                } else {
+                    64.0f32.min(avail_h)
+                };
                 let chart = egui::Rect::from_min_size(
                     egui::pos2(inner.min.x, y),
                     egui::vec2(inner.width(), chart_h));
                 let bs = BoxStyle::parse(&widget.style);
                 let color = bs.color.unwrap_or(ACCENT_BLUE);
                 let key = format!("{ext_id}\0{}", widget.action);
+                // Web drawMiniChart grid: 5 horizontal, 7 vertical
+                // lines at rgba(255,255,255,0.1).
+                let grid = egui::Stroke::new(1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26));
+                for i in 0..=4 {
+                    let gy = chart.min.y + chart.height() * i as f32 / 4.0;
+                    p.line_segment([egui::pos2(chart.min.x, gy),
+                                    egui::pos2(chart.max.x, gy)], grid);
+                }
+                for i in 0..=6 {
+                    let gx = chart.min.x + chart.width() * i as f32 / 6.0;
+                    p.line_segment([egui::pos2(gx, chart.min.y),
+                                    egui::pos2(gx, chart.max.y)], grid);
+                }
                 if let Some(hist) = self.chart_hist.get(&key) {
                     if hist.len() > 1 {
+                        // Web history is right-anchored in 30 slots
+                        // (stepX = w/29), never stretched full width.
+                        let start = 30usize.saturating_sub(hist.len());
                         let pts: Vec<egui::Pos2> = hist.iter().enumerate()
                             .map(|(i, v)| egui::pos2(
-                                chart.min.x + chart.width() * i as f32
-                                    / (hist.len() - 1) as f32,
-                                chart.max.y - 2.0
+                                chart.min.x + chart.width()
+                                    * (start + i) as f32 / 29.0,
+                                chart.max.y
                                     - (v.clamp(0.0, 100.0) / 100.0)
-                                        * (chart.height() - 8.0)))
+                                        * chart.height()))
                             .collect();
+                        // Area fill under the line, like the web
+                        // mini-chart, so a flat history still reads
+                        // as a chart instead of a stray rule.
+                        let mut mesh = egui::Mesh::default();
+                        for pt in &pts {
+                            // Web gradient: color+66 at top to
+                            // transparent at the baseline.
+                            let t = ((pt.y - chart.min.y)
+                                / chart.height().max(1.0)).clamp(0.0, 1.0);
+                            mesh.colored_vertex(*pt,
+                                alpha(color, (102.0 * (1.0 - t)) as u8));
+                            mesh.colored_vertex(
+                                egui::pos2(pt.x, chart.max.y),
+                                alpha(color, 0));
+                        }
+                        for i in 0..pts.len().saturating_sub(1) {
+                            let a = (i * 2) as u32;
+                            mesh.add_triangle(a, a + 1, a + 2);
+                            mesh.add_triangle(a + 1, a + 3, a + 2);
+                        }
+                        p.add(egui::Shape::mesh(mesh));
                         for w in pts.windows(2) {
                             p.line_segment([w[0], w[1]],
-                                           egui::Stroke::new(1.6_f32, color));
+                                           egui::Stroke::new(2.0_f32, color));
                         }
                     }
                 }
                 let text = match &value {
-                    Some(v) => match parse_percent_value(v) {
-                        Some(n) => format!("{n:.1}%"),
-                        None => scalar_text(v),
-                    },
-                    None => if loading {
-                        "loading\u{2026}".to_string()
-                    } else {
-                        "N/A".to_string()
-                    },
+                    Some(v) => chart_value_text(v, &widget.format),
+                    None => "--".to_string(),
                 };
                 let vfs = bs.font_size.unwrap_or(16.0);
                 if std::env::var("CF_DEBUG_TEXT").is_ok() {
@@ -11870,6 +16209,38 @@ impl App {
             y += 26.0;
         }
         y
+    }
+
+    /// Web `autofocus`: focus the control when it first appears
+    /// (and again after it disappeared, e.g. a dialog reopened),
+    /// never stealing focus back while it stays visible.
+    fn autofocus(&mut self, key: &str, resp: &egui::Response) {
+        self.autofocus_painted.insert(key.to_string());
+        if self.autofocus_seen.contains(key) {
+            return;
+        }
+        // Memory focus, not Response::has_focus: egui also requires
+        // OS window focus there, which a headless capture never has,
+        // so seen would never latch and autofocus would steal focus
+        // back from wherever the user clicked next.
+        if resp.ctx.memory(|m| m.focused()) == Some(resp.id) {
+            self.autofocus_seen.insert(key.to_string());
+            return;
+        }
+        // Another autofocus control claimed focus last frame and is
+        // still visible: web lets the last one win, do not fight it.
+        if let Some((other, frame)) = &self.autofocus_last {
+            if other != key && *frame + 1 == self.frames
+                && self.autofocus_painted_prev.contains(other) {
+                self.autofocus_seen.insert(key.to_string());
+                return;
+            }
+        }
+        // Request until focus actually lands: a request made in a
+        // discarded egui pass (sizing) never takes effect, and
+        // marking it seen then left the field borderless forever.
+        self.autofocus_last = Some((key.to_string(), self.frames));
+        resp.request_focus();
     }
 
     fn hover(&self, ui: &mut egui::Ui, rect: egui::Rect, id: &str) -> bool {
@@ -13006,8 +17377,20 @@ impl App {
         let Some(ext) = self.ext(&ext_id).cloned() else { return; };
         let Some(dlg) = ext.dialogs.get(&dlg_id).cloned() else { return; };
         let screen = ctx.screen_rect();
-        let w = dlg.width.max(260.0);
-        let h = dlg.height.max(160.0);
+        // height_vh dialogs mirror the web shell modal: width is the
+        // modal outer width (panel CSS width, shrink-to-fit), height is
+        // the panel vh plus the 54px shell header, body padding 18px.
+        // Legacy dialogs keep content-box width/height (+24 frame).
+        let vh_panel = dlg.height_vh > 0.0;
+        let (w, h, margin, header_h, inset): (f32, f32, f32, f32, f32) =
+            if vh_panel {
+            let outer_w = dlg.width.max(260.0).min(screen.width() - 32.0);
+            let outer_h = (screen.height() * dlg.height_vh / 100.0 + 54.0)
+                .min(screen.height() - 32.0);
+            (outer_w, outer_h, 0.0, 54.0, 18.0)
+        } else {
+            (dlg.width.max(260.0), dlg.height.max(160.0), 12.0, 28.0, 2.0)
+        };
         let mut close = false;
         egui::Area::new(egui::Id::new("dlg-backdrop"))
             .order(egui::Order::Foreground)
@@ -13026,24 +17409,25 @@ impl App {
             .resizable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(w + 24.0, h + 24.0))
+            .fixed_size(egui::vec2(w + margin * 2.0, h + margin * 2.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
                 .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
-                .corner_radius(6.0).inner_margin(12.0))
+                .corner_radius(6.0).inner_margin(margin))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h),
                                                       egui::Sense::hover());
                 let origin = rect.min;
                 let p = ui.painter().clone();
-                let header_h = 28.0f32;
                 p.rect_filled(egui::Rect::from_min_size(
                     origin, egui::vec2(w, header_h - 1.0)), 0.0, BG_TERTIARY);
-                p.text(egui::pos2(origin.x + 8.0, origin.y + header_h / 2.0),
+                p.text(egui::pos2(origin.x + inset.max(8.0),
+                                  origin.y + header_h / 2.0),
                        egui::Align2::LEFT_CENTER,
                        fit_text(&p, &title, &sans(13.0), w - 40.0),
                        sans(13.0), TEXT_PRIMARY);
                 let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(origin.x + w - 24.0, origin.y + 4.0),
+                    egui::pos2(origin.x + w - inset.max(8.0) - 20.0,
+                               origin.y + (header_h - 20.0) / 2.0),
                     egui::vec2(20.0, 20.0));
                 let cr = ui.interact(
                     close_rect, ui.id().with(("dlg-close", "x")),
@@ -13055,8 +17439,10 @@ impl App {
                     if cr.hovered() { ACCENT_CYAN } else { TEXT_SECONDARY });
                 if cr.clicked() { close = true; }
                 let content = egui::Rect::from_min_max(
-                    egui::pos2(origin.x + 2.0, origin.y + header_h + 6.0),
-                    egui::pos2(origin.x + w - 2.0, origin.y + h - 2.0));
+                    egui::pos2(origin.x + inset,
+                               origin.y + header_h
+                                   + if vh_panel { inset } else { 6.0 }),
+                    egui::pos2(origin.x + w - inset, origin.y + h - inset));
                 if content.height() > 8.0 {
                     let clip = p.with_clip_rect(content);
                     self.paint_widget_tree(ui, &clip, content, &dext,
@@ -13269,6 +17655,90 @@ mod tests {
     }
 
     #[test]
+    fn vt_cursor_stays_on_its_row_and_hides_on_dectcem() {
+        let mut screen = VtScreen::new(80, 24);
+        screen.feed("root@host:~# ls\r\n\r\nfile.txt\r\nroot@host:~# ");
+        assert_eq!((screen.cx, screen.cy), (13, 3));
+        let rows = screen.paint_rows();
+        // The blank row survives: the cursor paints on row 3, not row 2.
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1], "");
+        assert_eq!(rows[3], "root@host:~#");
+        assert!(screen.cursor_visible);
+        assert!(!screen.cursor_initialized);
+        screen.feed("\u{1b}[?25l");
+        assert!(!screen.cursor_visible);
+        screen.feed("\u{1b}[?25h");
+        assert!(screen.cursor_visible);
+        screen.feed("\u{1b}[?1049h");
+        assert!(screen.cursor_initialized);
+    }
+
+    #[test]
+    fn terminal_cursor_matches_xterm_focus_and_blink() {
+        // Before the first focus xterm paints no cursor at all.
+        assert_eq!(terminal_cursor_paint(false, false, true, true,
+                                         "block", "outline"), None);
+        // After focus, blur leaves the inactive outline.
+        assert_eq!(terminal_cursor_paint(false, true, true, true,
+                                         "block", "outline"),
+                   Some("outline"));
+        assert_eq!(terminal_cursor_paint(false, true, true, true,
+                                         "block", "none"), None);
+        // Focused blink disappears in the off-phase, no hollow box.
+        assert_eq!(terminal_cursor_paint(true, true, true, false,
+                                         "block", "outline"), None);
+        assert_eq!(terminal_cursor_paint(true, true, true, true,
+                                         "bar", "outline"), Some("bar"));
+        assert!((terminal_row_height(13.0, Some(1.0)) - 15.34).abs() < 0.01);
+        assert!((terminal_row_height(13.0, Some(1.2)) - 18.408).abs() < 0.01);
+    }
+
+    #[test]
+    fn terminal_keys_encode_like_xterm() {
+        let none = egui::Modifiers::default();
+        assert_eq!(terminal_key_bytes(egui::Key::Enter, none).unwrap(), "\r");
+        assert_eq!(terminal_key_bytes(egui::Key::Backspace, none).unwrap(),
+                   "\u{7f}");
+        assert_eq!(terminal_key_bytes(egui::Key::ArrowUp, none).unwrap(),
+                   "\u{1b}[A");
+        assert_eq!(terminal_key_bytes(egui::Key::Delete, none).unwrap(),
+                   "\u{1b}[3~");
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        assert_eq!(terminal_key_bytes(egui::Key::C, ctrl).unwrap(), "\u{3}");
+        assert_eq!(terminal_key_bytes(egui::Key::K, ctrl).unwrap(), "\u{b}");
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        assert_eq!(terminal_key_bytes(egui::Key::Tab, shift).unwrap(),
+                   "\u{1b}[Z");
+        assert!(terminal_key_bytes(egui::Key::A, none).is_none());
+    }
+
+    #[test]
+    fn leaf_value_path_fallback_chain_picks_first_non_empty() {
+        let mut w = widget("paragraph", "get_status");
+        w.value_path = "paste.reason||paste.method".into();
+        w.format = "No paste: {}".into();
+        let with_reason = serde_json::json!({"paste": {
+            "reason": "install xclip", "method": "none"}});
+        assert_eq!(leaf_value_text(&w, &with_reason).unwrap(),
+                   "No paste: install xclip");
+        let empty_reason = serde_json::json!({"paste": {
+            "reason": "", "method": "x11-xclip+xdotool"}});
+        assert_eq!(leaf_value_text(&w, &empty_reason).unwrap(),
+                   "No paste: x11-xclip+xdotool");
+        let missing = serde_json::json!({"paste": {"method": "wayland"}});
+        assert_eq!(leaf_value_text(&w, &missing).unwrap(),
+                   "No paste: wayland");
+        // Named placeholders: several live fields in one line.
+        let mut multi = widget("paragraph", "get_brief");
+        multi.value_path = "downloads.count".into();
+        multi.format = "Downloads: {downloads.count} files - {downloads.bytes:bytes}".into();
+        let brief = serde_json::json!({"downloads": {"count": 0, "bytes": 0}});
+        assert_eq!(leaf_value_text(&multi, &brief).unwrap(),
+                   "Downloads: 0 files - 0 B");
+    }
+
+    #[test]
     fn list_rows_read_title_body_or_name() {
         let items = serde_json::json!([
             {"id": 1, "title": "Shopping", "body": "milk"},
@@ -13300,6 +17770,93 @@ mod tests {
     }
 
     #[test]
+    fn condition_match_empty_shorthands_follow_js_falsiness() {
+        let m = |exp: serde_json::Value, act: serde_json::Value| {
+            condition_match(&exp, &act)
+        };
+        // A zero count / disabled flag is empty, not present.
+        assert!(m(serde_json::json!("$empty"), serde_json::json!(0)));
+        assert!(m(serde_json::json!("$empty"), serde_json::json!(false)));
+        assert!(m(serde_json::json!("$empty"), serde_json::json!([])));
+        assert!(m(serde_json::json!("$empty"), serde_json::Value::Null));
+        assert!(!m(serde_json::json!("$not_empty"), serde_json::json!(0)));
+        assert!(m(serde_json::json!("$not_empty"), serde_json::json!(3)));
+        assert!(m(serde_json::json!("$not_empty"),
+                  serde_json::json!({"title": "x"})));
+        assert!(!m(serde_json::json!("$not_empty"), serde_json::json!({})));
+        // `!field` also holds when the field is missing or 0.
+        assert!(m(serde_json::json!(false), serde_json::Value::Null));
+        assert!(m(serde_json::json!(false), serde_json::json!(0)));
+        assert!(!m(serde_json::json!(false), serde_json::json!(true)));
+        assert!(m(serde_json::json!(true), serde_json::json!(true)));
+        assert!(!m(serde_json::json!(true), serde_json::json!(false)));
+    }
+
+    #[test]
+    fn grid_rows_are_content_sized_not_card_sized() {
+        // Level buttons (29) + badge (24) + item (28) + summary (30)
+        // in a 500px card: rows keep their content height instead of
+        // stretching into giant bars.
+        let heights = grid_row_heights(
+            &[29.0, 24.0, 28.0, 30.0], &[0.0; 4], 1, 4, 500.0, 6.0);
+        assert_eq!(heights, vec![29.0, 24.0, 28.0, 30.0]);
+        // Leftover goes to grow rows only.
+        let heights = grid_row_heights(
+            &[29.0, 28.0], &[0.0, 1.0], 1, 2, 200.0, 6.0);
+        assert_eq!(heights, vec![29.0, 165.0]);
+        // Overflow shrinks proportionally to fit.
+        let heights = grid_row_heights(
+            &[100.0, 100.0], &[0.0; 2], 1, 2, 106.0, 6.0);
+        assert_eq!(heights, vec![50.0, 50.0]);
+        // Natural height ignores the available box.
+        let heights = grid_row_heights(
+            &[29.0, 24.0], &[0.0, 1.0], 1, 2, f32::INFINITY, 6.0);
+        assert_eq!(heights, vec![29.0, 24.0]);
+    }
+
+    #[test]
+    fn template_colour_is_not_a_colour() {
+        assert!(parse_css_color_loose(
+            "{{(0 === data.level) ? var(--accent) : transparent}}").is_none());
+        assert!(parse_css_color_loose("var(--accent)").is_some());
+    }
+
+    #[test]
+    fn scroll_column_grow_child_keeps_natural_height() {
+        // Process table shape: one grow child (natural 290) inside a
+        // scroll wrap taller than the content: it fills the box
+        // instead of collapsing to zero and clipping the table.
+        let mut h = vec![290.0];
+        resolve_column_heights(&mut h, &[1.0], &[1.0], &[0.0],
+                               500.0, 0.0, true);
+        assert_eq!(h, vec![500.0]);
+        // Content taller than the scroll box: natural height stands,
+        // the container scrolls instead of shrinking the child.
+        let mut h = vec![290.0];
+        resolve_column_heights(&mut h, &[1.0], &[1.0], &[0.0],
+                               200.0, 0.0, true);
+        assert_eq!(h, vec![290.0]);
+        // Fixed box overflow still shrinks, respecting minimums.
+        let mut h = vec![100.0, 100.0];
+        resolve_column_heights(&mut h, &[0.0, 0.0], &[1.0, 1.0],
+                               &[80.0, 0.0], 120.0, 0.0, false);
+        assert!(h[0] >= 80.0 && (h.iter().sum::<f32>() - 120.0).abs() < 0.5,
+                "heights {h:?}");
+    }
+
+    #[test]
+    fn sort_data_rows_numeric_and_descending() {
+        let mut rows = vec![
+            serde_json::json!({"name": "b", "cpu": 10.0}),
+            serde_json::json!({"name": "a", "cpu": 2.0}),
+        ];
+        sort_data_rows(&mut rows, "-cpu");
+        assert_eq!(rows[0]["name"], "b");
+        sort_data_rows(&mut rows, "name");
+        assert_eq!(rows[0]["name"], "a");
+    }
+
+    #[test]
     fn layout_schema_helpers_parse_css_like_props() {
         let style = serde_json::json!({
             "padding": "8px 10px", "gap": 6, "columns": 3, "rows": 2,
@@ -13318,6 +17875,59 @@ mod tests {
         assert_eq!(st.font_size, Some(13.0));
         assert!(st.bold);
         assert_eq!(st.justify, Some(Justify::SpaceBetween));
+        // A bar's progress `fill` is not its box background; an
+        // explicit `bg` beside it still is.
+        let bar = BoxStyle::parse(&serde_json::json!({
+            "track": "#0d1622", "fill": "#35d0a5"}));
+        assert!(bar.bg_from_fill);
+        let boxed_bar = BoxStyle::parse(&serde_json::json!({
+            "bg": "#101820", "fill": "#35d0a5"}));
+        assert!(!boxed_bar.bg_from_fill);
+        let none = BoxStyle::parse(&serde_json::json!({"border": "none"}));
+        assert_eq!(none.border_w, Some(0.0));
+        assert_eq!(none.border, Some(egui::Color32::TRANSPARENT));
+        let dashed = BoxStyle::parse(
+            &serde_json::json!({"border": "1px dashed rgba(255,255,255,0.2)"}));
+        assert!(dashed.border_dashed);
+        assert_eq!(dashed.border_w, Some(1.0));
+        // Declared :focus paint: border colour/width and the
+        // box-shadow glow travel as their own style keys.
+        let focused = BoxStyle::parse(&serde_json::json!({
+            "border": "1px solid rgba(0,212,255,0.12)",
+            "focus_border": "var(--accent-cyan)",
+            "focus_glow": "rgba(0,212,255,0.1)",
+            "focus_glow_blur": 6.0}));
+        assert_eq!(focused.focus_border, Some(ACCENT_CYAN));
+        assert_eq!(focused.focus_glow_blur, 6.0);
+        assert_eq!(focused.focus_glow.map(|c| c.a()), Some(26));
+        let ring = BoxStyle::parse(&serde_json::json!({
+            "focus_border": "#a9f542", "focus_border_width": 2.0,
+            "focus_glow_spread": 2.0}));
+        assert_eq!(ring.focus_border_w, Some(2.0));
+        assert_eq!(ring.focus_glow_spread, 2.0);
+        // A dashed drop zone (2px, radius 12) curves at the corners:
+        // no dash point sits in the square corner cut-out, and dashes
+        // stay on the centreline inset by half the border width.
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        let segs = dashed_rounded_segments(rect, 2.0, 12.0);
+        assert!(!segs.is_empty());
+        for seg in &segs {
+            for pt in seg {
+                assert!(pt.x >= 0.99 && pt.x <= 199.01
+                        && pt.y >= 0.99 && pt.y <= 99.01, "{pt:?}");
+                // Outside the corner arcs' cut-out squares.
+                let in_cut = |cx: f32, cy: f32, sx: f32, sy: f32| {
+                    (pt.x - cx) * sx > 0.0 && (pt.y - cy) * sy > 0.0
+                        && egui::pos2(cx, cy).distance(*pt) > 11.5
+                };
+                assert!(!in_cut(12.0, 12.0, -1.0, -1.0)
+                        && !in_cut(188.0, 12.0, 1.0, -1.0)
+                        && !in_cut(188.0, 88.0, 1.0, 1.0)
+                        && !in_cut(12.0, 88.0, -1.0, 1.0),
+                        "{pt:?}");
+            }
+        }
         assert_eq!(st.align, Some(Align::Center));
         assert_eq!(Len::Pct(50.0).resolve(300.0), 150.0);
         let row = WidgetDef {
@@ -13339,6 +17949,70 @@ mod tests {
             ..Default::default()
         };
         assert!(estimate_node_height(&padded, 200.0) >= 26.0);
+    }
+
+    #[test]
+    fn padded_leaves_count_padding_once_and_empty_text_is_zero() {
+        // Button padding 3px 9px, font 11: web box ~22px tall, not 28.
+        let btn = WidgetDef {
+            kind: "button".into(), label: "Dormir".into(),
+            style: serde_json::json!({"padding": "3px 9px",
+                                      "font_size": 11, "mono": false}),
+            ..Default::default()
+        };
+        let h = estimate_node_height(&btn, 200.0);
+        assert!(h > 20.0 && h < 24.0, "button height {h}");
+        // Field padding 3px 7px, font 11: ~21px, not the fixed 26.
+        let field = WidgetDef {
+            kind: "field".into(),
+            style: serde_json::json!({"padding": "3px 7px",
+                                      "font_size": 11}),
+            ..Default::default()
+        };
+        let h = estimate_node_height(&field, 200.0);
+        assert!(h > 19.0 && h < 23.0, "field height {h}");
+        // Empty static paragraph: no line box (web error/save lines).
+        let empty = WidgetDef {
+            kind: "paragraph".into(),
+            style: serde_json::json!({"font_size": 10.5}),
+            ..Default::default()
+        };
+        assert_eq!(estimate_node_height(&empty, 200.0), 0.0);
+        let dynamic = WidgetDef {
+            kind: "paragraph".into(), action: "get_config".into(),
+            style: serde_json::json!({"font_size": 10.5}),
+            ..Default::default()
+        };
+        assert!(estimate_node_height(&dynamic, 200.0) > 0.0);
+        // icon_size/opacity style keys parse.
+        let st = BoxStyle::parse(&serde_json::json!({
+            "icon_size": 16, "opacity": 0.45}));
+        assert_eq!(st.icon_size, Some(16.0));
+        assert!((st.opacity - 0.45).abs() < 0.001);
+        // Disabled opacity: declared 1.0 stays full white (plain
+        // button, no :disabled rule), declared .55 dims to .55,
+        // absent keeps the host widget-button 0.5.
+        let full = BoxStyle::parse(&serde_json::json!({
+            "disabled_opacity": 1.0, "bold": true, "mono": false}));
+        assert_eq!(button_opacity(&full, true), 1.0);
+        assert_eq!(button_opacity(&full, false), 1.0);
+        assert_eq!(button_font(&full, 13.0).family,
+                   egui::FontFamily::Name("bold".into()));
+        let dimmed = BoxStyle::parse(&serde_json::json!({
+            "disabled_opacity": 0.55}));
+        assert!((button_opacity(&dimmed, true) - 0.55).abs() < 0.001);
+        assert_eq!(button_opacity(&dimmed, false), 1.0);
+        let legacy = BoxStyle::parse(&serde_json::json!({}));
+        assert_eq!(button_opacity(&legacy, true), 0.5);
+        // dim() on a translucent colour scales premultiplied
+        // channels once: rgba(255,255,255,0.1) at 0.45 keeps
+        // r=a=11 (a visible disabled box), not r=1 (double
+        // premultiply, box gone).
+        let ghost = parse_css_color("rgba(255, 255, 255, 0.1)").unwrap();
+        let dimmed_ghost = dim(ghost, 0.45);
+        assert_eq!(dimmed_ghost.a(), 11);
+        assert_eq!(dimmed_ghost.r(), 11);
+        assert_eq!(dim(egui::Color32::WHITE, 0.5).a(), 127);
     }
 
     #[test]
@@ -13399,6 +18073,109 @@ mod tests {
             assert!(is_layout_widget(&WidgetDef { kind: kind.into(),
                                                    ..Default::default() }));
         }
+    }
+
+    #[test]
+    fn nested_conditional_template_chip_geometry() {
+        // Workspace app chip: geometry arm nests placeholders and
+        // `x != null` keeps a window at the screen edge (x = 0).
+        let tmpl = "{label}{window.x!=null? \u{b7} {window.x},{window.y} \
+                    {window.w}\u{d7}{window.h}:}";
+        let with_geo = serde_json::json!({"label": "code",
+            "window": {"x": 0, "y": 20, "w": 1200, "h": 800}});
+        assert_eq!(apply_item_template(tmpl, &with_geo),
+                   "code \u{b7} 0,20 1200\u{d7}800");
+        let no_geo = serde_json::json!({"label": "terminal"});
+        assert_eq!(apply_item_template(tmpl, &no_geo), "terminal");
+        let null_geo = serde_json::json!({"label": "godot",
+            "window": {"x": null}});
+        assert_eq!(apply_item_template(tmpl, &null_geo), "godot");
+    }
+
+    #[test]
+    fn select_width_counts_padding_once() {
+        // Totals (body + pad_h) against Chrome boxes measured with
+        // the shell font stack, longest option at CSS advance width:
+        // buscador Documentos 79.9 -> 114 and Cualquier fecha 98.1
+        // -> 133 (padding 6px), dictado Español 49.2 -> 82 (5px),
+        // tiempo 25 at 15.2 -> 58 (5px 10px).
+        for (longest, pad_h, want) in [(79.9, 12.0, 114.4),
+                                       (98.1, 12.0, 132.6),
+                                       (49.2, 10.0, 81.7),
+                                       (15.2, 20.0, 57.7)] {
+            let got = select_body_width(longest, pad_h, 700.0) + pad_h;
+            assert!((got - want).abs() < 0.05, "{got} vs {want}");
+        }
+        // 48px floor is on the total box, not the body.
+        assert_eq!(select_body_width(5.0, 20.0, 700.0) + 20.0, 48.0);
+        assert_eq!(select_body_width(5.0, 10.0, 700.0) + 10.0, 48.0);
+    }
+
+    #[test]
+    fn select_box_height_matches_ua_content() {
+        // Chrome: 13.333px sans select, padding 6px -> 34px box
+        // (buscador); padding 5px -> 32px (dictado/tiempo). The old
+        // shared 1.2em control formula gave 30/28.
+        let buscador = BoxStyle::parse(&serde_json::json!({
+            "padding": "6px", "font_size": 13.333, "mono": false,
+            "border": "1px solid #2a3a4a"}));
+        assert!((select_box_height(&buscador, 700.0) - 34.0).abs() < 0.01);
+        let dictado = BoxStyle::parse(&serde_json::json!({
+            "padding": "5px", "font_size": 13.333, "mono": false,
+            "border": "1px solid #2a3a4a"}));
+        assert!((select_box_height(&dictado, 700.0) - 32.0).abs() < 0.01);
+        // Mono 11px, padding 5px -> 27px; explicit height wins.
+        let mono_sel = BoxStyle::parse(&serde_json::json!({
+            "padding": "5px 8px", "font_size": 11, "mono": true,
+            "border": "1px solid #2a3a4a"}));
+        assert!((select_box_height(&mono_sel, 700.0) - 26.96).abs() < 0.01);
+        let fixed = BoxStyle::parse(&serde_json::json!({
+            "padding": "6px", "font_size": 13.333, "mono": false,
+            "height": 26}));
+        assert_eq!(select_box_height(&fixed, 700.0), 26.0);
+    }
+
+    #[test]
+    fn header_icon_fits_content_box_and_text_inherits_primary() {
+        // metadata_stripper reset: 30x30 header button, padding
+        // 4px 10px, feather width 16. The web flex item squeezes
+        // to a 10px glyph; the header painter drew 16px.
+        let st = BoxStyle::parse(&serde_json::json!({
+            "width": 30, "height": 30, "padding": "4px 10px",
+            "icon_size": 16}));
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), egui::vec2(30.0, 30.0));
+        assert_eq!(icon_glyph_fit(rect, &st, 16.0), 10.0);
+        // No padding: the declared icon size stands.
+        let bare = BoxStyle::parse(&serde_json::json!({}));
+        assert_eq!(icon_glyph_fit(rect, &bare, 16.0), 16.0);
+        // morning_brief date: no declared colour is shell-body
+        // inheritance (--text-primary), not the secondary ink.
+        assert_eq!(text_default_color("paragraph"), TEXT_PRIMARY);
+        assert_eq!(text_default_color("heading"), TEXT_PRIMARY);
+        assert_eq!(text_default_color("muted"), TEXT_SECONDARY);
+        assert_eq!(text_default_color("caption"), TEXT_SECONDARY);
+    }
+
+    #[test]
+    fn dynamic_select_options_unwrap_value_key() {
+        // JS reads r.value.extensions; host value is already unwrapped.
+        let w = WidgetDef {
+            kind: "select".into(),
+            data_key: "value.extensions".into(),
+            style: serde_json::json!({
+                "option_label_template": "{name} \u{b7} v{version}",
+                "option_value_field": "id"}),
+            ..Default::default()
+        };
+        let v = serde_json::json!({"extensions": [
+            {"id": "msd_deck", "name": "MSD Deck", "version": "0.1"},
+            {"id": "native_converter", "name": "Native Converter",
+             "version": "1.0.0"}]});
+        let options = dynamic_select_options(&v, &w);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].0, "MSD Deck \u{b7} v0.1");
+        assert_eq!(options[0].1, serde_json::json!("msd_deck"));
     }
 
     #[test]
@@ -13463,10 +18240,176 @@ mod tests {
         assert_eq!(cell_color(Some(&wrapped), "{key}", "0", 0, fallback),
                    egui::Color32::from_rgb(255, 0, 0));
         let nested = serde_json::json!({"active": "dev",
-                                        "profiles": {"dev": {"slots": {"0": {"color": "#00ff00"}}}}});
+                                        "profiles": {"dev": {"slots": {"0": {"color": "#00ff00", "label": "Play"}}}}});
         assert_eq!(cell_color(Some(&nested), "profiles.{active}.slots.{key}.color",
                               "0", 0, fallback),
                    egui::Color32::from_rgb(0, 255, 0));
+        assert_eq!(cell_label(Some(&nested),
+                              "profiles.{active}.slots.{key}.label", "0", 0), "Play");
+    }
+
+    #[test]
+    fn image_grid_array_payloads_thumbs_win_and_maps_stay_maps() {
+        // Gallery get_config shape: 6 placeholders, thumbs per cell.
+        let cfg = serde_json::json!({
+            "per_row": 3,
+            "images": ["/ext-data/image_gallery/images/placeholder-1.jpg",
+                       "/ext-data/image_gallery/images/placeholder-2.jpg"],
+            "thumbs": ["/ext-data/image_gallery/thumbs/placeholder-1.thumb.jpg", ""],
+            "linked_folders": [], "syncing": false});
+        let cells = image_grid_array(&cfg).unwrap();
+        assert_eq!(cells, vec![
+            "/ext-data/image_gallery/thumbs/placeholder-1.thumb.jpg",
+            "/ext-data/image_gallery/images/placeholder-2.jpg"]);
+        assert_eq!(image_grid_columns(&cfg), Some(3));
+        // Bare array of objects.
+        let arr = serde_json::json!([{"url": "/a.png"}, {"thumb": "/b.jpg"}]);
+        assert_eq!(image_grid_array(&arr).unwrap(), vec!["/a.png", "/b.jpg"]);
+        // MSD slot map / icon pack: not an array payload.
+        let map = serde_json::json!({"0": "data:image/png;base64,x",
+                                     "1": "data:image/png;base64,y"});
+        assert!(image_grid_array(&map).is_none());
+        let named = serde_json::json!({"play": "data:image/png;base64,x"});
+        assert!(image_grid_array(&named).is_none());
+        assert!(image_grid_array(&serde_json::json!({"per_row": 3})).is_none());
+    }
+
+    #[test]
+    fn jpeg_photos_decode_and_cover_uv_crops() {
+        // Encode a JPEG in-memory: decoding it proves the jpeg
+        // feature (png-only left gallery thumbs as grey tiles).
+        let img = image::RgbImage::from_pixel(8, 4, image::Rgb([200, 30, 30]));
+        let mut bytes: Vec<u8> = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&img).unwrap();
+        let back = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((back.width(), back.height()), (8, 4));
+        // 640x420 into a 4/3 cell: crop width, centred.
+        let uv = cover_uv(egui::vec2(640.0, 420.0), egui::vec2(120.0, 90.0));
+        assert!(uv.min.x > 0.0 && uv.max.x < 1.0);
+        assert_eq!((uv.min.y, uv.max.y), (0.0, 1.0));
+        let uv = cover_uv(egui::vec2(100.0, 100.0), egui::vec2(120.0, 90.0));
+        assert_eq!((uv.min.x, uv.max.x), (0.0, 1.0));
+        assert!(uv.min.y > 0.0);
+        assert_eq!(parse_aspect(&serde_json::json!({"aspect_ratio": "4/3"})),
+                   Some(4.0 / 3.0));
+    }
+
+    #[test]
+    fn hold_button_press_release_leave() {
+        use HoldPhase::*;
+        use HoldState::*;
+        assert_eq!(hold_transition(Idle, true, true), (Held, Some(Press)));
+        assert_eq!(hold_transition(Held, true, true), (Held, None));
+        assert_eq!(hold_transition(Held, false, true),
+                   (Idle, Some(Release)));
+        // Slide off while held: release, and no re-press on re-entry
+        // until the pointer actually comes up.
+        assert_eq!(hold_transition(Held, true, false),
+                   (Suppressed, Some(Release)));
+        assert_eq!(hold_transition(Suppressed, true, true),
+                   (Suppressed, None));
+        assert_eq!(hold_transition(Suppressed, false, false), (Idle, None));
+        assert_eq!(hold_transition(Idle, false, true), (Idle, None));
+    }
+
+    #[test]
+    fn process_emoji_paints_at_the_icon_cell_font_size() {
+        // Widget `.proc-icon` is 14px, modal 16px; a flat 16 made
+        // widget rows read bigger than the web's.
+        assert_eq!(process_emoji_px(Some(14.0)), 14.0);
+        assert_eq!(process_emoji_px(Some(16.0)), 16.0);
+        assert_eq!(process_emoji_px(None), 16.0);
+    }
+
+    #[test]
+    fn data_table_groups_by_name_with_counter_and_sums() {
+        let rows = vec![
+            serde_json::json!({"pid": 1, "name": "chrome", "cpu": 10.0, "mem": 2.0, "disk": 100.0}),
+            serde_json::json!({"pid": 2, "name": "code", "cpu": 30.0, "mem": 5.0, "disk": 0.0}),
+            serde_json::json!({"pid": 3, "name": "chrome", "cpu": 5.0, "mem": 1.0, "disk": 50.0}),
+        ];
+        let spec = vec![
+            serde_json::json!({"field": "name", "icon_action": "get_process_icon",
+                               "icon_key": "name", "icon_payload": {"pid": "{pid}"}}),
+            serde_json::json!({"field": "name"}),
+            serde_json::json!({"field": "cpu"}),
+            serde_json::json!({"field": "mem"}),
+            serde_json::json!({"field": "disk"}),
+            serde_json::json!({"field": "pid", "action": "kill_process"}),
+        ];
+        let (group_by, sums) = table_group_spec(
+            &serde_json::json!({}), &spec, &rows).unwrap();
+        assert_eq!(group_by, "name");
+        assert_eq!(sums, vec!["cpu", "mem", "disk"]);
+        // Collapsed: code (30) sorts above chrome group (15 total).
+        let out = group_data_rows(rows.clone(), &group_by, &sums,
+                                  Some("-cpu"), &|_| false);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"], "code");
+        assert_eq!(out[1]["name"], "chrome");
+        assert_eq!(out[1]["_count"], 2);
+        assert_eq!(out[1]["cpu"], 15.0);
+        assert_eq!(out[1]["disk"], 150.0);
+        assert_eq!(out[1]["pid"], "");
+        assert_eq!(out[1]["_members"].as_array().unwrap().len(), 2);
+        // Expanded chrome: children follow with pids and index.
+        let out = group_data_rows(rows, &group_by, &sums, Some("-cpu"),
+                                  &|k| k == "chrome");
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2]["pid"], 1);
+        assert_eq!(out[2]["_index"], 1);
+        assert_eq!(out[3]["pid"], 3);
+        // Opt-out and non-process tables stay ungrouped.
+        assert!(table_group_spec(&serde_json::json!({"group_by": false}),
+                                 &spec, &out).is_none());
+        let plain = vec![serde_json::json!({"field": "name"})];
+        assert!(table_group_spec(&serde_json::json!({}), &plain, &out)
+            .is_none());
+        // Explicit spec wins.
+        let (g, s) = table_group_spec(
+            &serde_json::json!({"group_by": "user", "group_sum": ["cpu"]}),
+            &plain, &out).unwrap();
+        assert_eq!((g.as_str(), s.len()), ("user", 1));
+        assert_eq!(initial_tile("chrome.exe").1, "C");
+        assert_eq!(initial_tile("").1, "?");
+        assert_eq!(initial_tile("firefox"), initial_tile("Firefox"));
+        // Web getProcessIcon categories, not initial tiles.
+        assert_eq!(process_emoji("chrome"), "🌐");
+        assert_eq!(process_emoji("python"), "⚙️");
+        assert_eq!(process_emoji("systemd-journald"), "⚡");
+        assert_eq!(process_emoji("bash"), "💻");
+        assert_eq!(process_emoji("hatch"), "⚪");
+        // Header total formats.
+        let sys = serde_json::json!({"system": {
+            "cpu": 1.54, "ram": 91.64,
+            "ram_used": 7_700_000_000u64, "ram_total": 8_400_000_000u64}});
+        assert_eq!(apply_item_template(
+            "{system.ram:.1}% ({system.ram_used:gb1}/{system.ram_total:gb1} GB) MEM%",
+            &sys), "91.6% (7.7/8.4 GB) MEM%");
+    }
+
+    #[test]
+    fn margins_auto_and_footer_pin() {
+        let st = BoxStyle::parse(&serde_json::json!({
+            "margin": "auto 0 4px", "margin_left": "auto"}));
+        assert_eq!(st.margin_t, Margin::Auto);
+        assert_eq!(st.margin_b, Margin::Px(4.0));
+        assert_eq!(st.margin_l, Margin::Auto);
+        let st = BoxStyle::parse(&serde_json::json!({"margin_top": "auto"}));
+        assert!(st.margin_t.is_auto());
+        let st = BoxStyle::parse(&serde_json::json!({"pin": "bottom"}));
+        assert!(st.pin_bottom);
+        assert_eq!(auto_margin_shares(100.0, &[true, false, true]),
+                   vec![50.0, 0.0, 50.0]);
+        assert_eq!(auto_margin_shares(0.0, &[true]), vec![0.0]);
+        let ids = vec!["head".to_string(), "dg-foot_then".to_string()];
+        assert_eq!(footer_pin_index(&ids, true, false, false, 80.0), Some(1));
+        assert_eq!(footer_pin_index(&ids, false, false, false, 80.0), None);
+        assert_eq!(footer_pin_index(&ids, true, true, false, 80.0), None);
+        assert_eq!(footer_pin_index(&ids, true, false, false, 0.0), None);
+        let ids = vec!["head".to_string(), "body".to_string()];
+        assert_eq!(footer_pin_index(&ids, true, false, false, 80.0), None);
     }
 
     #[test]
@@ -13566,6 +18509,31 @@ mod tests {
     }
 
     #[test]
+    fn leaf_text_and_conditions_follow_input_indexed_paths() {
+        // `models[lang.value].label` on the web: the model row follows
+        // the language select, in the label and in visible_when alike.
+        let v = serde_json::json!({"models": {
+            "es": {"ready": false, "label": "Español (small, 38 MB)"},
+            "en": {"ready": true, "label": "English (small)"}}});
+        let mut inputs = HashMap::new();
+        inputs.insert("dictado_global/dg-lang".to_string(), "es".to_string());
+        let w = WidgetDef {
+            value_path: "models.{dg-lang}.label".into(),
+            format: "Modelo no descargado: {models.{dg-lang}.label}"
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            leaf_value_text_ctx(&w, &v, Some((&inputs, "dictado_global")))
+                .as_deref(),
+            Some("Modelo no descargado: Español (small, 38 MB)"));
+        assert_eq!(
+            resolve_path_templated(&v, "models.{dg-lang}.ready",
+                                   &inputs, "dictado_global"),
+            Some(&serde_json::json!(false)));
+    }
+
+    #[test]
     fn qr_svg_paths_become_module_rects() {
         // shape of qr_svg.py output: one subpath per dark module
         let rects = qr_rects("M4 4h1v1h-1zM5 4h1v1h-1zM10 4h1v1h-1z");
@@ -13577,6 +18545,20 @@ mod tests {
         assert_eq!(qr_rects("M 12 9 h 1 v 1 h -1 z").len(), 1);
         assert_eq!(qr_rects("M 12 9 h 1 v 1 h -1 z")[0].min,
                    egui::pos2(12.0, 9.0));
+    }
+
+    #[test]
+    fn cover_uv_centre_crops_longer_axis() {
+        // 320x180 capture into a 56x34 history thumb (object-fit
+        // cover): full height, centred horizontal crop.
+        let uv = cover_uv(egui::vec2(320.0, 180.0), egui::vec2(56.0, 34.0));
+        assert_eq!(uv.min.y, 0.0);
+        assert_eq!(uv.max.y, 1.0);
+        assert!(uv.min.x > 0.0 && uv.max.x < 1.0);
+        assert!((uv.width() - (56.0 / 34.0) / (320.0 / 180.0)).abs() < 0.001);
+        let same = cover_uv(egui::vec2(56.0, 34.0), egui::vec2(56.0, 34.0));
+        assert_eq!(same, egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
     }
 
     #[test]
@@ -13658,6 +18640,41 @@ mod tests {
         assert_eq!(mime_for_name("x.bin"), "application/octet-stream");
         assert_eq!(decode_base64(&encode_base64(&[0u8, 255, 128, 7])).unwrap(),
                    vec![0u8, 255, 128, 7]);
+    }
+
+    #[test]
+    fn table_cell_format_filter_and_data_templates() {
+        // Web template formats: toFixed percent, formatDisk, glyph.
+        assert_eq!(format_table_cell(&serde_json::json!(0), "{:.1}%"), "0.0%");
+        assert_eq!(format_table_cell(&serde_json::json!(12.34), "{:.1}%"), "12.3%");
+        assert_eq!(format_table_cell(&serde_json::json!(0), "{:bytes_rate}"), "-");
+        assert_eq!(format_table_cell(&serde_json::json!(2048), "{:bytes_rate}"),
+                   "2.0 KB/s");
+        assert_eq!(format_table_cell(&serde_json::json!(66839653), "{:bytes}"),
+                   "63.7 MB");
+        assert_eq!(format_table_cell(&serde_json::json!(9305), "{:duration}"),
+                   "2.6 h");
+        assert_eq!(format_table_cell(&serde_json::json!(7), "✕"), "✕");
+        assert_eq!(format_table_cell(&serde_json::json!("x"), ""), "x");
+        // Search field live-filter, case-insensitive.
+        let rows = vec![serde_json::json!({"name": "Firefox", "cpu": 1}),
+                        serde_json::json!({"name": "code", "cpu": 2})];
+        assert_eq!(filter_data_rows(rows.clone(), " fire ").len(), 1);
+        assert_eq!(filter_data_rows(rows.clone(), "").len(), 2);
+        assert_eq!(filter_data_rows(rows, "zzz").len(), 0);
+        // Button data templates: repeat item, then data-action value.
+        let item = serde_json::json!({"path": "/repo", "pid": 42});
+        assert_eq!(expand_data_templates(
+            &serde_json::json!({"path": "{path}"}), Some(&item), None),
+            serde_json::json!({"path": "/repo"}));
+        assert_eq!(expand_data_templates(
+            &serde_json::json!({"pid": "{pid}"}), Some(&item), None),
+            serde_json::json!({"pid": 42}));
+        let brief = serde_json::json!({"downloads": {"folder": "/dl"}});
+        assert_eq!(expand_data_templates(
+            &serde_json::json!({"path": "{downloads.folder}"}),
+            None, Some(&brief)),
+            serde_json::json!({"path": "/dl"}));
     }
 
     #[test]
@@ -13743,9 +18760,50 @@ mod tests {
         let cfg = WidgetDef { action: "get_config".into(), ..Default::default() };
         assert_eq!(build_widget_action_payload("meshy_downloader", &cfg, &inputs, None),
                    Some(("get_config".into(), None)));
+        // Form-helper payload: checkbox state under `check/<id>`
+        // sends a real bool; the number field keeps its JSON type.
+        inputs.insert("inbox_descargas/ib-folder".into(), "/tmp/dl".into());
+        inputs.insert("inbox_descargas/check/ib-type".into(), "1".into());
+        inputs.insert("inbox_descargas/check/ib-month".into(), "0".into());
+        inputs.insert("inbox_descargas/ib-inst".into(), "30".into());
+        let preview = WidgetDef {
+            action: "preview".into(), method: "POST".into(),
+            input_map: vec![("folder".into(), "ib-folder".into()),
+                            ("archive_by_type".into(), "ib-type".into()),
+                            ("archive_by_month".into(), "ib-month".into()),
+                            ("old_installers_days".into(), "ib-inst".into())],
+            json_inputs: vec!["archive_by_type".into(),
+                              "archive_by_month".into(),
+                              "old_installers_days".into()],
+            ..Default::default()
+        };
+        assert_eq!(build_widget_action_payload(
+            "inbox_descargas", &preview, &inputs, None),
+            Some(("preview".into(), Some(serde_json::json!({
+                "folder": "/tmp/dl", "archive_by_type": true,
+                "archive_by_month": false,
+                "old_installers_days": 30})))));
         let toggle_only = WidgetDef { toggle_state: "x".into(), ..Default::default() };
         assert_eq!(build_widget_action_payload("notes", &toggle_only, &inputs, None),
                    None);
+    }
+
+    #[test]
+    fn conditional_and_index_placeholders_render() {
+        let v = serde_json::json!({"all_pass": false, "level": 5,
+            "summary": "8/10 passed", "status": "PASS"});
+        assert_eq!(apply_item_template(
+            "{summary}{all_pass? \u{2014} All secure : \u{2014} Vulnerabilities found}", &v),
+            "8/10 passed \u{2014} Vulnerabilities found");
+        assert_eq!(apply_item_template("{status=='PASS'?\u{2713}:\u{2717}}", &v),
+                   "\u{2713}");
+        assert_eq!(apply_item_template(
+            "Level {level}: {level@Basic|Storage|User Files|Network|System|Admin}", &v),
+            "Level 5: Admin");
+        let ok = serde_json::json!({"all_pass": true, "status": "FAIL"});
+        assert_eq!(apply_item_template("{all_pass?yes:no}", &ok), "yes");
+        assert_eq!(apply_item_template("{status=='PASS'?\u{2713}:\u{2717}}", &ok),
+                   "\u{2717}");
     }
 
     #[test]
@@ -13753,6 +18811,53 @@ mod tests {
         let t = backdate(3600);
         assert!(t <= Instant::now());
         assert!(backdate(0) <= Instant::now());
+    }
+
+    #[test]
+    fn gradient_stops_and_centre_parse() {
+        // meshy viewer: flat first-stop fill lost the dark edges.
+        let g = parse_gradient(
+            "radial-gradient(circle at 50% 38%, #3b5168 0%, #2a3a4c 55%, #1f2c3a 100%)")
+            .expect("gradient");
+        assert!(g.radial);
+        assert_eq!(g.center, (0.5, 0.38));
+        assert_eq!(g.stops.len(), 3);
+        assert_eq!(g.color_at(0.0), egui::Color32::from_rgb(0x3b, 0x51, 0x68));
+        assert_eq!(g.color_at(1.0), egui::Color32::from_rgb(0x1f, 0x2c, 0x3a));
+        let lin = parse_gradient("linear-gradient(150deg, #171b23 0%, #12151b 100%)")
+            .expect("linear");
+        assert!(!lin.radial && lin.angle_deg == 150.0);
+        assert!(parse_gradient("#123456").is_none());
+    }
+
+    #[test]
+    fn absolute_static_position_follows_flex_parent() {
+        // Row canvas box, align+justify center: empty-state centred.
+        assert_eq!(absolute_static_offset(
+            "row", Some(Align::Center), Some(Justify::Center),
+            400.0, 300.0, 400.0, 40.0), (0.0, 130.0));
+        // Column: align is horizontal, justify vertical.
+        assert_eq!(absolute_static_offset(
+            "column", Some(Align::Center), Some(Justify::End),
+            400.0, 300.0, 100.0, 40.0), (150.0, 260.0));
+        // No centering declared: top-left, as before.
+        assert_eq!(absolute_static_offset(
+            "row", None, None, 400.0, 300.0, 100.0, 40.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn flex_basis_grows_from_its_base_size() {
+        // Buttons 28+28, time 80, seek basis 60 grow 1, volume 28;
+        // usable 600 -> seek absorbs the 376 leftover.
+        let widths = flex_row_widths(
+            &[Some(28.0), Some(28.0), Some(80.0), Some(60.0),
+              Some(28.0)],
+            &[0.0, 0.0, 0.0, 1.0, 0.0], 376.0);
+        assert_eq!(widths, vec![28.0, 28.0, 80.0, 436.0, 28.0]);
+        // Basis-free grow item starts from zero.
+        assert_eq!(flex_row_widths(&[Some(50.0), None],
+                                   &[0.0, 1.0], 150.0),
+                   vec![50.0, 150.0]);
     }
 
     #[test]
@@ -13773,6 +18878,42 @@ mod tests {
         let (_, text) = badge_payload(Some(&serde_json::json!("23 CONFLICTOS")),
                                       false);
         assert_eq!(text, "23 CONFLICTOS");
+    }
+
+    #[test]
+    fn textarea_rows_fit_the_allocated_box() {
+        // command_palette: 52px box, 5+5 padding, ~14.5px rows = 2
+        // rows like the web rows=2, not egui's 4-row default slab.
+        assert_eq!(text_edit_rows(52.0, 10.0, 14.5), 2);
+        assert_eq!(text_edit_rows(64.0, 8.0, 14.5), 3);
+        assert_eq!(text_edit_rows(160.0, 10.0, 14.5), 10);
+        assert_eq!(text_edit_rows(20.0, 10.0, 14.5), 1);
+        assert_eq!(text_edit_rows(52.0, 10.0, 0.0), 1);
+    }
+
+    #[test]
+    fn text_line_box_never_shaves_the_galley() {
+        // spotzero times: 11px font, line-height:1 -> 11px CSS box,
+        // native reserves the font row so the clip cannot shave it.
+        assert_eq!(text_line_box(11.0, Some(11.0)), 13.75);
+        assert_eq!(text_line_box(11.0, Some(16.5)), 16.5);
+        assert_eq!(text_line_box(12.0, None), 18.0);
+    }
+
+    #[test]
+    fn chart_value_text_matches_web_format_value() {
+        // Backend label wins over percent (RAM/GPU).
+        assert_eq!(chart_value_text(
+            &serde_json::json!({"percent": 91.0, "label": "91% 7.7/8.4G"}), ""),
+            "91% 7.7/8.4G");
+        assert_eq!(chart_value_text(
+            &serde_json::json!({"percent": 0, "label": "N/A"}), ""), "N/A");
+        // Object without label or format reads "--" (CPU/DISK web).
+        assert_eq!(chart_value_text(
+            &serde_json::json!({"percent": 42.5}), ""), "--");
+        assert_eq!(chart_value_text(
+            &serde_json::json!({"percent": 42.5}), "percent"), "42.5%");
+        assert_eq!(chart_value_text(&serde_json::json!(7), ""), "7");
     }
 }
 

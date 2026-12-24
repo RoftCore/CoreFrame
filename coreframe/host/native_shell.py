@@ -57,7 +57,7 @@ def find_native(env=None, repo_root=None):
 
 
 def launch(host='127.0.0.1', port=8420, extra_args=(), wait_for_server=None,
-           close_splash=None, trace=None):
+           close_splash=None, trace=None, on_window=None):
     """Spawn cf-native and block until it closes.
 
     Returns False when the binary is missing or cannot start (the caller may
@@ -91,6 +91,12 @@ def launch(host='127.0.0.1', port=8420, extra_args=(), wait_for_server=None,
             trace(f'native: launch failed: {exc}')
         return False
     try:
+        if on_window:
+            try:
+                on_window(proc)
+            except Exception as exc:
+                if trace:
+                    trace(f'native: window callback failed: {exc}')
         rc = proc.wait()
         if trace:
             trace(f'native: shell exited rc={rc}')

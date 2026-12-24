@@ -33,11 +33,385 @@
   "version": "1.0.0",
   "widgets": [
     {
-      "action": "get_state",
-      "id": "palette",
-      "label": "",
-      "type": "text"
+      "id": "__native_meta",
+      "type": "__native_meta",
+      "hide_header": true
+    },
+    {
+      "type": "column",
+      "id": "root",
+      "children": [
+        {
+          "type": "row",
+          "id": "head",
+          "children": [
+            {
+              "type": "heading",
+              "id": "title",
+              "label": "⌘ Command Palette",
+              "style": {
+                "font_size": 13,
+                "color": "#c8d6e5",
+                "bold": true
+              }
+            },
+            {
+              "type": "spacer",
+              "id": "sp",
+              "style": {
+                "grow": 1
+              }
+            },
+            {
+              "type": "paragraph",
+              "id": "counts",
+              "label": "",
+              "action": "get_state",
+              "value_path": "actions.$count",
+              "format": "{} acciones",
+              "style": {
+                "font_size": 9.5,
+                "color": "#7a8ba8"
+              }
+            }
+          ],
+          "style": {
+            "gap": 6,
+            "align": "center",
+            "height": 22
+          }
+        },
+        {
+          "type": "paragraph",
+          "id": "status",
+          "label": "Search actions, workspaces, vault and snippets without the mouse.",
+          "style": {
+            "font_size": 10,
+            "color": "#7a8ba8",
+            "height": 15
+          }
+        },
+        {
+          "type": "tabs",
+          "id": "tabs",
+          "children": [
+            {
+              "type": "column",
+              "id": "tab_act",
+              "children": [
+                {
+                  "type": "tiles",
+                  "id": "cp_actions",
+                  "action": "get_state",
+                  "data_key": "actions",
+                  "style": {
+                    "grow": 1,
+                    "columns": 1,
+                    "gap": 4,
+                    "tile_gap": 2,
+                    "tile_height": 26,
+                    "item_layout": "row",
+                    "row_inline": true,
+                    "tile_padding": "2px 6px",
+                    "tile_bg": "rgba(255,255,255,0.02)",
+                    "tile_border": "#1a1a3e",
+                    "tile_radius": 4,
+                    "tile_icon": "zap",
+                    "tile_icon_size": 11,
+                    "tile_icon_color": "#00d4ff",
+                    "title_template": "{title}",
+                    "subtitle_template": "{hint}",
+                    "tile_title_size": 11,
+                    "tile_sub_size": 9.5,
+                    "tile_sub_color": "#7a8ba8"
+                  },
+                  "item_action": "run_action",
+                  "item_payload": {
+                    "id": "{id}"
+                  }
+                },
+                {
+                  "type": "paragraph",
+                  "id": "hotkeys",
+                  "label": "Atajos globales Alt+Space / Ctrl+K: shell web.",
+                  "style": {
+                    "font_size": 9,
+                    "color": "#7a8ba8",
+                    "height": 14
+                  }
+                }
+              ],
+              "style": {
+                "gap": 4,
+                "grow": 1
+              },
+              "label": "Acciones"
+            },
+            {
+              "type": "column",
+              "id": "tab_clip",
+              "children": [
+                {
+                  "type": "row",
+                  "id": "save_row",
+                  "children": [
+                    {
+                      "type": "field",
+                      "id": "cp_text",
+                      "placeholder": "Pega o escribe texto para guardar en el vault…",
+                      "style": {
+                        "height": 26,
+                        "radius": 4,
+                        "font_size": 10.5,
+                        "bg": "#141428",
+                        "border": "1px solid #2a2a5e",
+                        "color": "#c8d6e5",
+                        "flex": "1 1 0%"
+                      }
+                    },
+                    {
+                      "type": "button",
+                      "id": "save",
+                      "label": "Guardar",
+                      "action": "clipboard_add",
+                      "method": "POST",
+                      "inputs": {
+                        "text": "cp_text"
+                      },
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10,
+                        "mono": false,
+                        "bg": "rgba(0,212,255,0.12)",
+                        "border": "1px solid #0d6b85",
+                        "color": "#00d4ff"
+                      }
+                    }
+                  ],
+                  "style": {
+                    "gap": 4,
+                    "align": "center",
+                    "height": 26
+                  }
+                },
+                {
+                  "type": "row",
+                  "id": "filter_row",
+                  "children": [
+                    {
+                      "type": "field",
+                      "id": "cp_filter",
+                      "placeholder": "Buscar en el vault…",
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10.5,
+                        "bg": "#141428",
+                        "border": "1px solid #2a2a5e",
+                        "color": "#c8d6e5",
+                        "flex": "1 1 0%"
+                      }
+                    },
+                    {
+                      "type": "button",
+                      "id": "clear",
+                      "label": "Limpiar (fija)",
+                      "action": "clipboard_clear",
+                      "method": "POST",
+                      "data": {},
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10,
+                        "mono": false,
+                        "bg": "#141428",
+                        "border": "1px solid #2a2a5e",
+                        "color": "#c8d6e5"
+                      }
+                    }
+                  ],
+                  "style": {
+                    "gap": 4,
+                    "align": "center",
+                    "height": 24
+                  }
+                },
+                {
+                  "type": "tiles",
+                  "id": "cp_clip",
+                  "action": "get_state",
+                  "data_key": "clipboard",
+                  "style": {
+                    "grow": 1,
+                    "columns": 1,
+                    "gap": 2,
+                    "tile_gap": 2,
+                    "tile_height": 30,
+                    "item_layout": "row",
+                    "row_inline": true,
+                    "tile_padding": "3px 6px",
+                    "tile_bg": "rgba(255,255,255,0.02)",
+                    "tile_border": "#1a1a3e",
+                    "tile_radius": 4,
+                    "tile_icon": "clipboard",
+                    "tile_icon_size": 12,
+                    "tile_icon_color": "#7a8ba8",
+                    "title_template": "{text:preview50}",
+                    "subtitle_template": "{pinned:bool}",
+                    "tile_title_size": 10.5,
+                    "tile_sub_size": 9.5,
+                    "empty_text": "Vault vacío."
+                  },
+                  "filter_input": "cp_filter",
+                  "item_action": "set_clipboard",
+                  "item_payload": {
+                    "text": "{text}"
+                  },
+                  "delete_action": "clipboard_delete",
+                  "delete_field": "id"
+                }
+              ],
+              "style": {
+                "gap": 5,
+                "grow": 1
+              },
+              "label": "Portapapeles"
+            },
+            {
+              "type": "column",
+              "id": "tab_snip",
+              "children": [
+                {
+                  "type": "row",
+                  "id": "r1",
+                  "children": [
+                    {
+                      "type": "field",
+                      "id": "sn_title",
+                      "placeholder": "Título",
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10.5,
+                        "bg": "#141428",
+                        "border": "1px solid #2a2a5e",
+                        "color": "#c8d6e5",
+                        "flex": "1 1 0%"
+                      }
+                    },
+                    {
+                      "type": "field",
+                      "id": "sn_trig",
+                      "placeholder": "Trigger (;sign)",
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10.5,
+                        "bg": "#141428",
+                        "border": "1px solid #2a2a5e",
+                        "color": "#c8d6e5",
+                        "flex": "1 1 0%"
+                      }
+                    }
+                  ],
+                  "style": {
+                    "gap": 4,
+                    "align": "center",
+                    "height": 24
+                  }
+                },
+                {
+                  "type": "textarea",
+                  "id": "sn_body",
+                  "placeholder": "Texto del snippet…",
+                  "style": {
+                    "height": 44,
+                    "font_size": 11
+                  }
+                },
+                {
+                  "type": "row",
+                  "id": "r2",
+                  "children": [
+                    {
+                      "type": "button",
+                      "id": "add",
+                      "label": "Crear snippet",
+                      "action": "snippet_create",
+                      "method": "POST",
+                      "inputs": {
+                        "title": "sn_title",
+                        "trigger": "sn_trig",
+                        "body": "sn_body"
+                      },
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10,
+                        "mono": false,
+                        "bg": "rgba(0,212,255,0.12)",
+                        "border": "1px solid #0d6b85",
+                        "color": "#00d4ff"
+                      }
+                    }
+                  ],
+                  "style": {
+                    "gap": 4,
+                    "height": 24
+                  }
+                },
+                {
+                  "type": "tiles",
+                  "id": "cp_snip",
+                  "action": "get_state",
+                  "data_key": "snippets",
+                  "style": {
+                    "grow": 1,
+                    "columns": 1,
+                    "gap": 2,
+                    "tile_gap": 2,
+                    "tile_height": 28,
+                    "item_layout": "row",
+                    "row_inline": true,
+                    "tile_padding": "3px 6px",
+                    "tile_bg": "rgba(255,255,255,0.02)",
+                    "tile_border": "#1a1a3e",
+                    "tile_radius": 4,
+                    "tile_icon": "code",
+                    "tile_icon_size": 12,
+                    "tile_icon_color": "#00d4ff",
+                    "title_field": "title",
+                    "subtitle_field": "trigger",
+                    "tile_title_size": 10.5,
+                    "tile_sub_size": 9.5,
+                    "empty_text": "Sin snippets."
+                  },
+                  "item_action": "set_clipboard",
+                  "item_payload": {
+                    "text": "{body}"
+                  },
+                  "delete_action": "snippet_delete",
+                  "delete_field": "id"
+                }
+              ],
+              "style": {
+                "gap": 5,
+                "grow": 1
+              },
+              "label": "Snippets"
+            }
+          ],
+          "style": {
+            "grow": 1
+          }
+        }
+      ],
+      "style": {
+        "gap": 6
+      }
     }
   ],
-  "eager_assets": true
+  "eager_assets": true,
+  "hide_header": true
 }

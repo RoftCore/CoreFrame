@@ -16,6 +16,8 @@ def _ext_payload(ext_id, cfg, perm_info, **extra):
         'category': cfg.get('category', 'general'),
         'menu_items': cfg.get('menu_items', []),
         'widgets': cfg.get('widgets', []),
+        'hide_header': cfg.get('hide_header', False),
+        'dialogs': cfg.get('dialogs', {}),
         'grid_size': cfg.get('grid_size'),
         'overlayable': cfg.get('overlayable', False),
         'keep_alive': cfg.get('keep_alive', True),

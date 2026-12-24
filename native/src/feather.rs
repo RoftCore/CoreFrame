@@ -98,19 +98,56 @@ pub fn draw(p: &egui::Painter, name: &str, c: egui::Pos2, size: f32,
     }
 }
 
+/// Draw a feather icon squeezed into a w×h box: a flex item svg
+/// shrinks to the button content box on the web (30px button with
+/// 10px side padding paints a 10×16 glyph), never overflowing it.
+pub fn draw_wh(p: &egui::Painter, name: &str, c: egui::Pos2,
+               w: f32, h: f32, color: egui::Color32) -> bool {
+    match svg(name) {
+        Some(markup) => { draw_svg_wh(p, markup, c, w, h, color); true }
+        None => false,
+    }
+}
+
 /// Draw raw feather SVG inner markup centred at `c`.
 pub fn draw_svg(p: &egui::Painter, markup: &str, c: egui::Pos2, size: f32,
                 color: egui::Color32) {
-    let s = size / 24.0;
-    let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * s, (y - 12.0) * s);
+    draw_svg_wh(p, markup, c, size, size, color);
+}
+
+pub fn draw_svg_wh(p: &egui::Painter, markup: &str, c: egui::Pos2,
+                   w: f32, h: f32, color: egui::Color32) {
+    let (sx, sy) = (w / 24.0, h / 24.0);
+    let s = sx.min(sy);
+    let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * sx, (y - 12.0) * sy);
     // feather stroke-width 2 in viewBox units, round caps and joins
     let st = egui::Stroke::new(2.0 * s, color);
     let stroke_line = |pts: &[(f32, f32)]| {
-        for w in pts.windows(2) {
-            p.line_segment([pt(w[0].0, w[0].1), pt(w[1].0, w[1].1)], st);
+        // ONE stroked path per polyline, never a segment + filled
+        // circle per point: flattened arcs are dense (24 steps over a
+        // couple of viewBox units), so at a 12px glyph hundreds of
+        // overlapping AA fringes saturate opaque and a thin outline
+        // (settings gear) paints as a solid blob ~3px thick where the
+        // web stroke is 1px. Round caps are two endpoint circles.
+        let mut points: Vec<egui::Pos2> =
+            pts.iter().map(|q| pt(q.0, q.1)).collect();
+        if points.len() < 2 {
+            if let Some(c) = points.first() {
+                p.circle_filled(*c, s, color);
+            }
+            return;
         }
-        for q in pts {
-            p.circle_filled(pt(q.0, q.1), s, color);
+        let closed = points.len() > 2
+            && points.first().zip(points.last())
+                .is_some_and(|(a, b)| a.distance(*b) < 0.01);
+        if closed {
+            points.pop();
+            p.add(egui::Shape::closed_line(points, st));
+        } else {
+            let (a, b) = (points[0], points[points.len() - 1]);
+            p.add(egui::Shape::line(points, st));
+            p.circle_filled(a, s, color);
+            p.circle_filled(b, s, color);
         }
     };
     for tag in markup.split('<').skip(1) {
