@@ -58,12 +58,13 @@ function _createExtensionCardInner(ext) {
 
   el.style.overflow = 'hidden';
 
-  const header = document.createElement('div');
+  let header = document.createElement('div');
   header.className = 'widget-header';
   const headerText = document.createElement('span');
   headerText.textContent = name || extId;
   header.appendChild(headerText);
-  el.appendChild(header);
+  // Declarative full-card layouts can drop the header like custom CSS does.
+  if (ext.hide_header !== true) el.appendChild(header);
 
   const body = document.createElement('div');
   body.className = 'widget-body';
@@ -71,6 +72,7 @@ function _createExtensionCardInner(ext) {
   if (widgets && widgets.length > 0) {
     for (const wDef of widgets) {
       try {
+        if (wDef && wDef.type === '__native_meta') continue;
         const sub = createSubWidget(wDef, extId);
         body.appendChild(sub);
       } catch (e) {

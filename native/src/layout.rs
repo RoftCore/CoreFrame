@@ -11,6 +11,7 @@
 //! PUT /api/scenes/<id>/widgets + POST /api/scenes/activate instead.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,26 +47,15 @@ fn wp(col: usize, row: usize, w: usize, h: usize) -> WidgetPos {
     WidgetPos { col, row, w, h, hidden: false }
 }
 
-/// The reference dashboard (same spans the visual-parity pass used),
-/// shown offline and used to seed a first local state.
+/// Empty default scene for offline/first-run state. The native shell must
+/// not know any extension: the host supplies the real installed layout,
+/// and a fresh offline state simply has no cards yet.
 pub fn default_scene() -> Scene {
     Scene {
         id: "default".into(), name: "Main".into(), label: "home".into(),
         image: None,
         cols: 12, rows: 6,
-        widgets: vec![
-            ("console".into(), wp(0, 0, 5, 4)),
-            ("image_gallery".into(), wp(5, 0, 4, 3)),
-            ("process_manager".into(), wp(9, 0, 3, 3)),
-            ("ideas_canvas".into(), wp(5, 3, 3, 2)),
-            ("metadata_stripper".into(), wp(8, 3, 2, 2)),
-            ("notes".into(), wp(10, 3, 2, 1)),
-            ("vault_manager".into(), wp(10, 4, 2, 2)),
-            ("system_monitor".into(), wp(0, 5, 2, 1)),
-            ("spotify_downloader".into(), wp(2, 5, 2, 1)),
-            ("fortune_cookie".into(), wp(4, 5, 2, 1)),
-            ("network_monitor".into(), wp(6, 5, 2, 1)),
-        ],
+        widgets: Vec::new(),
     }
 }
 
@@ -181,62 +171,133 @@ pub fn save_local(scenes: &[Scene], active: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
+/// Chart history lives beside the native state file, mirroring the web
+/// shell's localStorage copy so a restart does not empty every chart.
+pub fn chart_history_path() -> PathBuf {
+    state_path().with_file_name("cf-native-chart-history.json")
+}
+
+pub fn sanitize_chart_history(
+    raw: HashMap<String, Vec<f32>>,
+) -> HashMap<String, Vec<f32>> {
+    raw.into_iter()
+        .filter_map(|(key, values)| {
+            let mut clean: Vec<f32> = values.into_iter()
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 100.0))
+                .collect();
+            if clean.len() > 30 {
+                clean.drain(..clean.len() - 30);
+            }
+            (!key.is_empty() && !clean.is_empty()).then_some((key, clean))
+        })
+        .collect()
+}
+
+pub fn load_chart_history() -> HashMap<String, Vec<f32>> {
+    let Ok(text) = std::fs::read_to_string(chart_history_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&text)
+        .map(sanitize_chart_history)
+        .unwrap_or_default()
+}
+
+pub fn save_chart_history(
+    history: &HashMap<String, Vec<f32>>,
+) -> std::io::Result<()> {
+    let path = chart_history_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let clean = sanitize_chart_history(history.clone());
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(&clean).unwrap_or_default())?;
+    std::fs::rename(&tmp, &path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn scene_with(widgets: &[(&str, usize, usize, usize, usize)]) -> Scene {
+        Scene {
+            id: "t".into(), name: "T".into(), label: "home".into(),
+            image: None, cols: 12, rows: 6,
+            widgets: widgets.iter()
+                .map(|(id, c, r, w, h)| (id.to_string(), wp(*c, *r, *w, *h)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn default_scene_has_no_extension_knowledge() {
+        let sc = default_scene();
+        assert!(sc.widgets.is_empty());
+        assert_eq!((sc.cols, sc.rows), (12, 6));
+    }
+
     #[test]
     fn move_to_free_cell_and_clamp() {
-        let mut sc = default_scene();
-        assert!(try_move(&mut sc, "notes", 8, 5));
-        assert_eq!(sc.pos_of("notes").unwrap().col, 8);
-        // Clamped inside the 12x6 grid (notes is 2x1).
-        let mut lone = Scene {
-            id: "t".into(), name: "T".into(), label: "home".into(),
-            image: None,
-            cols: 12, rows: 6,
-            widgets: vec![("notes".into(), wp(0, 0, 2, 1))],
-        };
-        assert!(try_move(&mut lone, "notes", 99, 99));
-        let p = lone.pos_of("notes").unwrap();
+        let mut sc = scene_with(&[("a", 0, 0, 2, 1)]);
+        assert!(try_move(&mut sc, "a", 8, 5));
+        assert_eq!(sc.pos_of("a").unwrap().col, 8);
+        // Clamped inside the 12x6 grid (a is 2x1).
+        assert!(try_move(&mut sc, "a", 99, 99));
+        let p = sc.pos_of("a").unwrap();
         assert_eq!((p.col, p.row), (10, 5));
     }
 
     #[test]
     fn swap_same_size_cards() {
-        let mut sc = default_scene();
-        // system_monitor (2x1 at 0,5) onto fortune_cookie (2x1 at 4,5).
-        assert!(try_move(&mut sc, "system_monitor", 4, 5));
-        assert_eq!(sc.pos_of("system_monitor").unwrap().col, 4);
-        assert_eq!(sc.pos_of("fortune_cookie").unwrap().col, 0);
+        let mut sc = scene_with(&[("left", 0, 5, 2, 1), ("right", 4, 5, 2, 1)]);
+        assert!(try_move(&mut sc, "left", 4, 5));
+        assert_eq!(sc.pos_of("left").unwrap().col, 4);
+        assert_eq!(sc.pos_of("right").unwrap().col, 0);
     }
 
     #[test]
     fn refuse_overlap_with_different_size() {
-        let mut sc = default_scene();
-        // notes (2x1) onto console (5x4): refused, layout untouched.
-        assert!(!try_move(&mut sc, "notes", 1, 1));
-        assert_eq!(sc.pos_of("notes").unwrap(), wp(10, 3, 2, 1));
+        let mut sc = scene_with(&[("small", 10, 3, 2, 1), ("big", 0, 0, 5, 4)]);
+        // small (2x1) onto big (5x4): refused, layout untouched.
+        assert!(!try_move(&mut sc, "small", 1, 1));
+        assert_eq!(sc.pos_of("small").unwrap(), wp(10, 3, 2, 1));
         // No-op move is not a change.
-        assert!(!try_move(&mut sc, "notes", 10, 3));
+        assert!(!try_move(&mut sc, "small", 10, 3));
     }
 
     #[test]
     fn widget_state_round_trip_is_host_shaped() {
-        let mut scene = default_scene();
+        let mut scene = scene_with(&[("a", 0, 0, 5, 4), ("b", 6, 5, 2, 1)]);
+        scene.id = "default".into();
         scene.image = Some("/api/scenes/image/scene_img_1.png".into());
         let scenes = vec![scene];
         let v = to_widget_state(&scenes, "default");
         // 1-based on disk, like the real widget_state.json.
-        assert_eq!(v["scenes"]["default"]["widgets"]["console"]["col"], 1);
+        assert_eq!(v["scenes"]["default"]["widgets"]["a"]["col"], 1);
         assert_eq!(v["activeScene"], "default");
         let (back, active) = from_widget_state(&v).unwrap();
         assert_eq!(active, "default");
-        assert_eq!(back[0].widgets.len(), 11);
-        assert_eq!(back[0].pos_of("network_monitor").unwrap(), wp(6, 5, 2, 1));
+        assert_eq!(back[0].widgets.len(), 2);
+        assert_eq!(back[0].pos_of("b").unwrap(), wp(6, 5, 2, 1));
         // The uploaded button image survives an offline save (it used to
         // be rewritten as null).
         assert_eq!(back[0].image.as_deref(),
                    Some("/api/scenes/image/scene_img_1.png"));
+    }
+
+    #[test]
+    fn chart_history_is_sanitized_and_capped_like_web() {
+        let mut raw = HashMap::new();
+        raw.insert("ext\0cpu".to_string(),
+                   (0..35).map(|i| i as f32).collect::<Vec<_>>());
+        raw.insert("ext\0ram".to_string(),
+                   vec![-5.0, f32::NAN, 50.0, f32::INFINITY, 125.0]);
+        raw.insert("".to_string(), vec![1.0]);
+        let clean = sanitize_chart_history(raw);
+        assert_eq!(clean["ext\0cpu"].len(), 30);
+        assert_eq!(clean["ext\0cpu"][0], 5.0);
+        assert_eq!(clean["ext\0ram"], vec![0.0, 50.0, 100.0]);
+        assert!(!clean.contains_key(""));
     }
 }

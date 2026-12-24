@@ -108,6 +108,9 @@ pub struct WidgetDef {
     /// Button click flips a local UI state key (for inline forms).
     pub toggle_state: String,
     pub default_value: String,
+    /// Web `autofocus` attribute: request keyboard focus when the
+    /// control first appears (process filter paints its :focus ring).
+    pub autofocus: bool,
     /// Opens a manifest top-level dialog (`dialogs.<id>`); `close_dialog`
     /// closes the active extension dialog.
     pub open_dialog: String,
@@ -144,8 +147,11 @@ pub struct WidgetDef {
     /// Tiles: store this item field (e.g. `tracks`) in `slot` on click
     /// without calling a backend action (local playlists).
     pub slot_from_item: String,
-    /// Tiles: live-filter items by a sibling field widget id.
+    /// Tiles/data_table/repeat: live-filter items by a sibling field id.
     pub filter_input: String,
+    /// Button `data` templates (`{downloads.folder}`) resolve against
+    /// this action's current value when no repeat item is in scope.
+    pub data_from_action: String,
     /// Button: run the action again (debounced) whenever one of its
     /// `input_map` inputs changes, for autosaving editors.
     pub auto_run: bool,
@@ -186,6 +192,9 @@ pub struct WidgetDef {
     /// with `cell_color_path` as a `{key}`/`{index}` template into it.
     pub cell_color_action: String,
     pub cell_color_path: String,
+    /// `image_grid`: same source as colour, text shown when a cell has no image.
+    pub cell_label_action: String,
+    pub cell_label_path: String,
     /// Field prefill from a shared slot on first use (`value_path`/`format`).
     pub default_from_slot: String,
     /// Body keys whose input text is parsed as JSON before sending.
@@ -200,6 +209,26 @@ pub struct WidgetDef {
     pub confirm_text: String,
     /// Action body keys filled from the `from_slot` value (`{body_key: path}`).
     pub slot_payload: Vec<(String, String)>,
+    /// Local-only action (`reset` clears slots/inputs, no backend call).
+    pub local_action: String,
+    /// Web `disabled` attribute: dimmed, clicks do not fire.
+    pub disabled: bool,
+    /// Press-and-hold button (web pointerdown/pointerup): `press_action`
+    /// runs when the pointer goes down on the button, `release_action`
+    /// when it comes back up or leaves the button while held. The
+    /// converter emits these instead of `action` for hold-to-talk style
+    /// controls, e.g. {"press_action": "start_recording",
+    /// "release_action": "stop_recording", "method": "POST",
+    /// "inputs": {"lang": "dg-lang"}}. `press_data`/`release_data`
+    /// override the shared `data` payload per phase when present.
+    pub press_action: String,
+    pub release_action: String,
+    pub press_data: Value,
+    pub release_data: Value,
+    /// Inline painted runs inside a button label (`Open palette
+    /// <kbd>Alt+Space</kbd>`): (text, style) per run, chip boxes
+    /// painted from the run style. Empty = plain `label`.
+    pub label_segments: Vec<(String, Value)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -207,6 +236,9 @@ pub struct DialogDef {
     pub title: String,
     pub width: f32,
     pub height: f32,
+    /// Panel height as % of screen height (web `height:70vh`); when set,
+    /// width/height describe the modal outer box like the web shell.
+    pub height_vh: f32,
     pub widgets: Vec<WidgetDef>,
 }
 
@@ -273,9 +305,15 @@ pub struct Extension {
     /// Manifest `hide_header`: custom full-card layouts (web hides the
     /// header via extension CSS) start at the body box instead of below it.
     pub hide_header: bool,
+    /// `__native_meta.full_bleed`: the extension strips the host card
+    /// chrome in CSS (`.widget-extension.ext-<id> { padding: 0 }`), so
+    /// its surface starts at the card edge with no card paint under it.
+    pub full_bleed: bool,
     /// Manifest `overlayable`: z-index 5 under normal cards (11),
     /// 50 in edit mode (widget-control.css).
     pub overlayable: bool,
+    /// Widgets the web JS appends to `.widget-header` (e.g. reset).
+    pub header_widgets: Vec<WidgetDef>,
 }
 
 #[derive(Clone, Debug)]
@@ -961,12 +999,17 @@ fn parse_widget(w: &Value) -> WidgetDef {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             }).unwrap_or_default(),
+        autofocus: w.get("autofocus").and_then(|v| v.as_bool())
+            .unwrap_or(false),
         open_dialog: str_of(w, "open_dialog"),
         close_dialog: w.get("close_dialog").and_then(|v| v.as_bool())
             .unwrap_or(false),
         fill_input: str_of(w, "fill_input"),
         fill_value_path: str_of(w, "fill_value_path"),
         window_action: str_of(w, "window_action"),
+        local_action: str_of(w, "local_action"),
+        disabled: w.get("disabled").and_then(|v| v.as_bool())
+            .unwrap_or(false),
         audio_action: str_of(w, "audio_action"),
         play_action: str_of(w, "play_action"),
         row_action: str_of(w, "row_action"),
@@ -984,6 +1027,7 @@ fn parse_widget(w: &Value) -> WidgetDef {
         delete_batch: w.get("delete_batch").and_then(|v| v.as_bool())
             .unwrap_or(false),
         filter_input: str_of(w, "filter_input"),
+        data_from_action: str_of(w, "data_from_action"),
         auto_run: w.get("auto_run").and_then(|v| v.as_bool())
             .unwrap_or(false),
         select_key: str_of(w, "select_key"),
@@ -1007,6 +1051,8 @@ fn parse_widget(w: &Value) -> WidgetDef {
         path_input: str_of(w, "path_input"),
         cell_color_action: str_of(w, "cell_color_action"),
         cell_color_path: str_of(w, "cell_color_path"),
+        cell_label_action: str_of(w, "cell_label_action"),
+        cell_label_path: str_of(w, "cell_label_path"),
         default_from_slot: str_of(w, "default_from_slot"),
         json_inputs: w.get("json_inputs").and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -1018,6 +1064,23 @@ fn parse_widget(w: &Value) -> WidgetDef {
             .map(|obj| obj.iter().map(|(k, v)| (
                 k.clone(), v.as_str().unwrap_or("").to_string()
             )).collect()).unwrap_or_default(),
+        press_action: {
+            let a = str_of(w, "press_action");
+            if a.is_empty() { str_of(w, "on_press") } else { a }
+        },
+        release_action: {
+            let a = str_of(w, "release_action");
+            if a.is_empty() { str_of(w, "on_release") } else { a }
+        },
+        press_data: w.get("press_data").cloned().unwrap_or(Value::Null),
+        release_data: w.get("release_data").cloned().unwrap_or(Value::Null),
+        label_segments: w.get("label_segments")
+            .and_then(|s| s.as_array())
+            .map(|list| list.iter().filter_map(|seg| {
+                let text = seg.get("text")?.as_str()?.to_string();
+                Some((text, seg.get("style").cloned()
+                    .unwrap_or(Value::Null)))
+            }).collect()).unwrap_or_default(),
     }
 }
 
@@ -1031,6 +1094,8 @@ fn parse_dialogs(v: Option<&Value>) -> HashMap<String, DialogDef> {
                     .unwrap_or(360.0) as f32,
                 height: d.get("height").and_then(|h| h.as_f64())
                     .unwrap_or(300.0) as f32,
+                height_vh: d.get("height_vh").and_then(|h| h.as_f64())
+                    .unwrap_or(0.0) as f32,
                 widgets: d.get("widgets").and_then(|w| w.as_array())
                     .map(|list| list.iter().map(parse_widget).collect())
                     .unwrap_or_default(),
@@ -1106,8 +1171,19 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                     dialogs.entry(k).or_insert(v);
                 }
             }
+            let header_widgets: Vec<WidgetDef> = e.get("header_widgets")
+                .and_then(|x| x.as_array())
+                .or_else(|| meta.as_ref()
+                    .and_then(|m| m.get("header_widgets"))
+                    .and_then(|x| x.as_array()))
+                .map(|list| list.iter().map(parse_widget).collect())
+                .unwrap_or_default();
             let hide_header = e.get("hide_header").and_then(|v| v.as_bool())
                 .or_else(|| meta.as_ref().and_then(|m| m.get("hide_header"))
+                    .and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+            let full_bleed = e.get("full_bleed").and_then(|v| v.as_bool())
+                .or_else(|| meta.as_ref().and_then(|m| m.get("full_bleed"))
                     .and_then(|v| v.as_bool()))
                 .unwrap_or(false);
             out.push(Extension {
@@ -1157,6 +1233,8 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
                 grid_h: e.get("grid_size").and_then(|g| g.get("h"))
                     .and_then(|n| n.as_u64()).unwrap_or(2) as usize,
                 hide_header,
+                full_bleed,
+                header_widgets,
                 overlayable: e.get("overlayable")
                     .and_then(|n| n.as_bool()).unwrap_or(false),
             });
@@ -1404,6 +1482,25 @@ mod tests {
                    "bad zip");
         assert_eq!(error_from_bytes(b"PK\x03\x04", 500),
                    "host answered HTTP 500");
+    }
+
+    #[test]
+    fn parses_button_label_segments() {
+        let ext = parse_extensions(&json!({
+            "demo":{"name":"Demo","widgets":[
+                {"id":"open","type":"button",
+                 "label":"Open palette Alt+Space Ctrl+K",
+                 "label_segments":[
+                    {"text":"Open palette"},
+                    {"text":"Alt+Space","style":{"bg":"rgba(0,0,0,.4)",
+                        "border":"1px solid rgba(255,255,255,.2)",
+                        "radius":3,"padding":"1px 5px","font_size":10}},
+                    {"text":"Ctrl+K","style":{"bg":"rgba(0,0,0,.4)"}}]}
+            ]}}));
+        let btn = &ext[0].widgets[0];
+        assert_eq!(btn.label_segments.len(), 3);
+        assert_eq!(btn.label_segments[1].0, "Alt+Space");
+        assert_eq!(btn.label_segments[1].1["font_size"], 10);
     }
 
     #[test]

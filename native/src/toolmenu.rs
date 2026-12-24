@@ -237,7 +237,7 @@ impl App {
         }
         self.restarting = true;
         for entry in self.values.values_mut() {
-            entry.fetched = Instant::now() - Duration::from_secs(3600);
+            entry.fetched = crate::backdate(3600);
             entry.inflight = false;
         }
         self.toast("restarting host\u{2026}".into());
@@ -262,7 +262,7 @@ impl App {
             ("restart", Ok(_)) => {
                 self.restarting = false;
                 self.connected = false;
-                self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                self.last_snapshot = crate::backdate(60);
                 self.toast("host restarting, reconnecting\u{2026}".into());
             }
             ("restart", Err(e)) => {
@@ -297,18 +297,18 @@ impl App {
             ("provider-exts", Err(e)) => self.provider_error = Some(e),
             ("provider-install", Ok(_)) => {
                 self.toast("installing via provider\u{2026}".into());
-                self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                self.last_snapshot = crate::backdate(60);
             }
             ("install-file", Ok(v)) => {
                 let name = v.get("name").and_then(|n| n.as_str())
                     .unwrap_or("extension");
                 self.toast(format!("installing {name}\u{2026}"));
-                self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                self.last_snapshot = crate::backdate(60);
                 self.close_toolmenu();
             }
             ("ext", Ok(_)) => {
                 self.toast("extension updated".into());
-                self.last_snapshot = Instant::now() - Duration::from_secs(60);
+                self.last_snapshot = crate::backdate(60);
             }
             ("package", Ok(_)) => {}
             (_, Err(e)) => self.toast(format!("{}: {e}", msg.kind)),

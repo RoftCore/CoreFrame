@@ -1,19 +1,186 @@
 {
-  "permissions": { "level": "storage" },
+  "permissions": {
+    "level": "storage",
+    "requires": [],
+    "mediated": false,
+    "escalation": {}
+  },
   "id": "fortune_cookie",
   "name": "Fortune Cookie",
   "icon": "circle",
   "description": "Random fortunes and witty quotes at a click",
-  "platforms": ["windows", "linux"],
+  "platforms": [
+    "windows",
+    "linux"
+  ],
   "version": "1.1",
   "author": "RoftCore",
   "category": "fun",
   "overlayable": false,
-  "grid_size": { "w": 2, "h": 1 },
-  "js_modules": ["script.js"],
-  "css_modules": ["style.css"],
+  "grid_size": {
+    "w": 2,
+    "h": 1
+  },
+  "js_modules": [
+    "script.js"
+  ],
+  "css_modules": [
+    "style.css"
+  ],
   "refresh_interval": 0,
   "widgets": [
-    { "id": "fortune", "type": "text", "label": "", "action": "get_fortune" }
-  ]
+    {
+      "id": "__native_meta",
+      "type": "__native_meta",
+      "hide_header": true,
+      "dialogs": {
+        "lang": {
+          "title": "Language",
+          "width": 280,
+          "height": 130,
+          "widgets": [
+            {
+              "type": "column",
+              "id": "dlg_lang",
+              "children": [
+                {
+                  "type": "paragraph",
+                  "id": "lbl",
+                  "label": "Idioma del fortune cookie",
+                  "style": {
+                    "font_size": 11,
+                    "color": "#7a8ba8"
+                  }
+                },
+                {
+                  "type": "row",
+                  "id": "r",
+                  "children": [
+                    {
+                      "type": "button",
+                      "id": "en",
+                      "label": "English",
+                      "action": "set_language",
+                      "method": "POST",
+                      "data": {
+                        "language": "en"
+                      },
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10,
+                        "mono": false,
+                        "bg": "rgba(0,212,255,0.12)",
+                        "border": "1px solid #0d6b85",
+                        "color": "#00d4ff",
+                        "flex": 1
+                      },
+                      "close_dialog": true
+                    },
+                    {
+                      "type": "button",
+                      "id": "es",
+                      "label": "Español",
+                      "action": "set_language",
+                      "method": "POST",
+                      "data": {
+                        "language": "es"
+                      },
+                      "style": {
+                        "height": 24,
+                        "radius": 4,
+                        "font_size": 10,
+                        "mono": false,
+                        "bg": "rgba(0,212,255,0.12)",
+                        "border": "1px solid #0d6b85",
+                        "color": "#00d4ff",
+                        "flex": 1
+                      },
+                      "close_dialog": true
+                    }
+                  ],
+                  "style": {
+                    "gap": 6,
+                    "height": 26
+                  }
+                }
+              ],
+              "style": {
+                "gap": 8,
+                "padding": 2
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "column",
+      "id": "root",
+      "children": [
+        {
+          "type": "paragraph",
+          "id": "fortune",
+          "label": "Click Crack for wisdom...",
+          "action": "get_fortune",
+          "style": {
+            "font_size": 13.5,
+            "color": "#ffd166",
+            "height": 70,
+            "text_align": "center"
+          }
+        },
+        {
+          "type": "row",
+          "id": "actions",
+          "children": [
+            {
+              "type": "button",
+              "id": "crack",
+              "label": "Crack",
+              "action": "get_fortune",
+              "method": "GET",
+              "style": {
+                "height": 26,
+                "radius": 4,
+                "font_size": 11,
+                "mono": false,
+                "bg": "rgba(255,187,0,0.08)",
+                "border": "1px solid #7a5a12",
+                "color": "#ffd166",
+                "width": 96
+              }
+            },
+            {
+              "type": "icon_button",
+              "id": "lang",
+              "icon": "settings",
+              "open_dialog": "lang",
+              "style": {
+                "width": 26,
+                "height": 26,
+                "radius": 4,
+                "font_size": 14,
+                "color": "#7a8ba8",
+                "bg": "transparent",
+                "border": "1px solid #2a2a5e"
+              }
+            }
+          ],
+          "style": {
+            "gap": 8,
+            "justify": "center",
+            "align": "center",
+            "height": 28
+          }
+        }
+      ],
+      "style": {
+        "gap": 8,
+        "justify": "center",
+        "padding": 4
+      }
+    }
+  ],
+  "hide_header": true
 }
