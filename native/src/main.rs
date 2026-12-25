@@ -51,9 +51,44 @@ const BG_TERTIARY: egui::Color32 = egui::Color32::from_rgb(0x14, 0x14, 0x28);
 // --bg-widget rgba(8,12,30,0.88) composited over --bg-primary
 const BG_WIDGET: egui::Color32 = egui::Color32::from_rgb(8, 12, 28);
 const BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x1a, 0x3e);
+const BORDER_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x2a, 0x5e);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xc8, 0xd6, 0xe5);
 const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0x7a, 0x8b, 0xa8);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0xc3, 0xc3, 0xc3);
+// Chrome's UA ::placeholder colour is a neutral grey (#757575),
+// not the input's text colour dimmed: no extension or shell rule
+// declares ::placeholder, so every hint paints neutral on the web
+// while TEXT_SECONDARY at alpha tinted it blue (rerank13).
+const PLACEHOLDER_GREY: egui::Color32 =
+    egui::Color32::from_rgb(0x75, 0x75, 0x75);
+// Chrome's UA textarea resize grip inks neutral grey dots
+// (~155,156,160 on the dark textarea), not the text colour.
+const RESIZE_GRIP_GREY: egui::Color32 =
+    egui::Color32::from_rgb(155, 156, 160);
+// Chrome's UA accent-color: auto (checkbox/range with no CSS
+// accent-color) is #0075ff, confirmed by minimal capture; the
+// Google-blue #0b57d0 used before read visibly darker (rerank14).
+const UA_ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 117, 255);
+
+/// Chrome's UA checkbox tick inside a 13px box: a thick white
+/// polyline inking ~24 bright pixels, not a feather check (the
+/// 9px feather glyph at 0.55px stroke inked 3). Points are
+/// fractions of the box so other sizes scale.
+fn checkbox_tick_points(r: egui::Rect) -> [egui::Pos2; 3] {
+    let p = |fx: f32, fy: f32| egui::pos2(
+        r.min.x + fx * r.width(), r.min.y + fy * r.height());
+    [p(0.19, 0.58), p(0.38, 0.77), p(0.77, 0.19)]
+}
+
+fn draw_checkbox_tick(p: &egui::Painter, r: egui::Rect) {
+    let pts = checkbox_tick_points(r);
+    let w = (r.width() * 0.14).max(1.5);
+    p.add(egui::Shape::line(pts.to_vec(),
+        egui::Stroke::new(w, egui::Color32::WHITE)));
+    for pt in pts {
+        p.circle_filled(pt, w / 2.0, egui::Color32::WHITE);
+    }
+}
 const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x88, 0xff);
 const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(0x00, 0xd4, 0xff);
 const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(0x00, 0xff, 0x88);
@@ -64,6 +99,25 @@ const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(0x66, 0x44, 0xff);
 
 fn alpha(c: egui::Color32, a: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Opaque blend of `c` at CSS group `opacity` over the tile cover
+/// background declared in `style` (premultiplied cover rgb over the
+/// dark card, ~rgb(18,22,32)).
+fn blend_toward_cover(c: egui::Color32, opacity: f32,
+                      style: &serde_json::Value)
+                      -> egui::Color32 {
+    let o = opacity.clamp(0.0, 1.0);
+    let cover = sty_val(style, &["cover_bg", "coverBg"])
+        .and_then(|x| x.as_str()).and_then(parse_css_color_loose)
+        .unwrap_or(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+    let a = cover.a() as f32 / 255.0;
+    let bg = [cover.r() as f32 + 18.0 * (1.0 - a),
+              cover.g() as f32 + 22.0 * (1.0 - a),
+              cover.b() as f32 + 32.0 * (1.0 - a)];
+    let mix = |v: u8, b: f32| (v as f32 * o + b * (1.0 - o)).round() as u8;
+    egui::Color32::from_rgb(mix(c.r(), bg[0]), mix(c.g(), bg[1]),
+                            mix(c.b(), bg[2]))
 }
 
 /// CSS opacity: scale the colour's own alpha (disabled icon buttons).
@@ -78,13 +132,25 @@ fn button_opacity(st: &BoxStyle, disabled: bool) -> f32 {
     } else { st.opacity }
 }
 
-/// Button label face: CSS font-weight 600 paints bold in the web;
-/// the button path must use the bold face like headings do, and
-/// measure with it too.
-fn button_font(st: &BoxStyle, fs: f32) -> egui::FontId {
-    if st.bold {
+/// Face for a declared CSS weight: 600 is semibold in the web
+/// (Noto Sans SemiBold on Linux, Segoe UI Semibold on Windows),
+/// not the bold face; collapsing 500/600 to bold made every
+/// semibold button/title heavier than web (inbox Vista previa,
+/// dictado Mantén para hablar). Measure and paint share this.
+fn styled_font(st: &BoxStyle, fs: f32, mono_default: bool)
+    -> egui::FontId {
+    let weight = st.font_weight.unwrap_or(if st.bold { 700 } else { 400 });
+    if weight >= 700 {
         egui::FontId::new(fs, egui::FontFamily::Name("bold".into()))
-    } else if st.mono.unwrap_or(true) { mono(fs) } else { sans(fs) }
+    } else if weight >= 600 && !st.mono.unwrap_or(mono_default) {
+        egui::FontId::new(fs, egui::FontFamily::Name("semibold".into()))
+    } else if weight >= 500 && !st.mono.unwrap_or(mono_default) {
+        egui::FontId::new(fs, egui::FontFamily::Name("medium".into()))
+    } else if st.mono.unwrap_or(mono_default) { mono(fs) } else { sans(fs) }
+}
+
+fn button_font(st: &BoxStyle, fs: f32) -> egui::FontId {
+    styled_font(st, fs, true)
 }
 
 fn dim(c: egui::Color32, opacity: f32) -> egui::Color32 {
@@ -119,6 +185,34 @@ struct FloatingWindow {
     size: egui::Vec2,
 }
 
+/// Second action chained on a first result (web `.then(r =>
+/// api(second, {id: r.value.id}))`): `data` templates resolve
+/// against the first result value, `toast` renders the second.
+#[derive(Clone, Debug)]
+struct ActionChain {
+    action: String,
+    data: Option<serde_json::Value>,
+    toast: Option<String>,
+}
+
+fn widget_chain(w: &WidgetDef) -> Option<ActionChain> {
+    if w.then_action.is_empty() { return None; }
+    Some(ActionChain {
+        action: w.then_action.clone(),
+        data: if w.then_data.is_null() { None }
+              else { Some(w.then_data.clone()) },
+        toast: w.then_toast.clone(),
+    })
+}
+
+/// Body of the chained call: templates over the first result value
+/// (`{"id": "{id}", "copy": true}` keeps JSON types).
+fn chain_body(chain: &ActionChain,
+              value: &serde_json::Value) -> Option<serde_json::Value> {
+    chain.data.as_ref()
+        .map(|data| expand_data_templates(data, Some(value), None))
+}
+
 /// An escalated action the host refused (403): ask the user, then retry.
 #[derive(Clone, Debug)]
 struct EscalationReq {
@@ -126,6 +220,7 @@ struct EscalationReq {
     action: String,
     body: Option<serde_json::Value>,
     label: String,
+    chain: Option<ActionChain>,
 }
 
 /// One destructive action waiting for an explicit "Sí".
@@ -184,6 +279,45 @@ struct ItemCtx {
 struct CtxMenu {
     pos: egui::Pos2,
     kind: MenuKind,
+}
+
+/// Open `<select>` popup: web opens the option list on click (it does
+/// not cycle). One at a time; picking writes back through the same
+/// keys the cycling code used and fires the change action.
+struct SelectPopup {
+    rect: egui::Rect,
+    options: Vec<(String, serde_json::Value)>,
+    current: usize,
+    scroll: f32,
+    opened_frame: u32,
+    ext_id: String,
+    /// `inputs` key holding the picked value text (`ext/widget`).
+    input_key: String,
+    /// `inputs` key holding the picked index, when the painter uses one.
+    index_key: Option<String>,
+    action: String,
+    input_name: String,
+    /// Dynamic selects (options from data) do not fire on change.
+    fire_action: bool,
+    /// Form selects write into `form_values[form_key][field]` instead.
+    form: Option<(String, String)>,
+}
+
+/// Popup geometry: width at least the select box, height capped so a
+/// long option list scrolls; opens upward when it would leave screen.
+fn select_popup_rect(anchor: egui::Rect, screen: egui::Rect,
+                     n_options: usize, longest: f32) -> egui::Rect {
+    let width = anchor.width().max(longest + 28.0)
+        .min(screen.width() - 8.0).max(80.0);
+    let row_h = 28.0;
+    let height = (n_options as f32 * row_h + 8.0)
+        .min(screen.height() - 16.0).max(row_h + 8.0);
+    let x = anchor.min.x.min(screen.max.x - width - 4.0)
+        .max(screen.min.x + 4.0);
+    let below = anchor.max.y + 2.0;
+    let y = if below + height <= screen.max.y - 4.0 { below }
+        else { (anchor.min.y - height - 2.0).max(screen.min.y + 4.0) };
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
 }
 
 #[derive(Clone)]
@@ -293,6 +427,9 @@ struct App {
     // history, and host images (scene buttons, extension icon paths).
     values: HashMap<String, WidgetValue>,
     inputs: HashMap<String, String>,
+    /// Dragged textarea heights (`ext/widget` -> px) from the CSS
+    /// resize grip; layout_column honours them over the CSS box.
+    textarea_sizes: HashMap<String, f32>,
     /// Last POST body sent by a `query_inputs` data widget (ext/widget -> body).
     query_sent: HashMap<String, String>,
     input_results: HashMap<String, String>,
@@ -358,6 +495,7 @@ struct App {
     canvas_state: HashMap<String, CanvasState>,
     /// Open `keys` multi-select popup (one at a time).
     key_popup: Option<KeyPopup>,
+    select_popup: Option<SelectPopup>,
     /// Last raw-bytes request per image URL (the editor must not flood).
     img_byte_req: HashMap<String, Instant>,
     /// Last POST-poll time per `ext\0action` (invalidate_values must not
@@ -565,7 +703,8 @@ enum Msg {
 enum ActCmd {
     Fetch { key: String, ext: String, action: String },
     Run { ext: String, action: String, body: Option<serde_json::Value>,
-          label: String, show_result: bool, input_key: Option<String> },
+          label: String, show_result: bool, input_key: Option<String>,
+          chain: Option<ActionChain> },
     ActiveGet { ext: String },
     ActiveSet { ext: String, pinned: bool },
     Image { path: String },
@@ -578,7 +717,7 @@ enum ActMsg {
               result: Result<serde_json::Value, String> },
     Ran { ext: String, action: String, body: Option<serde_json::Value>,
           label: String, show_result: bool,
-          input_key: Option<String>,
+          input_key: Option<String>, chain: Option<ActionChain>,
           result: Result<serde_json::Value, String> },
     Granted { ext: String, method: String, once: bool,
               result: Result<serde_json::Value, String> },
@@ -638,13 +777,13 @@ fn spawn_action_worker(host: String, port: u16)
                         ActMsg::Fetched { key, ext, action, result }
                     }
                     ActCmd::Run { ext, action, body, label, show_result,
-                                  input_key } => {
+                                  input_key, chain } => {
                         // Wake a scene-frozen extension first (e.g. a click
                         // right after a scene switch), like menu.js does.
                         client.wake(&ext);
                         let result = client.action(&ext, &action, body.as_ref());
                         ActMsg::Ran { ext, action, body, label, show_result,
-                                      input_key, result }
+                                      input_key, chain, result }
                     }
                     ActCmd::GrantEscalation { ext, method, once } => {
                         let result = client.grant_escalation(&ext, &method, once);
@@ -764,7 +903,8 @@ impl App {
             picker_scroll: 0.0, size_editor: None,
             confirm_delete_scene: None, hidden_panel: false,
             result_panel: None, values: HashMap::new(),
-            inputs: HashMap::new(), query_sent: HashMap::new(),
+            inputs: HashMap::new(), textarea_sizes: HashMap::new(),
+            query_sent: HashMap::new(),
             input_results: HashMap::new(),
             form_values: HashMap::new(),
             slots: HashMap::new(),
@@ -794,6 +934,7 @@ impl App {
             img_view: HashMap::new(),
             canvas_state: HashMap::new(),
             key_popup: None,
+            select_popup: None,
             img_byte_req: HashMap::new(),
             term_polled: HashMap::new(),
             term_cursor_initialized: HashSet::new(),
@@ -1080,7 +1221,8 @@ impl App {
                         Err(e) => entry.error = Some(e),
                     }
                 }
-                ActMsg::Ran { ext, action, body, label, show_result, input_key, result } => {
+                ActMsg::Ran { ext, action, body, label, show_result,
+                              input_key, chain, result } => {
                     self.pending.remove(&format!("{ext}\0{action}"));
                     if std::env::var("CF_DEBUG_TEXT").is_ok() {
                         let txt = match &result {
@@ -1090,7 +1232,12 @@ impl App {
                             }
                             Err(e) => format!("err {e}"),
                         };
-                        eprintln!("action {ext} {action} body={:?} -> {txt}", body);
+                        // Bodies can carry a whole data_url image:
+                        // log a bounded prefix, not the payload.
+                        let body_txt: String = body.as_ref()
+                            .map(|b| b.to_string()).unwrap_or_default()
+                            .chars().take(160).collect();
+                        eprintln!("action {ext} {action} body={body_txt} -> {txt}");
                     }
                     match result {
                         Ok(v) => {
@@ -1098,7 +1245,18 @@ impl App {
                                 .unwrap_or_else(|| v.clone());
                             let mut handled = false;
                             if let Some(key) = &input_key {
-                                if let Some(cache_key) =
+                                if let Some(tmpl) =
+                                    key.strip_prefix("toast:") {
+                                    // Chained second result: the web
+                                    // `showToast(...)` template over
+                                    // its value (empty = silent).
+                                    let text = apply_item_template(
+                                        tmpl, &value);
+                                    if !text.is_empty() {
+                                        self.toast(text);
+                                    }
+                                    handled = true;
+                                } else if let Some(cache_key) =
                                     key.strip_prefix("itemimg:") {
                                     // Per-item icon URL: cache it, no
                                     // toast and no value invalidation
@@ -1159,7 +1317,9 @@ impl App {
                                     handled = true;
                                 }
                             }
-                            if !handled {
+                            // A chained first result stays silent:
+                            // the web toasts only the second result.
+                            if !handled && chain.is_none() {
                                 if show_result
                                     && value.get("saved").is_some()
                                     && value.get("total").is_some() {
@@ -1193,6 +1353,20 @@ impl App {
                                     self.toast(format!("{label}: {summary}"));
                                 }
                             }
+                            // Web `.then(r => api(second, ...))`:
+                            // first success runs the chained action
+                            // with templates over this result; its
+                            // own result toasts via `toast:` (or the
+                            // default result toast when the web
+                            // toast did not convert).
+                            if let Some(chain) = &chain {
+                                let body = chain_body(chain, &value);
+                                let toast_key = chain.toast.as_ref()
+                                    .map(|t| format!("toast:{t}"));
+                                self.run_action(
+                                    &ext, &chain.action, body, &label,
+                                    false, toast_key);
+                            }
                         }
                         Err(e) => {
                             if e.contains("Escalation required") {
@@ -1201,6 +1375,7 @@ impl App {
                                     action: action.clone(),
                                     body: body.clone(),
                                     label: label.clone(),
+                                    chain: chain.clone(),
                                 });
                                 continue;
                             }
@@ -1229,6 +1404,14 @@ impl App {
                             if is_itemimg {
                                 // Icon stays blank; the cache entry
                                 // already prevents a retry loop.
+                            } else if chain.is_some()
+                                || input_key.as_ref().map(|k| {
+                                    k.starts_with("toast:")
+                                }).unwrap_or(false) {
+                                // Chained click: web
+                                // `showToast(r.error)` verbatim, and
+                                // the second action never runs.
+                                self.toast(e);
                             } else if special {
                                 self.toast(format!("{label}: {e}"));
                             } else if show_result {
@@ -1280,8 +1463,9 @@ impl App {
                             if let Some(run) = self.escalation.take() {
                                 self.toast(format!("Permiso concedido para {}",
                                                    run.action));
-                                self.run_action(&run.ext_id, &run.action,
-                                                run.body, &run.label, false, None);
+                                self.run_action_chain(
+                                    &run.ext_id, &run.action, run.body,
+                                    &run.label, false, None, run.chain);
                             }
                         }
                         Err(e) => self.toast(format!("Escalación {method}: {e}")),
@@ -1341,13 +1525,21 @@ impl App {
     fn run_action(&mut self, ext: &str, action: &str,
                   body: Option<serde_json::Value>, label: &str,
                   show_result: bool, input_key: Option<String>) {
+        self.run_action_chain(ext, action, body, label, show_result,
+                              input_key, None);
+    }
+
+    fn run_action_chain(&mut self, ext: &str, action: &str,
+                        body: Option<serde_json::Value>, label: &str,
+                        show_result: bool, input_key: Option<String>,
+                        chain: Option<ActionChain>) {
         if !self.connected {
             self.toast("host offline: action needs the CoreFrame host".into());
             return;
         }
         let _ = self.act_tx.send(ActCmd::Run {
             ext: ext.to_string(), action: action.to_string(), body,
-            label: label.to_string(), show_result, input_key });
+            label: label.to_string(), show_result, input_key, chain });
         self.pending.insert(format!("{ext}\0{action}"), Instant::now());
     }
 
@@ -1417,10 +1609,17 @@ impl App {
     /// or local UI state (`"$state:key"`). Widgets hidden this way take no
     /// space, like `display:none`.
     fn node_visible(&mut self, ext: &Extension, w: &WidgetDef) -> bool {
-        if let Some(false) = sty_val(&w.style, &["visible"]).and_then(|v| v.as_bool()) {
-            return false;
-        }
         let vis = sty_val(&w.style, &["visible_when", "visibleWhen"]).cloned();
+        // Base `display:none` + state class (`.menu{display:none}`
+        // `.menu.open{display:flex}`) converts to visible=false AND
+        // a $state gate: the gate is the visibility, the static
+        // false must not short-circuit it or the panel never opens.
+        if vis.is_none() {
+            if let Some(false) = sty_val(&w.style, &["visible"])
+                .and_then(|v| v.as_bool()) {
+                return false;
+            }
+        }
         let vis_any = sty_val(&w.style, &["visible_when_any", "visibleWhenAny"])
             .cloned();
         let hide = sty_val(&w.style, &["hide_when", "hideWhen"]).cloned();
@@ -1634,8 +1833,10 @@ impl App {
             };
             self.inputs.insert(key, next);
         }
-        if !w.toggle_state.is_empty() {
-            let key = format!("{}/state/{}", ext_id, w.toggle_state);
+        // One click can flip several panels (comma list from the
+        // converter: menu + sibling menu it closes/opens together).
+        for state in w.toggle_state.split(',').filter(|s| !s.is_empty()) {
+            let key = format!("{}/state/{}", ext_id, state);
             let cur = self.inputs.get(&key).cloned().unwrap_or_else(|| "0".into());
             let next = if cur == "1" { "0" } else { "1" };
             self.inputs.insert(key, next.to_string());
@@ -1717,13 +1918,98 @@ impl App {
                            serde_json::Value::String(data_url));
                 let slot_key = if w.slot.is_empty() { None }
                     else { Some(format!("slot:{}", w.slot)) };
-                self.run_action(ext_id, &w.action,
-                                Some(serde_json::Value::Object(obj)),
-                                label, false, slot_key);
+                self.run_action_chain(
+                    ext_id, &w.action,
+                    Some(serde_json::Value::Object(obj)),
+                    label, false, slot_key, widget_chain(w));
             } else {
                 self.toast("Sin imagen que guardar".to_string());
             }
             return;
+        }
+        // Number stepper -/+: move the field input by the delta,
+        // clamped, then fall through to the save action whose
+        // input_map reads the field as a JSON number.
+        if let Some(rest) = w.local_action.strip_prefix("step_by:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 4 {
+                let key = format!("{ext_id}/{}", parts[0]);
+                let cur = self.inputs.get(&key).cloned()
+                    .unwrap_or_default();
+                let delta: f64 = parts[1].parse().unwrap_or(0.0);
+                let min: f64 = parts[2].parse().unwrap_or(0.0);
+                let max: f64 = parts[3].parse().unwrap_or(999.0);
+                self.inputs.insert(key, step_value(&cur, delta, min, max));
+            }
+            if w.action.is_empty() { return; }
+        }
+        // Selected-item list editor (MSD actions): mutate the
+        // slot's list locally, sync the flattened context the
+        // editor row gates on, then fall through to the save
+        // action (slot_payload + typed inputs build its body).
+        if let Some(rest) = w.local_action.strip_prefix("slot_list_") {
+            if let Some((op, tail)) = rest.split_once(':') {
+                let parts: Vec<&str> = tail.split(':').collect();
+                if parts.len() == 3 {
+                    let sk = format!("{ext_id}/{}", parts[0]);
+                    let field = parts[1];
+                    let mut ctx = self.slots.get(&sk).cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let list = ctx.get(field)
+                        .and_then(|v| v.as_array()).cloned()
+                        .unwrap_or_default();
+                    let next = if op == "add" {
+                        slot_list_op(&list, op, 0, parts[2])
+                    } else {
+                        slot_list_op(&list, op,
+                                     parts[2].parse().unwrap_or(0), "")
+                    };
+                    if let Some(obj) = ctx.as_object_mut() {
+                        obj.insert(field.to_string(),
+                                   serde_json::Value::Array(next.clone()));
+                        let first = next.first().cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        obj.insert("action_type".to_string(),
+                                   serde_json::Value::String(
+                                       first.get("type")
+                                           .map(scalar_text)
+                                           .unwrap_or_default()));
+                        if let Some(slot) = obj.get_mut("slot")
+                            .and_then(|v| v.as_object_mut()) {
+                            slot.insert(field.to_string(),
+                                        serde_json::Value::Array(next));
+                        }
+                    }
+                    self.slots.insert(sk, ctx);
+                }
+            }
+            if w.action.is_empty() { return; }
+        }
+        // Canvas-editor toolbar: zoom +/- and fit act on the canvas
+        // leaf's local state and publish the % label state.
+        if let Some(rest) = w.local_action.strip_prefix("zoom_by:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 4 {
+                let canvas = parts[0];
+                let factor: f32 = parts[1].parse().unwrap_or(1.0);
+                let min: f32 = parts[2].parse().unwrap_or(0.15);
+                let max: f32 = parts[3].parse().unwrap_or(3.0);
+                let cs = self.canvas_state
+                    .entry(format!("{ext_id}/{canvas}")).or_default();
+                cs.zoom_min = min;
+                cs.zoom_max = max;
+                let (zoom, label) = zoom_step(cs.zoom, factor, min, max);
+                cs.zoom = zoom;
+                self.inputs.insert(
+                    format!("{ext_id}/state/zoom_{canvas}"), label);
+            }
+            if w.action.is_empty() { return; }
+        }
+        if let Some(canvas) = w.local_action.strip_prefix("zoom_fit:") {
+            let cs = self.canvas_state
+                .entry(format!("{ext_id}/{canvas}")).or_default();
+            cs.fit_pending = true;
+            if w.action.is_empty() { return; }
         }
         if w.local_action == "reset" {
             // Web reset button: clears loaded files/results locally.
@@ -1733,7 +2019,71 @@ impl App {
             self.selected.retain(|k, _| !k.starts_with(&prefix));
             if w.action.is_empty() { return; }
         }
+        if let Some(rest) = w.local_action.strip_prefix("canvas_add:") {
+            // Toolbar addNode('note'): queue it; the canvas painter
+            // places it at the viewport centre like the web.
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 4 {
+                self.canvas_state
+                    .entry(format!("{ext_id}/{}", parts[0]))
+                    .or_default().pending_add.push((
+                        parts[1].to_string(), parts[2].to_string(),
+                        parts[3].to_string(), 0));
+            }
+            if w.action.is_empty() { return; }
+        }
+        if let Some(rest) = w.local_action.strip_prefix("canvas_add_grid:") {
+            if let Some((canvas, size)) = rest.split_once(':') {
+                self.canvas_state
+                    .entry(format!("{ext_id}/{canvas}"))
+                    .or_default().pending_add.push((
+                        "image_grid".to_string(), "Image Grid".to_string(),
+                        "grid".to_string(),
+                        size.parse().unwrap_or(2)));
+            }
+            // Falls through: the size option also closes its dialog.
+        }
+        if let Some(rest) = w.local_action.strip_prefix("graph_") {
+            // Graph toolbar/palette: queue the op; the canvas
+            // painter owns the graph state and applies it.
+            if let Some((op, tail)) = rest.split_once(':') {
+                let (canvas, arg) = match tail.split_once(':') {
+                    Some((c, a)) => (c, a),
+                    None => (tail, ""),
+                };
+                self.canvas_state
+                    .entry(format!("{ext_id}/{canvas}"))
+                    .or_default().graph_ops.push(
+                        if arg.is_empty() { op.to_string() }
+                        else { format!("{op}:{arg}") });
+            }
+            if w.action.is_empty() { return; }
+        }
         if w.close_dialog {
+            // Web closeCanvas saves immediately, ahead of the
+            // debounced autosave: flush dirty canvases of this ext.
+            let flush: Vec<(String, serde_json::Value)> = self.canvas_state
+                .iter_mut()
+                .filter(|(k, cs)| k.starts_with(&format!("{ext_id}/"))
+                        && cs.dirty && !cs.save_action.is_empty()
+                        && (!cs.project_id.is_empty()
+                            || !cs.graph_npc.is_empty()))
+                .map(|(_, cs)| {
+                    cs.dirty = false;
+                    cs.save_due = None;
+                    if cs.graph_npc.is_empty() {
+                        (cs.save_action.clone(), canvas_save_body(
+                            &cs.project_id, &cs.elements,
+                            &cs.connections))
+                    } else {
+                        (cs.save_action.clone(), graph_save_body(
+                            &cs.graph_npc, &cs.graph_conv, &cs.graph))
+                    }
+                }).collect();
+            for (action, body) in flush {
+                self.run_action(ext_id, &action, Some(body),
+                                "save_canvas", false, None);
+            }
             self.dialog_open = None;
             if w.action.is_empty() { return; }
         }
@@ -1854,7 +2204,9 @@ impl App {
                     prompt: w.confirm_text.clone(),
                 });
             } else {
-                self.run_action(ext_id, &action, body, label, w.show_result, input_key);
+                self.run_action_chain(ext_id, &action, body, label,
+                                      w.show_result, input_key,
+                                      widget_chain(w));
             }
         }
     }
@@ -1958,7 +2310,42 @@ impl App {
     }
 
     /// Real content height of a repeat, cached across frames.
-    fn repeat_measured_height(&mut self, ext: &Extension, ch: &WidgetDef,
+    /// Wrapped height of a row repeat (device pills, tag chips):
+    /// items flow and wrap, so the height is rows, not one row per
+    /// item — the vertical sum reserved a full stack of empty
+    /// space under a single line of pills.
+    fn repeat_row_height(&self, p: &egui::Painter, ch: &WidgetDef,
+                         arr: &[serde_json::Value], inner: f32,
+                         gap: f32, max_items: usize) -> f32 {
+        let mut x = 0.0f32;
+        let mut row_h = 0.0f32;
+        let mut total = 0.0f32;
+        for item in arr.iter().take(max_items) {
+            let mut children = ch.children.clone();
+            for child in &mut children {
+                if child.label.contains('{') {
+                    child.label = apply_item_template(&child.label, item);
+                }
+            }
+            let width: f32 = children.iter()
+                .map(|c| estimate_node_width(p, c, inner)).sum::<f32>()
+                + gap * children.len().saturating_sub(1) as f32;
+            let height: f32 = children.iter()
+                .map(|c| estimate_node_height(c, inner))
+                .fold(0.0f32, f32::max).max(16.0);
+            if x + width > inner + 0.5 && x > 0.0 {
+                total += row_h + gap;
+                x = 0.0;
+                row_h = 0.0;
+            }
+            x += width + gap;
+            row_h = row_h.max(height);
+        }
+        total + row_h
+    }
+
+    fn repeat_measured_height(&mut self, p: &egui::Painter,
+                              ext: &Extension, ch: &WidgetDef,
                               parent_w: f32) -> Option<f32> {
         if ch.kind != "repeat" {
             return None;
@@ -1986,6 +2373,12 @@ impl App {
             }
             let gap = st.gap.unwrap_or(4.0);
             let inner = (parent_w - st.pad_l - st.pad_r).max(1.0);
+            if sty_val(&ch.style, &["direction"])
+                .and_then(|x| x.as_str()) == Some("row") {
+                return Some(st.pad_t + st.pad_b
+                    + self.repeat_row_height(p, ch, &arr, inner, gap,
+                                             arr.len()));
+            }
             let mut total = 0.0f32;
             for _item in &arr {
                 let item_h: f32 = ch.children.iter()
@@ -2004,10 +2397,17 @@ impl App {
                 .and_then(parse_f32_value).unwrap_or(50.0) as usize;
             let inner = (parent_w - st.pad_l - st.pad_r).max(1.0);
             let mut total = 0.0f32;
-            for _item in arr.iter().take(max_items) {
-                let item_h: f32 = ch.children.iter()
-                    .map(|child| estimate_node_height(child, inner)).sum();
-                total += item_h.max(20.0) + gap;
+            if sty_val(&ch.style, &["direction"])
+                .and_then(|x| x.as_str()) == Some("row")
+                && !arr.is_empty() {
+                total = self.repeat_row_height(p, ch, &arr, inner,
+                                               gap, max_items);
+            } else {
+                for _item in arr.iter().take(max_items) {
+                    let item_h: f32 = ch.children.iter()
+                        .map(|child| estimate_node_height(child, inner)).sum();
+                    total += item_h.max(20.0) + gap;
+                }
             }
             // An empty chunk repeat (no agenda today) takes no space
             // unless it declares an empty text; a 20px floor left a
@@ -2047,7 +2447,7 @@ impl App {
             ext: ext.id.clone(), action: action.to_string(),
             body: Some(body), label: action.to_string(),
             show_result: false,
-            input_key: Some(format!("value:{action}")),
+            input_key: Some(format!("value:{action}")), chain: None,
         });
         self.pending.insert(format!("{}\0{}", ext.id, action), Instant::now());
     }
@@ -2142,6 +2542,21 @@ impl App {
                 }
                 return out;
             }
+            // A watched button label (`{muted?Sonido:Mute}`) paints
+            // the resolved arm; measuring the fallback `Mute`
+            // truncated `Sonido` in the row.
+            if !ch.watch_action.is_empty() && !ch.format.is_empty() {
+                if let Some(v) = self.value_of(&ext.id, &ch.watch_action)
+                    .and_then(|s| s.value.as_ref()) {
+                    if let Some(s) = leaf_value_text_ctx(
+                        ch, v, Some((&self.inputs, &ext.id))) {
+                        let mut resolved = ch.clone();
+                        resolved.label = s;
+                        return estimate_node_width(p, &resolved,
+                                                   avail_w);
+                    }
+                }
+            }
             // Non-text leaves in a repeat (button/badge/field) carry
             // `{field}` templates too; measure the resolved label.
             if let Some(ctx) = self.item_stack.last() {
@@ -2213,10 +2628,7 @@ impl App {
             "heading" | "title") { 16.0 } else { 12.0 });
         // Measure with the face that paints: bold headings measured
         // regular came out narrow and truncated ("Pro..." for Projects).
-        let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
-        if st.bold {
-            font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
-        }
+        let font = styled_font(&st, fs, false);
         let w = text_width(p, &text, font, 0.0) + st.pad_l + st.pad_r;
         w.clamp(0.0, avail_w)
     }
@@ -2234,6 +2646,16 @@ impl App {
             return None;
         }
         let mut text = ch.label.clone();
+        if let Some(ctx) = self.item_stack.last() {
+            // Repeat item template: measure the resolved text, not
+            // the raw template — an inlined describe helper is
+            // ~300 chars of conditional placeholders that wrapped
+            // to several lines, and the column shrink then clipped
+            // the name and button rows around it.
+            if text.contains('{') {
+                text = apply_item_template(&text, &ctx.value);
+            }
+        }
         if !ch.action.is_empty() {
             if let Some(v) = self.value_of(&ext.id, &ch.action)
                 .and_then(|s| s.value.as_ref()) {
@@ -2249,10 +2671,7 @@ impl App {
         let fs = st.font_size.unwrap_or(12.0);
         // Measure with the face that paints: bold headings measured
         // regular came out narrow and truncated ("Pro..." for Projects).
-        let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
-        if st.bold {
-            font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
-        }
+        let font = styled_font(&st, fs, false);
         // Paint wraps inside the padding; measuring at the outer
         // width fit the pactl banner on one line and it truncated.
         let inner_w = (width - st.pad_l - st.pad_r).max(1.0);
@@ -2299,8 +2718,13 @@ impl App {
         let body = if kind == "row" {
             heights.iter().cloned().fold(0.0f32, f32::max)
         } else {
+            // Child margins consume space like gaps (layout_column
+            // adds them); omitting them measured a repeat card
+            // short by its button row's margin-top and clipped
+            // the name/description lines.
             heights.iter().sum::<f32>()
                 + gap * heights.len().saturating_sub(1) as f32
+                + children_margin_v(&ch.children)
         };
         Some(body + st.pad_t + st.pad_b)
     }
@@ -2999,6 +3423,7 @@ struct BoxStyle {
     color: Option<egui::Color32>,
     font_size: Option<f32>,
     bold: bool,
+    font_weight: Option<u16>,
     mono: Option<bool>,
     align: Option<Align>,
     align_self: Option<Align>,
@@ -3034,6 +3459,9 @@ struct BoxStyle {
     focus_glow: Option<egui::Color32>,
     focus_glow_blur: f32,
     focus_glow_spread: f32,
+    /// CSS `resize` on a textarea (vertical/horizontal/both/none):
+    /// Chrome paints the UA grip bottom-right and drags the box.
+    resize: Option<String>,
 }
 
 /// Dash segments along a rounded-rect perimeter (centreline inset by
@@ -3148,7 +3576,7 @@ impl Default for BoxStyle {
             border: None, border_w: None,
             border_dashed: false,
             border_sides: [None; 4], radius: None,
-            color: None, font_size: None, bold: false, mono: None,
+            color: None, font_size: None, bold: false, font_weight: None, mono: None,
             align: None, align_self: None, text_align: None,
             justify: None, direction: None, display: None,
             absolute: false, left: None, top: None, right: None,
@@ -3160,7 +3588,7 @@ impl Default for BoxStyle {
             disabled_opacity: None,
             focus_border: None, focus_border_w: None,
             focus_glow: None, focus_glow_blur: 0.0,
-            focus_glow_spread: 0.0,
+            focus_glow_spread: 0.0, resize: None,
         }
     }
 }
@@ -3219,9 +3647,16 @@ fn parse_css_color(s: &str) -> Option<egui::Color32> {
             "bg-secondary" => Some(BG_SECONDARY),
             "bg-tertiary" => Some(BG_TERTIARY),
             "bg-widget" => Some(BG_WIDGET),
-            "border-color" | "border-light" => Some(BORDER_COLOR),
+            "border-color" => Some(BORDER_COLOR),
+            "border-light" => Some(BORDER_LIGHT),
             "text-primary" => Some(TEXT_PRIMARY),
-            "text-secondary" | "text-muted" | "text-dim" => Some(TEXT_SECONDARY),
+            "text-secondary" | "text-dim" => Some(TEXT_SECONDARY),
+            // palette.css --text-muted is #c3c3c3, a light neutral
+            // grey, NOT the blue-grey --text-secondary; collapsing
+            // them painted every var(--text-muted) label (process
+            // table headers, MSD editor labels) dimmer and bluer
+            // than the web.
+            "text-muted" => Some(TEXT_MUTED),
             // Unknown shell variable: CSS fallback wins, as on the web
             // (var(--text, rgba(255,255,255,0.92)) and friends).
             _ => inner.split_once(',').and_then(|(_, fb)| {
@@ -3594,6 +4029,11 @@ impl BoxStyle {
                               2 => s.margin_b = x, _ => s.margin_l = x }
             }
         }
+        s.resize = sty_val(v, &["resize"])
+            .and_then(|x| x.as_str())
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| matches!(t.as_str(),
+                "vertical" | "horizontal" | "both" | "none"));
         s.pin_bottom = sty_val(v, &["pin_bottom", "pinBottom", "mt_auto"])
             .and_then(|x| x.as_bool()).unwrap_or(false)
             || sty_val(v, &["pin"]).and_then(|x| x.as_str())
@@ -3678,10 +4118,11 @@ impl BoxStyle {
             .and_then(|x| x.as_str()).and_then(parse_css_color);
         s.font_size = sty_val(v, &["font_size", "fontSize", "size"])
             .and_then(parse_f32_value);
+        s.font_weight = sty_val(v, &["weight", "font_weight", "fontWeight"])
+            .and_then(parse_f32_value).map(|w| w as u16);
         s.bold = sty_val(v, &["bold", "strong"])
             .and_then(|x| x.as_bool()).unwrap_or(false)
-            || sty_val(v, &["weight", "font_weight", "fontWeight"])
-                .and_then(parse_f32_value).map(|w| w >= 600.0).unwrap_or(false);
+            || s.font_weight.map(|w| w >= 700).unwrap_or(false);
         s.mono = sty_val(v, &["mono"]).and_then(|x| x.as_bool())
             .or_else(|| sty_val(v, &["font_family", "fontFamily", "font"])
                 .and_then(|x| x.as_str())
@@ -4369,7 +4810,9 @@ fn scope_item_ids(w: &mut WidgetDef, suffix: &str) {
         w.state_key = format!("{}@{}", w.state_key, suffix);
     }
     if !w.toggle_state.is_empty() {
-        w.toggle_state = format!("{}@{}", w.toggle_state, suffix);
+        w.toggle_state = w.toggle_state.split(',')
+            .map(|s| format!("{}@{}", s, suffix))
+            .collect::<Vec<_>>().join(",");
     }
     if !w.filter_input.is_empty() {
         w.filter_input = format!("{}@{}", w.filter_input, suffix);
@@ -4582,6 +5025,13 @@ fn leaf_value_text_ctx(
         // String ops first, independent of the numeric ones below.
         for op in ops.split(',') {
             match op.trim() {
+                // `JSON.stringify(value, null, 2)` body paint
+                // (native_converter Summary tab).
+                "json" => {
+                    base = serde_json::json!(
+                        serde_json::to_string_pretty(&base)
+                            .unwrap_or_default());
+                }
                 "basename" => {
                     if let Some(s) = base.as_str() {
                         base = serde_json::json!(
@@ -4811,9 +5261,20 @@ fn expand_data_templates(data: &serde_json::Value,
                 .collect()),
         serde_json::Value::String(text) if text.contains('{') => {
             if let Some(item) = item {
-                let expanded = apply_item_value_template(text, item);
-                if expanded != serde_json::Value::String(String::new()) {
-                    return expanded;
+                // Only claim the template when the field exists on
+                // the item: `{paused:not}` on an item without
+                // `paused` expanded to true and shadowed the
+                // data_from_action value it was meant to read.
+                let field = text.trim().strip_prefix('{')
+                    .and_then(|t| t.strip_suffix('}'))
+                    .map(|inner| inner.split(':').next().unwrap_or(inner).trim());
+                let on_item = field.map(|f| resolve_path(item, f).is_some())
+                    .unwrap_or(false);
+                if on_item {
+                    let expanded = apply_item_value_template(text, item);
+                    if expanded != serde_json::Value::String(String::new()) {
+                        return expanded;
+                    }
                 }
             }
             if let Some(value) = data_value {
@@ -4823,6 +5284,22 @@ fn expand_data_templates(data: &serde_json::Value,
         }
         other => other.clone(),
     }
+}
+
+/// Slider action body: the widget's `data` templates resolved
+/// against the repeat item (`{id}` beside the dragged volume, the
+/// per-app `set_app{id, volume}`), plus the slider value itself.
+/// Sending only `{volume}` left every per-item slider action
+/// without the item it was meant to change.
+fn slider_action_body(data: &serde_json::Value,
+                      item: Option<&serde_json::Value>,
+                      field: &str, val: f32) -> serde_json::Value {
+    let mut obj = match expand_data_templates(data, item, None) {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    obj.insert(field.to_string(), serde_json::json!(val));
+    serde_json::Value::Object(obj)
 }
 
 /// "activity_history" -> "Activity History" for map-keyed tiles.
@@ -5252,6 +5729,243 @@ struct CanvasState {
     resize: Option<(usize, egui::Pos2, egui::Vec2)>,
     /// Selected image cell of an `image_grid` node.
     cell: Option<usize>,
+    /// Fit requested by a toolbar button; the painter frames the
+    /// elements once it knows the body rect.
+    fit_pending: bool,
+    zoom_min: f32,
+    zoom_max: f32,
+    /// Project whose {elements, connections} the leaf loads/saves
+    /// through the web editor's own actions (canvas_load_action /
+    /// canvas_save_action style), and the load already requested.
+    project_id: String,
+    load_for: String,
+    save_action: String,
+    /// Edit waiting for the web's debounced autosave (scheduleSave).
+    dirty: bool,
+    save_due: Option<Instant>,
+    /// Toolbar adds queued by `canvas_add:` local actions; the
+    /// painter places them at the viewport centre like web addNode.
+    pending_add: Vec<(String, String, String, usize)>,
+    /// Graph-editor mode (dict nodes + links + entry): the whole
+    /// graph value, its npc/conv keys, undo/redo snapshot stacks,
+    /// clipboard and queued toolbar ops (`graph_undo:` etc.).
+    graph: serde_json::Value,
+    graph_npc: String,
+    graph_conv: String,
+    graph_undo: Vec<serde_json::Value>,
+    graph_redo: Vec<serde_json::Value>,
+    graph_clip: serde_json::Value,
+    graph_paste_serial: usize,
+    graph_ops: Vec<String>,
+    graph_types: serde_json::Value,
+    graph_autosave_ms: u64,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        CanvasState { source: String::new(), pan: egui::Vec2::ZERO,
+            zoom: 1.0, elements: Vec::new(),
+            connections: serde_json::json!([]), drag: None, sel: None,
+            edit_sig: String::new(), link: None,
+            link_pos: egui::Pos2::ZERO, resize: None, cell: None,
+            fit_pending: false, zoom_min: 0.15, zoom_max: 3.0,
+            project_id: String::new(), load_for: String::new(),
+            save_action: String::new(), dirty: false, save_due: None,
+            pending_add: Vec::new(), graph: serde_json::Value::Null,
+            graph_npc: String::new(), graph_conv: String::new(),
+            graph_undo: Vec::new(), graph_redo: Vec::new(),
+            graph_clip: serde_json::Value::Null,
+            graph_paste_serial: 0, graph_ops: Vec::new(),
+            graph_types: serde_json::Value::Null,
+            graph_autosave_ms: 650 }
+    }
+}
+
+/// One toolbar zoom step: multiply, clamp to the web editor's
+/// limits, and format the % label the web paints.
+/// Next free `n<num>` node id (web genId; len+1 collides after a
+/// delete, so scan the numeric suffixes in use).
+fn next_node_id(elements: &[serde_json::Value]) -> String {
+    let max = elements.iter()
+        .filter_map(|e| e.get("id").and_then(|i| i.as_str()))
+        .filter_map(|id| id.strip_prefix('n'))
+        .filter_map(|n| n.parse::<usize>().ok())
+        .max().unwrap_or(0);
+    format!("n{}", max + 1)
+}
+
+/// Autosave body the web editor POSTs: {id, canvas:{elements,
+/// connections}} (scheduleSave -> save_canvas).
+fn canvas_save_body(project_id: &str, elements: &[serde_json::Value],
+                    connections: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "id": project_id, "canvas": {
+        "elements": elements, "connections": connections } })
+}
+
+/// Graph dict -> canvas elements/connections (web nodeHtml: node
+/// fields plus `at` position, fixed 250px card).
+fn graph_to_elements(graph: &serde_json::Value,
+                     types: &serde_json::Value)
+        -> (Vec<serde_json::Value>, serde_json::Value) {
+    let mut elements = Vec::new();
+    if let Some(nodes) = graph.get("nodes").and_then(|n| n.as_object()) {
+        for (id, node) in nodes {
+            let mut el = node.clone();
+            let ntype = node.get("type").and_then(|t| t.as_str())
+                .unwrap_or("line").to_string();
+            let meta = types.get(&ntype);
+            let label = meta.and_then(|m| m.get("label"))
+                .and_then(|l| l.as_str()).unwrap_or(&ntype);
+            let icon = meta.and_then(|m| m.get("icon"))
+                .and_then(|l| l.as_str()).unwrap_or("");
+            let at = node.get("at").and_then(|a| a.as_array());
+            let x = at.and_then(|a| a.first()).and_then(scalar_f32)
+                .unwrap_or(0.0);
+            let y = at.and_then(|a| a.get(1)).and_then(scalar_f32)
+                .unwrap_or(0.0);
+            let content = ["text", "speaker", "on", "function", "key"]
+                .iter().find_map(|k| node.get(k)
+                    .and_then(|v| v.as_str()).filter(|v| !v.is_empty()))
+                .unwrap_or("");
+            if let Some(o) = el.as_object_mut() {
+                o.insert("id".into(), serde_json::json!(id));
+                o.insert("x".into(), serde_json::json!(x));
+                o.insert("y".into(), serde_json::json!(y));
+                o.insert("width".into(), serde_json::json!(250));
+                o.insert("height".into(), serde_json::json!(110));
+                o.insert("title".into(),
+                         serde_json::json!(format!("{icon} {label} · {id}")));
+                o.insert("content".into(), serde_json::json!(content));
+            }
+            elements.push(el);
+        }
+    }
+    let mut conns = Vec::new();
+    if let Some(links) = graph.get("links").and_then(|l| l.as_array()) {
+        for link in links {
+            conns.push(serde_json::json!({
+                "source": link.get("from").cloned().unwrap_or_default(),
+                "target": link.get("to").cloned().unwrap_or_default(),
+                "port": link.get("port").cloned()
+                    .unwrap_or(serde_json::json!(0)),
+                "sx": 250, "sy": 55, "tx": 0, "ty": 55 }));
+        }
+    }
+    (elements, serde_json::Value::Array(conns))
+}
+
+/// Canvas elements/connections -> graph dict, preserving entry and
+/// every original node field (only `at` moves, web drag).
+fn elements_to_graph(graph: &serde_json::Value,
+                     elements: &[serde_json::Value],
+                     connections: &serde_json::Value)
+        -> serde_json::Value {
+    let mut nodes = serde_json::Map::new();
+    for el in elements {
+        let Some(id) = el.get("id").and_then(|i| i.as_str()) else {
+            continue;
+        };
+        let mut node = el.clone();
+        if let Some(o) = node.as_object_mut() {
+            for k in ["id", "x", "y", "width", "height", "title",
+                      "content", "z"] {
+                o.remove(k);
+            }
+            let x = el.get("x").and_then(scalar_f32).unwrap_or(0.0);
+            let y = el.get("y").and_then(scalar_f32).unwrap_or(0.0);
+            o.insert("at".into(),
+                     serde_json::json!([x.round() as i64, y.round() as i64]));
+        }
+        nodes.insert(id.to_string(), node);
+    }
+    let mut links = Vec::new();
+    if let Some(conns) = connections.as_array() {
+        for c in conns {
+            links.push(serde_json::json!({
+                "from": c.get("source").cloned().unwrap_or_default(),
+                "to": c.get("target").cloned().unwrap_or_default(),
+                "port": c.get("port").cloned()
+                    .unwrap_or(serde_json::json!(0)) }));
+        }
+    }
+    let entry = graph.get("entry").and_then(|e| e.as_str())
+        .filter(|e| nodes.contains_key(*e))
+        .map(|e| e.to_string())
+        .or_else(|| nodes.keys().next().cloned()).unwrap_or_default();
+    serde_json::json!({ "entry": entry, "nodes": nodes,
+                        "links": links })
+}
+
+/// First npc/conv graph in the state (web pickDefaults).
+fn graph_pick(state: &serde_json::Value)
+        -> Option<(String, String, serde_json::Value)> {
+    let graphs = state.get("graphs")?.as_object()?;
+    let npcs = state.get("npcs").and_then(|n| n.as_object());
+    let npc_keys: Vec<&String> = match npcs {
+        Some(n) if !n.is_empty() => n.keys().collect(),
+        _ => graphs.keys().collect(),
+    };
+    for npc in npc_keys {
+        if let Some(convs) = graphs.get(npc).and_then(|c| c.as_object()) {
+            for (conv, graph) in convs {
+                if graph.get("nodes").is_some() {
+                    return Some((npc.clone(), conv.clone(),
+                                 graph.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn graph_save_body(npc: &str, conv: &str, graph: &serde_json::Value)
+        -> serde_json::Value {
+    serde_json::json!({ "npc": npc, "conv": conv, "graph": graph })
+}
+
+fn zoom_step(zoom: f32, factor: f32, min: f32, max: f32) -> (f32, String) {
+    let zoom = (zoom * factor).clamp(min, max);
+    (zoom, format!("{}%", (zoom * 100.0).round() as i64))
+}
+
+/// Number-stepper click: current field text + delta, clamped to
+/// the web's [min, max]. Unparseable text steps from the clamp
+/// floor, like the web's NaN fallback to its state value.
+fn step_value(current: &str, delta: f64, min: f64, max: f64) -> String {
+    let cur: f64 = current.trim().parse().unwrap_or(min);
+    let next = (cur + delta).clamp(min, max);
+    if next.fract() == 0.0 {
+        format!("{}", next as i64)
+    } else {
+        format!("{next}")
+    }
+}
+
+/// Structural op on a selected item's list (MSD key editor):
+/// add pushes `{type: item_type}`, del splices, up/down swap with
+/// the neighbour; out-of-range ops are no-ops like the web guards.
+/// Returns the new list; the caller syncs the slot context.
+fn slot_list_op(list: &[serde_json::Value], op: &str, index: usize,
+                item_type: &str) -> Vec<serde_json::Value> {
+    let mut out = list.to_vec();
+    match op {
+        "add" => out.push(serde_json::json!({"type": item_type})),
+        "del" => {
+            if index < out.len() { out.remove(index); }
+        }
+        "up" => {
+            if index > 0 && index < out.len() {
+                out.swap(index - 1, index);
+            }
+        }
+        "down" => {
+            if index + 1 < out.len() {
+                out.swap(index, index + 1);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Open multi-select popup for a `keys` field of an `array_editor`.
@@ -5718,10 +6432,19 @@ fn conditional_placeholder(token: &str, item: &serde_json::Value)
         // Arms may carry nested placeholders (`{window.x!=null? ·
         // {window.x},{window.y}:}` chip geometry): the separating
         // colon is the one outside any nested braces.
+        // A literal colon/question in an arm (`avisar: {text}` from
+        // an inlined describe helper) arrives escaped (`\:`); only
+        // an unescaped depth-0 colon separates the arms.
         let mut depth = 0i32;
         let mut split = None;
+        let mut escaped = false;
         for (i, ch) in arms.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
             match ch {
+                '\\' if depth == 0 => escaped = true,
                 '{' => depth += 1,
                 '}' => depth -= 1,
                 ':' if depth == 0 => { split = Some(i); break; }
@@ -5757,7 +6480,8 @@ fn conditional_placeholder(token: &str, item: &serde_json::Value)
                 .unwrap_or(&serde_json::Value::Null))
         };
         return Some(apply_item_template(
-            if hit { then_arm } else { else_arm }, item));
+            &unescape_arm(if hit { then_arm } else { else_arm }),
+            item));
     }
     if let Some((path, arms)) = token.split_once('@') {
         if arms.contains('|') {
@@ -5771,6 +6495,26 @@ fn conditional_placeholder(token: &str, item: &serde_json::Value)
         }
     }
     None
+}
+
+/// Drop the arm escapes (`\:`, `\?`, `\\`) at brace depth 0 only:
+/// escapes inside a nested placeholder belong to that placeholder.
+fn unescape_arm(arm: &str) -> String {
+    let mut out = String::with_capacity(arm.len());
+    let mut depth = 0i32;
+    let mut chars = arm.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => { depth += 1; out.push(ch); }
+            '}' => { depth -= 1; out.push(ch); }
+            '\\' if depth == 0
+                && matches!(chars.peek(), Some(':' | '?' | '\\')) => {
+                out.push(chars.next().unwrap());
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
@@ -5832,6 +6576,12 @@ fn apply_item_template(tmpl: &str, item: &serde_json::Value) -> String {
             Some(m) if m.starts_with("preview") => {
                 let n: usize = m[7..].parse().unwrap_or(50);
                 val.replace('\n', " ").chars().take(n).collect()
+            }
+            // `{text:slice80}` is the web `.slice(0, 80)` verbatim
+            // (newlines kept, unlike preview's one-line flattening).
+            Some(m) if m.starts_with("slice") => {
+                let n: usize = m[5..].parse().unwrap_or(80);
+                val.chars().take(n).collect()
             }
             Some("upper") => val.to_uppercase(),
             Some("bool") => {
@@ -6076,6 +6826,18 @@ fn is_layout_widget(w: &WidgetDef) -> bool {
                     "lines" | "vector" | "edges" | "data_table" |
                     "status_text" |
                     "timeline" | "history" | "status" | "alert" | "notice")
+}
+
+/// Indices of column children that take part in the flow. A repeat
+/// is synthetic (its items are the web flex items, there is no
+/// container), so an empty one must not consume a gap either: the
+/// morning repos repeat measured 0px yet pushed Descargas one gap
+/// low (pitch 49 vs 44 native, 43 web).
+fn column_kept_indices(kinds: &[&str], heights: &[f32],
+                       grows: &[f32]) -> Vec<usize> {
+    (0..kinds.len()).filter(|&i| {
+        !(kinds[i] == "repeat" && heights[i] <= 0.0 && grows[i] <= 0.0)
+    }).collect()
 }
 
 /// Resolve column child heights from their bases. Scroll containers
@@ -6433,6 +7195,45 @@ fn text_line_box(font_size: f32, line_height: Option<f32>) -> f32 {
     line_height.unwrap_or(font_size * 1.5).max(font_size * 1.25)
 }
 
+/// Px vertical margins of column children: layout_column adds them
+/// on top of the gap (flex), so intrinsic estimates must too, or a
+/// container sized by estimate clips its last rows.
+fn children_margin_v(children: &[WidgetDef]) -> f32 {
+    children.iter().map(|c| {
+        let cst = BoxStyle::parse(&c.style);
+        cst.margin_t.px() + cst.margin_b.px()
+    }).sum()
+}
+
+/// Chrome's textarea resize grip: two dotted 1px diagonals in
+/// the bottom-right corner (long 6 dots, short 2), neutral grey.
+/// Solid 1.5px strokes inked 2px wide over 10px in blue-grey,
+/// larger and brighter than web (rerank13). Returns the grip
+/// rect for drag handling.
+fn resize_grip_dots(rect: egui::Rect) -> Vec<egui::Pos2> {
+    let (x, y) = (rect.max.x.round(), rect.max.y.round());
+    let mut dots = Vec::with_capacity(8);
+    for i in 0..6 {
+        dots.push(egui::pos2(x - 9.0 + i as f32, y - 4.0 - i as f32));
+    }
+    for i in 0..2 {
+        dots.push(egui::pos2(x - 5.0 + i as f32, y - 4.0 - i as f32));
+    }
+    dots
+}
+
+fn paint_resize_grip(p: &egui::Painter, rect: egui::Rect) -> egui::Rect {
+    // 1px rects vanish under egui's AA feathering; stroking the
+    // dot centres inks exactly those 1px dots at full colour.
+    let dots = resize_grip_dots(rect);
+    let stroke = egui::Stroke::new(1.0, RESIZE_GRIP_GREY);
+    let centre = |d: egui::Pos2| d + egui::vec2(0.5, 0.5);
+    p.line_segment([centre(dots[0]), centre(dots[5])], stroke);
+    p.line_segment([centre(dots[6]), centre(dots[7])], stroke);
+    egui::Rect::from_min_max(
+        egui::pos2(rect.max.x - 14.0, rect.max.y - 14.0), rect.max)
+}
+
 fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
     let st = BoxStyle::parse(&w.style);
     if let Some(h) = st.height {
@@ -6570,6 +7371,7 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
             let (sum, n) = variant_children_height(
                 &w.children, inner, &estimate_node_height);
             sum + gap * n.saturating_sub(1) as f32
+                + children_margin_v(&w.children)
         }
         "details" => {
             // Collapsed by default, like the web rows: the header is the box.
@@ -6584,6 +7386,7 @@ fn estimate_node_height(w: &WidgetDef, avail_h: f32) -> f32 {
             let (sum, n) = variant_children_height(
                 &w.children, inner, &estimate_node_height);
             title_h + sum + gap * (n.saturating_sub(1)) as f32
+                + children_margin_v(&w.children)
         }
         _ => 24.0,
     };
@@ -6634,19 +7437,50 @@ fn select_box_height(st: &BoxStyle, avail_h: f32) -> f32 {
     h
 }
 
-/// Chrome's UA select arrow is a filled ~9x5px triangle whose right
-/// edge sits 5px from the border, in the text colour. A feather
-/// chevron-down is an open stroke ~11px wide ending ~9px from the
-/// border, so it read as a different, smaller control glyph.
+/// Chrome's UA select arrow (Linux) is an open chevron stroke, not
+/// a filled triangle: measured ink 9x6px in buscador's 114px select,
+/// right edge 5px from the border, hollow at the top centre, in the
+/// text colour. A filled 9x5 triangle read as a heavier, different
+/// glyph (rerank12). Stroke 2px over a 7x4.5 skeleton inks ~9x6.
+fn select_arrow_points(rect: egui::Rect) -> [egui::Pos2; 3] {
+    let cx = rect.max.x - 9.5;
+    let cy = rect.center().y + 1.5;
+    [egui::pos2(cx - 3.5, cy - 2.5),
+     egui::pos2(cx, cy + 2.0),
+     egui::pos2(cx + 3.5, cy - 2.5)]
+}
+
 fn draw_select_arrow(p: &egui::Painter, rect: egui::Rect,
                      color: egui::Color32) {
-    let cx = rect.max.x - 9.0;
-    let cy = rect.center().y;
-    p.add(egui::Shape::convex_polygon(
-        vec![egui::pos2(cx - 4.5, cy - 2.5),
-             egui::pos2(cx + 4.5, cy - 2.5),
-             egui::pos2(cx, cy + 2.5)],
-        color, egui::Stroke::NONE));
+    p.add(egui::Shape::line(
+        select_arrow_points(rect).to_vec(),
+        egui::Stroke::new(2.0, color)));
+}
+
+/// Chrome's UA `<details>` marker: a filled disclosure triangle in
+/// the summary colour, flush with the content edge. Measured at a
+/// 13px summary font: closed ink 7 wide x 8 tall; open swaps the
+/// axes. A ▶/▼ glyph at 9px in TEXT_SECONDARY inked 5x6px grey.
+fn details_marker_size(fs: f32, open: bool) -> (f32, f32) {
+    let (w, h) = (fs * 0.54, fs * 0.62);
+    if open { (h, w) } else { (w, h) }
+}
+
+fn draw_details_marker(p: &egui::Painter, hr: egui::Rect, fs: f32,
+                       open: bool, color: egui::Color32) {
+    let (w, h) = details_marker_size(fs, open);
+    let x = hr.min.x;
+    let cy = hr.center().y;
+    let pts = if open {
+        vec![egui::pos2(x, cy - h / 2.0),
+             egui::pos2(x + w, cy - h / 2.0),
+             egui::pos2(x + w / 2.0, cy + h / 2.0)]
+    } else {
+        vec![egui::pos2(x, cy - h / 2.0),
+             egui::pos2(x, cy + h / 2.0),
+             egui::pos2(x + w, cy)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
 /// Body width of a `<select>` (the caller adds `pad_h` once): the
@@ -6689,10 +7523,7 @@ fn estimate_node_width(p: &egui::Painter, w: &WidgetDef, avail_w: f32) -> f32 {
             } else {
                 let heading = matches!(kind, "heading" | "title");
                 let fs = st.font_size.unwrap_or(if heading { 16.0 } else { 12.0 });
-                let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
-                if st.bold {
-                    font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
-                }
+                let font = styled_font(&st, fs, false);
                 text_width(p, &w.label, font, 0.0)
             }
         }
@@ -6919,7 +7750,25 @@ fn configure_fonts(ctx: &egui::Context) {
     ], bold_family.clone(), 0);
     let regular = fonts.families.get(&egui::FontFamily::Proportional)
         .cloned().unwrap_or_default();
-    fonts.families.entry(bold_family).or_default().extend(regular);
+    fonts.families.entry(bold_family).or_default().extend(regular.clone());
+    // Semibold/medium faces for CSS font-weight 600/500, falling
+    // back to the regular family where the face is absent.
+    for (name, key, candidates) in [
+        ("semibold", "SegoeUISemibold", &[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ] as &[&str]),
+        ("medium", "SegoeUIMedium", &[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ] as &[&str]),
+    ] {
+        let family = egui::FontFamily::Name(name.into());
+        add_font(&mut fonts, key, candidates, family.clone(), 0);
+        fonts.families.entry(family).or_default().extend(regular.clone());
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -7246,6 +8095,17 @@ fn card_header(p: &egui::Painter, rect: egui::Rect, title: &str) {
                 mono(9.0), TEXT_MUTED, 1.5);
 }
 
+/// Web .widget content box: 1px border + 10px padding. Omitting the
+/// border made every card body 2px too wide (MSD tiles 121px vs the
+/// web's 120.8px square cells). The header variant's top is the
+/// measured body start (border+padding+header+margin, rounded).
+fn card_content_rect(rect: egui::Rect, hide_header: bool) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 11.0,
+                   rect.min.y + if hide_header { 11.0 } else { 30.5 }),
+        egui::pos2(rect.max.x - 11.0, rect.max.y - 11.0))
+}
+
 /// Card surface: --bg-widget, 1px border rgba(cyan,0.1), radius-md 4px,
 /// 8px corner tick top-left (components.css .widget::before).
 fn paint_card(p: &egui::Painter, rect: egui::Rect, hovered: bool) {
@@ -7485,9 +8345,9 @@ fn label_segment_font(st: &BoxStyle, base_fs: f32, base_mono: bool)
     let chip = st.bg.is_some() || st.border.is_some();
     // <kbd>/<code> keep the UA mono face unless CSS says otherwise.
     let mono_face = st.mono.unwrap_or(chip || base_mono);
-    if st.bold {
-        egui::FontId::new(fs, egui::FontFamily::Name("bold".into()))
-    } else if mono_face { mono(fs) } else { sans(fs) }
+    let mut seg = st.clone();
+    seg.mono = Some(mono_face);
+    styled_font(&seg, fs, mono_face)
 }
 
 fn label_segments_width(p: &egui::Painter,
@@ -7629,7 +8489,7 @@ fn text_edit_styled(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String,
         }
             .id_salt(id.to_string())
             .hint_text(egui::RichText::new(hint).font(font.clone())
-                       .color(alpha(TEXT_SECONDARY, 160)))
+                       .color(alpha(PLACEHOLDER_GREY, 235)))
             .font(font.clone())
             .text_color(st.and_then(|st| st.color)
                         .unwrap_or(TEXT_PRIMARY))
@@ -7867,6 +8727,7 @@ impl eframe::App for App {
         self.status_pill(ctx);
         self.confirm_install_window(ctx);
         self.context_menu(ctx);
+        self.select_popup_window(ctx);
         self.icon_picker_window(ctx);
         self.size_editor_window(ctx);
         self.confirm_delete_scene_window(ctx);
@@ -8402,12 +9263,12 @@ impl App {
             let head = p.with_clip_rect(rect.shrink(1.0));
             let name_fit = fit_spaced(&p, &name.to_uppercase(), &mono(9.0),
                                       1.5, (rect.width() - 20.0).max(0.0));
-            draw_spaced(&head, egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0),
+            draw_spaced(&head, egui::pos2(rect.min.x + 11.0, rect.min.y + 10.0),
                         &name_fit, mono(9.0), TEXT_MUTED, 1.5);
             // Header widgets the web JS appends to .widget-header
             // (Metadata reset refresh-cw, 30x30 at the right edge).
             if let Some(e) = &ext {
-                let mut hx = rect.max.x - 10.0;
+                let mut hx = rect.max.x - 11.0;
                 for hw in e.header_widgets.iter().rev() {
                     let hst = BoxStyle::parse(&hw.style);
                     let hw_w = hst.width.map(|w| w.resolve(rect.width()))
@@ -8455,16 +9316,13 @@ impl App {
         let inner = if full_bleed {
             rect
         } else if hide_header {
-            // .widget padding 10px with the header absent (custom JS/UIs
-            // hide .widget-header and the body fills the content box).
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0),
-                egui::pos2(rect.max.x - 10.0, rect.max.y - 10.0))
+            // .widget border 1px + padding 10px with the header absent
+            // (custom JS/UIs hide .widget-header; body fills content box).
+            card_content_rect(rect, true)
         } else {
-            // padding 10px, header line (~13.5px) + 6px margin-bottom.
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + 10.0, rect.min.y + 31.0),
-                egui::pos2(rect.max.x - 10.0, rect.max.y - 10.0))
+            // Border 1px + padding 10px sides/bottom; top already
+            // includes the header line (~13.5px) + 6px margin-bottom.
+            card_content_rect(rect, false)
         };
         let clip = p.with_clip_rect(inner);
 
@@ -8862,26 +9720,37 @@ impl App {
             .filter(|c| !is_absolute(c) && self.node_visible(ext, c))
             .cloned().collect();
         for ch in &mut flow { self.prune_hidden(ext, ch); }
-        let n = flow.len();
-        if n == 0 { return; }
+        if flow.is_empty() { return; }
         let gap = st.gap.unwrap_or(6.0);
         let avail = rect.height();
-        let gaps = gap * n.saturating_sub(1) as f32;
         // Scroll containers keep natural heights and offset their rows:
         // a grow child there bases on its content, not on zero.
         let scrollable = sty_val(&w.style, &["scroll", "overflow", "scroll_y"])
             .map(|v| v.as_bool()
                 .unwrap_or_else(|| !matches!(v.as_str(), Some("hidden") | Some("visible"))))
             .unwrap_or(false);
-        let mut heights = Vec::with_capacity(n);
-        let mut grow = Vec::with_capacity(n);
-        let mut shrink = Vec::with_capacity(n);
+        let mut heights = Vec::with_capacity(flow.len());
+        let mut grow = Vec::with_capacity(flow.len());
+        let mut shrink = Vec::with_capacity(flow.len());
         for ch in &flow {
             let cst = BoxStyle::parse(&ch.style);
             let g = cst.grow.max(0.0);
             grow.push(g);
             shrink.push(cst.shrink.max(0.0));
-            let basis = cst.height.or(cst.basis);
+            // `flex:1` basis 0 in a scroll column bases on content,
+            // not zero (the converter now emits the CSS basis).
+            let basis = cst.height.or(cst.basis).filter(|b| {
+                !(scrollable && g > 0.0 && cst.height.is_none()
+                    && b.resolve(avail) <= 0.01)
+            });
+            if ch.kind == "textarea"
+                && cst.resize.as_deref() != Some("none") {
+                if let Some(h) = self.textarea_sizes
+                    .get(&format!("{}/{}", ext.id, ch.id)) {
+                    heights.push(*h);
+                    continue;
+                }
+            }
             if let Some(b) = basis {
                 let mut h = b.resolve(avail).max(0.0);
                 if let Some(minh) = cst.min_h { h = h.max(minh.resolve(avail)); }
@@ -8916,7 +9785,7 @@ impl App {
                 if let Some(mh) = self.tiles_measured_height(ext, ch, rect.width()) {
                     h = mh;
                 }
-                if let Some(mh) = self.repeat_measured_height(ext, ch, rect.width()) {
+                if let Some(mh) = self.repeat_measured_height(p, ext, ch, rect.width()) {
                     h = mh;
                 }
                 if let Some(minh) = cst.min_h { h = h.max(minh.resolve(avail)); }
@@ -8924,6 +9793,19 @@ impl App {
                 heights.push(h.max(0.0));
             }
         }
+        // An empty repeat is no flex item at all (see
+        // column_kept_indices): drop it before gaps are counted.
+        let kinds: Vec<&str> = flow.iter().map(|c| c.kind.as_str()).collect();
+        let kept = column_kept_indices(&kinds, &heights, &grow);
+        if kept.len() != flow.len() {
+            flow = kept.iter().map(|&i| flow[i].clone()).collect();
+            heights = kept.iter().map(|&i| heights[i]).collect();
+            grow = kept.iter().map(|&i| grow[i]).collect();
+            shrink = kept.iter().map(|&i| shrink[i]).collect();
+        }
+        let n = flow.len();
+        if n == 0 { return; }
+        let gaps = gap * n.saturating_sub(1) as f32;
         // Vertical margins: px margins consume space like gaps; auto
         // margins (margin-top:auto, pin_bottom) absorb what is left
         // after grow, pinning footers to the card bottom.
@@ -8969,8 +9851,15 @@ impl App {
             if let Some(minh) = cst.min_h {
                 heights[i] = heights[i].max(minh.resolve(avail));
             }
+            // A dragged resize grip beats the CSS max-height cap:
+            // the measured box height is not a user limit.
+            let dragged = flow[i].kind == "textarea"
+                && self.textarea_sizes.contains_key(
+                    &format!("{}/{}", ext.id, flow[i].id));
             if let Some(maxh) = cst.max_h {
-                heights[i] = heights[i].min(maxh.resolve(avail));
+                if !dragged {
+                    heights[i] = heights[i].min(maxh.resolve(avail));
+                }
             }
         }
         // Auto margins first (after grow), then justify-content with
@@ -9463,12 +10352,14 @@ impl App {
             open = !open;
             self.inputs.insert(key, if open { "1".into() } else { "0".into() });
         }
-        // Web UA marker is a filled triangle, not a chevron.
-        let arrow = if open { "\u{25bc}" } else { "\u{25b6}" };
-        p.text(egui::pos2(hr.min.x + 2.0, hr.center().y),
-               egui::Align2::LEFT_CENTER, arrow, sans(9.0),
-               TEXT_SECONDARY);
+        // Chrome's UA details marker is a filled triangle in the
+        // summary's own colour, ink ~7x8px at a 13px summary font,
+        // flush with the content edge. A 9px ▶ glyph in
+        // TEXT_SECONDARY inked only 5x6px grey, reading smaller and
+        // dimmer than web (puente/reglas/audio, rerank12).
         let fs = st.font_size.unwrap_or(13.0);
+        draw_details_marker(p, hr, fs, open,
+                            st.color.unwrap_or(TEXT_PRIMARY));
         let raw_label = if let Some(ctx) = self.item_stack.last() {
             apply_item_template(&w.label, &ctx.value)
         } else {
@@ -9518,7 +10409,12 @@ impl App {
                 let (sum, n) = variant_children_height(
                     &w.children, avail_w,
                     &|c, a| self.intrinsic_height(c, a));
+                // layout_column adds child margins on top of the
+                // gap; omitting them here sized a repeat card
+                // (name + description + button row with
+                // margin-top) short and clipped its text lines.
                 sum + gap * n.saturating_sub(1) as f32
+                    + children_margin_v(&w.children)
             }
             "grid" => {
                 let cols = st.columns.unwrap_or(1).max(1);
@@ -9694,6 +10590,12 @@ impl App {
                 if resp.clicked() {
                     self.slots.insert(
                         format!("{}/{}", ext.id, slot), item.clone());
+                    // Project-card click also opens its editor dialog
+                    // (web openCanvas after storing the project).
+                    if !w.open_dialog.is_empty() {
+                        self.dialog_open = Some((ext.id.clone(),
+                                                 w.open_dialog.clone()));
+                    }
                 }
             }
             self.item_stack.push(ItemCtx { id: item_id, value: item.clone() });
@@ -9762,6 +10664,12 @@ impl App {
         }
         match kind {
             "button" => {
+                // Chained read->write payload templates read this
+                // action's watched value at click time.
+                if !w.data_from_action.is_empty() {
+                    self.ensure_value(ext, &w.data_from_action.clone(),
+                                      w.poll_interval_ms.or(Some(800)));
+                }
                 let busy = self.is_pending(&ext.id, &w.action);
                 let slot_label = if w.from_slot.is_empty()
                     || !w.slot_payload.is_empty()
@@ -10091,8 +10999,15 @@ impl App {
                        font, fg);
                 draw_select_arrow(p, body, fg);
                 if resp.clicked() {
-                    idx = (idx + 1) % opts.len();
-                    self.inputs.insert(key, opt_val(&opts[idx].1));
+                    // Web <select>: open the option list, do not cycle.
+                    self.select_popup = Some(SelectPopup {
+                        rect: body, options: opts.clone(), current: idx,
+                        scroll: 0.0, opened_frame: self.frames,
+                        ext_id: ext.id.clone(), input_key: key.clone(),
+                        index_key: None, action: w.action.clone(),
+                        input_name: w.input_name.clone(),
+                        fire_action: w.data_key.is_empty(), form: None,
+                    });
                 }
                 return;
             }
@@ -10601,13 +11516,99 @@ impl App {
                 // pan on the background, wheel zoom. Edited nodes and
                 // connections are published as JSON inputs for a save button.
                 let st_key = format!("{}/{}", ext.id, w.id);
-                let source = if w.from_slot.is_empty() { None }
-                    else { self.slots.get(&format!("{}/{}", ext.id, w.from_slot))
-                        .cloned() };
+                // Node-editing canvases load {elements, connections}
+                // for the clicked project through the web's own
+                // action; the result lands in a slot the leaf reads.
+                let load_action = sty_val(&w.style,
+                    &["canvas_load_action"]).and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let save_action = sty_val(&w.style,
+                    &["canvas_save_action"]).and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let project_slot = sty_val(&w.style,
+                    &["canvas_project_slot"]).and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let graph_load = sty_val(&w.style,
+                    &["graph_load_action"]).and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let graph_mode = !graph_load.is_empty();
+                if graph_mode {
+                    let cs = self.canvas_state.entry(st_key.clone())
+                        .or_default();
+                    cs.save_action = sty_val(&w.style,
+                        &["graph_save_action"]).and_then(|v| v.as_str())
+                        .unwrap_or("").to_string();
+                    cs.graph_types = sty_val(&w.style,
+                        &["graph_node_types"]).cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    cs.graph_autosave_ms = sty_val(&w.style,
+                        &["graph_autosave_ms"]).and_then(scalar_f32)
+                        .map(|v| v as u64).unwrap_or(650);
+                    if cs.load_for != "graph" {
+                        cs.load_for = "graph".to_string();
+                        self.run_action(&ext.id, &graph_load, None,
+                            &graph_load, false,
+                            Some(format!("slot:canvas_data_{}", w.id)));
+                    }
+                }
+                if !load_action.is_empty() && !project_slot.is_empty() {
+                    let project_id = self.slots
+                        .get(&format!("{}/{}", ext.id, project_slot))
+                        .and_then(|v| v.get("id")).map(scalar_text)
+                        .unwrap_or_default();
+                    let cs = self.canvas_state.entry(st_key.clone())
+                        .or_default();
+                    cs.save_action = save_action.clone();
+                    if !project_id.is_empty() && cs.load_for != project_id {
+                        // Web openCanvas resets nodes/pan/scale, then
+                        // loads; drop the previous project's slot so
+                        // its nodes never paint under the new one.
+                        cs.load_for = project_id.clone();
+                        cs.project_id = project_id.clone();
+                        cs.elements.clear();
+                        cs.connections = serde_json::json!([]);
+                        cs.source = String::new();
+                        cs.sel = None;
+                        cs.dirty = false;
+                        cs.save_due = None;
+                        self.slots.remove(
+                            &format!("{}/canvas_data_{}", ext.id, w.id));
+                        self.run_action(&ext.id, &load_action,
+                            Some(serde_json::json!({ "id": project_id })),
+                            &load_action, false,
+                            Some(format!("slot:canvas_data_{}", w.id)));
+                    }
+                }
+                let source = if !w.from_slot.is_empty() {
+                    self.slots.get(&format!("{}/{}", ext.id, w.from_slot))
+                        .cloned()
+                } else if !load_action.is_empty() || graph_mode {
+                    self.slots.get(&format!("{}/canvas_data_{}",
+                                            ext.id, w.id)).cloned()
+                } else { None };
                 let sig = source.as_ref().map(|v| v.to_string()).unwrap_or_default();
                 let stale = self.canvas_state.get(&st_key)
                     .map(|c| c.source != sig).unwrap_or(true);
-                if stale {
+                if stale && source.is_some() && graph_mode {
+                    let picked = source.as_ref()
+                        .and_then(|v| graph_pick(v));
+                    let old = self.canvas_state.remove(&st_key)
+                        .unwrap_or_default();
+                    let (npc, conv, graph) = picked.unwrap_or_default();
+                    let (elements, connections) =
+                        graph_to_elements(&graph, &old.graph_types);
+                    self.canvas_state.insert(st_key.clone(), CanvasState {
+                        source: sig, pan: egui::vec2(70.0, 50.0),
+                        zoom: 1.0, elements, connections,
+                        load_for: old.load_for,
+                        save_action: old.save_action,
+                        graph, graph_npc: npc, graph_conv: conv,
+                        graph_types: old.graph_types,
+                        graph_autosave_ms: old.graph_autosave_ms,
+                        graph_ops: old.graph_ops,
+                        zoom_min: old.zoom_min, zoom_max: old.zoom_max,
+                        ..Default::default() });
+                } else if stale && source.is_some() {
                     let elements = source.as_ref().and_then(|v| v.get("elements"))
                         .and_then(|e| e.as_array()).cloned().unwrap_or_default();
                     let connections = source.as_ref()
@@ -10617,11 +11618,16 @@ impl App {
                         serde_json::Value::Array(elements.clone()).to_string());
                     self.inputs.insert(format!("{st_key}:connections"),
                         connections.to_string());
+                    let old = self.canvas_state.remove(&st_key)
+                        .unwrap_or_default();
                     self.canvas_state.insert(st_key.clone(), CanvasState {
                         source: sig, pan: egui::Vec2::ZERO, zoom: 1.0,
-                        elements, connections, drag: None, sel: None,
-                        edit_sig: String::new(), link: None,
-                        link_pos: egui::Pos2::ZERO, resize: None, cell: None });
+                        elements, connections,
+                        project_id: old.project_id, load_for: old.load_for,
+                        save_action: old.save_action,
+                        pending_add: old.pending_add,
+                        zoom_min: old.zoom_min, zoom_max: old.zoom_max,
+                        ..Default::default() });
                 }
                 let Some(mut cs) = self.canvas_state.remove(&st_key) else {
                     return;
@@ -10644,13 +11650,234 @@ impl App {
                 let bg = ui.interact(body,
                     ui.id().with(("cv-bg", ext.id.as_str(), &w.id)),
                     egui::Sense::click_and_drag());
+                if cs.fit_pending {
+                    cs.fit_pending = false;
+                    if cs.elements.is_empty() {
+                        // Web fit with no nodes keeps the zoom
+                        // (abyss fitView returns, ideas centreCanvas
+                        // only pans): do not reset to 100%.
+                    } else {
+                        let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+                        let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+                        for e in &cs.elements {
+                            let x = e.get("x").and_then(scalar_f32)
+                                .unwrap_or(0.0);
+                            let y = e.get("y").and_then(scalar_f32)
+                                .unwrap_or(0.0);
+                            let wdt = e.get("width").and_then(scalar_f32)
+                                .unwrap_or(160.0);
+                            let hgt = e.get("height").and_then(scalar_f32)
+                                .unwrap_or(80.0);
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x + wdt);
+                            max_y = max_y.max(y + hgt);
+                        }
+                        let pad = 80.0;
+                        cs.zoom = ((body.width() - pad * 2.0)
+                                / (max_x - min_x).max(1.0))
+                            .min((body.height() - pad * 2.0)
+                                / (max_y - min_y).max(1.0))
+                            .clamp(cs.zoom_min, cs.zoom_max);
+                        cs.pan = egui::vec2(
+                            (body.width() - (max_x - min_x) * cs.zoom)
+                                / 2.0 - min_x * cs.zoom,
+                            (body.height() - (max_y - min_y) * cs.zoom)
+                                / 2.0 - min_y * cs.zoom);
+                    }
+                    self.inputs.insert(
+                        format!("{}/state/zoom_{}", ext.id, w.id),
+                        format!("{}%", (cs.zoom * 100.0).round() as i64));
+                }
                 if ui.rect_contains_pointer(body) {
                     let d = ui.input(|i| i.smooth_scroll_delta.y);
                     if d != 0.0 {
-                        cs.zoom = (cs.zoom * (1.0 + d * 0.002)).clamp(0.15, 3.0);
+                        cs.zoom = (cs.zoom * (1.0 + d * 0.002))
+                            .clamp(cs.zoom_min, cs.zoom_max);
+                        self.inputs.insert(
+                            format!("{}/state/zoom_{}", ext.id, w.id),
+                            format!("{}%",
+                                (cs.zoom * 100.0).round() as i64));
                     }
                 }
                 let origin = body.min + cs.pan;
+                // Graph toolbar ops queued by graph_* local actions
+                // (web undo/redo/copy/paste/addNode/saveGraph).
+                let mut graph_changed = false;
+                if graph_mode {
+                    if ui.ctx().memory(|m| m.focused().is_none()) {
+                        let (ctrl, z, y, c, v) = ui.input(|i| (
+                            i.modifiers.ctrl || i.modifiers.command,
+                            i.key_pressed(egui::Key::Z),
+                            i.key_pressed(egui::Key::Y),
+                            i.key_pressed(egui::Key::C),
+                            i.key_pressed(egui::Key::V)));
+                        if ctrl && z { cs.graph_ops.push("undo".into()); }
+                        if ctrl && y { cs.graph_ops.push("redo".into()); }
+                        if ctrl && c { cs.graph_ops.push("copy".into()); }
+                        if ctrl && v { cs.graph_ops.push("paste".into()); }
+                    }
+                    let mut save_now = false;
+                    for op in std::mem::take(&mut cs.graph_ops) {
+                        let snapshot = elements_to_graph(
+                            &cs.graph, &cs.elements, &cs.connections);
+                        if let Some(ntype) = op.strip_prefix("add:") {
+                            if cs.graph.is_null() { continue; }
+                            cs.graph_undo.push(snapshot);
+                            if cs.graph_undo.len() > 60 {
+                                cs.graph_undo.remove(0);
+                            }
+                            cs.graph_redo.clear();
+                            let meta = cs.graph_types.get(ntype).cloned()
+                                .unwrap_or_default();
+                            let mut node = meta.get("defaults").cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let cx = (body.center().x - origin.x) / cs.zoom;
+                            let cy = (body.center().y - origin.y) / cs.zoom;
+                            if let Some(o) = node.as_object_mut() {
+                                o.insert("type".into(),
+                                         serde_json::json!(ntype));
+                                o.insert("at".into(), serde_json::json!([
+                                    (cx - 125.0).round(),
+                                    (cy - 50.0).round()]));
+                            }
+                            let id = next_node_id(&cs.elements);
+                            let mut g = elements_to_graph(&cs.graph,
+                                &cs.elements, &cs.connections);
+                            if let Some(nodes) = g.get_mut("nodes")
+                                    .and_then(|n| n.as_object_mut()) {
+                                nodes.insert(id.clone(), node);
+                            }
+                            cs.graph = g;
+                            let (els, conns) = graph_to_elements(
+                                &cs.graph, &cs.graph_types);
+                            cs.elements = els; cs.connections = conns;
+                            cs.sel = cs.elements.iter().position(|e|
+                                e.get("id").and_then(|i| i.as_str())
+                                    == Some(id.as_str()));
+                            graph_changed = true;
+                        } else if op == "undo" || op == "redo" {
+                            let (from, to) = if op == "undo" {
+                                (&mut cs.graph_undo, &mut cs.graph_redo)
+                            } else {
+                                (&mut cs.graph_redo, &mut cs.graph_undo)
+                            };
+                            if let Some(prev) = from.pop() {
+                                to.push(snapshot);
+                                cs.graph = prev;
+                                let (els, conns) = graph_to_elements(
+                                    &cs.graph, &cs.graph_types);
+                                cs.elements = els;
+                                cs.connections = conns;
+                                cs.sel = None;
+                                graph_changed = true;
+                            }
+                        } else if op == "copy" {
+                            if let Some(si) = cs.sel {
+                                if let Some(el) = cs.elements.get(si) {
+                                    cs.graph_clip = el.clone();
+                                    cs.graph_paste_serial = 0;
+                                }
+                            }
+                        } else if op == "paste" {
+                            if cs.graph_clip.is_null()
+                                    || cs.graph.is_null() { continue; }
+                            cs.graph_undo.push(snapshot);
+                            cs.graph_redo.clear();
+                            cs.graph_paste_serial += 1;
+                            let cascade =
+                                (cs.graph_paste_serial - 1) as f32 * 24.0;
+                            let mut el = cs.graph_clip.clone();
+                            let cx = (body.center().x - origin.x) / cs.zoom;
+                            let cy = (body.center().y - origin.y) / cs.zoom;
+                            if let Some(o) = el.as_object_mut() {
+                                o.insert("id".into(), serde_json::json!(
+                                    next_node_id(&cs.elements)));
+                                o.insert("x".into(), serde_json::json!(
+                                    (cx - 125.0 + cascade).round()));
+                                o.insert("y".into(), serde_json::json!(
+                                    (cy - 55.0 + cascade).round()));
+                            }
+                            cs.elements.push(el);
+                            cs.sel = Some(cs.elements.len() - 1);
+                            graph_changed = true;
+                        } else if op == "save" {
+                            save_now = true;
+                        }
+                    }
+                    if save_now && cs.dirty && !cs.graph_npc.is_empty() {
+                        cs.dirty = false;
+                        cs.save_due = None;
+                        let action = cs.save_action.clone();
+                        let body = graph_save_body(&cs.graph_npc,
+                            &cs.graph_conv, &cs.graph);
+                        self.run_action(&ext.id, &action, Some(body),
+                                        &action, false, None);
+                    }
+                }
+                // Toolbar adds queued by canvas_add: place at the
+                // viewport centre, select, autosave (web addNode).
+                let mut added = false;
+                for (ntype, title, icon, grid_size)
+                        in std::mem::take(&mut cs.pending_add) {
+                    let (nw, nh) = if grid_size > 0 {
+                        (180.0 + grid_size as f32 * 40.0,
+                         if grid_size == 4 { 240.0 } else { 200.0 })
+                    } else { (200.0, 80.0) };
+                    let cx = (body.center().x - origin.x) / cs.zoom;
+                    let cy = (body.center().y - origin.y) / cs.zoom;
+                    let top = cs.elements.iter()
+                        .filter_map(|e| e.get("z").and_then(|z| z.as_i64()))
+                        .max().unwrap_or(0);
+                    let mut node = serde_json::json!({
+                        "id": next_node_id(&cs.elements),
+                        "type": ntype, "title": title, "icon": icon,
+                        "content": "",
+                        "x": (cx - nw / 2.0).round(),
+                        "y": (cy - nh / 2.0).round(),
+                        "width": nw, "height": nh, "z": top + 1 });
+                    if grid_size > 0 {
+                        node["gridSize"] = serde_json::json!(grid_size);
+                        node["images"] = serde_json::Value::Array(
+                            vec![serde_json::Value::Null; grid_size]);
+                    }
+                    cs.elements.push(node);
+                    cs.sel = Some(cs.elements.len() - 1);
+                    cs.edit_sig.clear();
+                    added = true;
+                }
+                // Delete/Backspace removes the selected node and its
+                // connections, unless typing in a field (web onKeyDown).
+                let mut deleted = false;
+                if cs.sel.is_some()
+                        && ui.ctx().memory(|m| m.focused().is_none())
+                        && ui.input(|i| i.key_pressed(egui::Key::Delete)
+                            || i.key_pressed(egui::Key::Backspace)) {
+                    if let Some(si) = cs.sel.take() {
+                        if si < cs.elements.len() {
+                            if graph_mode {
+                                let snap = elements_to_graph(&cs.graph,
+                                    &cs.elements, &cs.connections);
+                                cs.graph_undo.push(snap);
+                                cs.graph_redo.clear();
+                            }
+                            let gone = cs.elements[si].get("id")
+                                .and_then(|i| i.as_str())
+                                .unwrap_or("").to_string();
+                            cs.elements.remove(si);
+                            if let Some(conns) =
+                                    cs.connections.as_array_mut() {
+                                conns.retain(|c|
+                                    c.get("source").and_then(|x| x.as_str())
+                                        != Some(gone.as_str())
+                                    && c.get("target").and_then(|x| x.as_str())
+                                        != Some(gone.as_str()));
+                            }
+                            cs.edit_sig.clear();
+                            deleted = true;
+                        }
+                    }
+                }
                 // Connections under the nodes: bezier from source anchor to
                 // target anchor (offsets relative to each node origin).
                 let node_pos = |id: &str| -> Option<(f32, f32)> {
@@ -10685,7 +11912,7 @@ impl App {
                 let mut order: Vec<usize> = (0..cs.elements.len()).collect();
                 order.sort_by_key(|i| cs.elements[*i].get("z")
                     .and_then(|z| z.as_i64()).unwrap_or(0));
-                let mut changed = false;
+                let mut changed = graph_changed;
                 let mut top_z = order.last()
                     .and_then(|i| cs.elements[*i].get("z"))
                     .and_then(|z| z.as_i64()).unwrap_or(0);
@@ -10786,6 +12013,14 @@ impl App {
                         let press = ui.input(|i| i.pointer.press_origin())
                             .or_else(|| resp.interact_pointer_pos());
                         if let Some(pos) = press {
+                            if graph_mode {
+                                let snap = elements_to_graph(&cs.graph,
+                                    &cs.elements, &cs.connections);
+                                if cs.graph_undo.last() != Some(&snap) {
+                                    cs.graph_undo.push(snap);
+                                    cs.graph_redo.clear();
+                                }
+                            }
                             let ox = cs.elements[i].get("x")
                                 .and_then(scalar_f32).unwrap_or(0.0);
                             let oy = cs.elements[i].get("y")
@@ -10875,11 +12110,25 @@ impl App {
                                     }).unwrap_or(false);
                                     if !sid.is_empty() && !tid.is_empty()
                                         && sid != tid && !dup {
+                                        if graph_mode {
+                                            let snap = elements_to_graph(
+                                                &cs.graph, &cs.elements,
+                                                &cs.connections);
+                                            cs.graph_undo.push(snap);
+                                            cs.graph_redo.clear();
+                                        }
                                         let n = cs.connections.as_array()
                                             .map(|a| a.len()).unwrap_or(0) + 1;
+                                        let port = cs.connections
+                                            .as_array().map(|a| a.iter()
+                                                .filter(|c| c.get("source")
+                                                    .and_then(|x| x.as_str())
+                                                    == Some(sid.as_str()))
+                                                .count()).unwrap_or(0);
                                         let conn = serde_json::json!({
                                             "id": format!("c{n}"),
                                             "source": sid, "sx": sw, "sy": sh / 2.0,
+                                            "port": port,
                                             "target": tid, "tx": 0.0, "ty": th / 2.0 });
                                         match cs.connections.as_array_mut() {
                                             Some(a) => a.push(conn),
@@ -10961,6 +12210,8 @@ impl App {
                     cs.edit_sig.clear();
                 }
                 // Toolbar: add a note and edit the selected one.
+                // Graph mode has its own converted palette/toolbar.
+                if !graph_mode {
                 let tb = egui::Rect::from_min_size(body.min,
                     egui::vec2(body.width(), 22.0));
                 clip.rect_filled(tb, 0.0, alpha(BG_SECONDARY, 220));
@@ -10980,10 +12231,9 @@ impl App {
                 if add.clicked() {
                     let cx = (body.center().x - origin.x) / cs.zoom - 100.0;
                     let cy = (body.center().y - origin.y) / cs.zoom - 40.0;
-                    let n = cs.elements.len() + 1;
                     top_z += 1;
                     cs.elements.push(serde_json::json!({
-                        "id": format!("n{n}"), "type": "note",
+                        "id": next_node_id(&cs.elements), "type": "note",
                         "title": "Nota nueva", "content": "",
                         "x": cx, "y": cy, "width": 200, "height": 80,
                         "z": top_z }));
@@ -11048,7 +12298,18 @@ impl App {
                                   if del.hovered() { ACCENT_RED }
                                   else { TEXT_PRIMARY });
                         if del.clicked() {
+                            let gone = cs.elements[si].get("id")
+                                .and_then(|i| i.as_str())
+                                .unwrap_or("").to_string();
                             cs.elements.remove(si);
+                            if let Some(conns) =
+                                    cs.connections.as_array_mut() {
+                                conns.retain(|c|
+                                    c.get("source").and_then(|x| x.as_str())
+                                        != Some(gone.as_str())
+                                    && c.get("target").and_then(|x| x.as_str())
+                                        != Some(gone.as_str()));
+                            }
                             cs.sel = None;
                             cs.edit_sig.clear();
                             changed = true;
@@ -11109,11 +12370,44 @@ impl App {
                         }
                     }
                 }
-                if changed {
+                }
+                if changed || added || deleted {
                     self.inputs.insert(st_key.clone(),
                         serde_json::Value::Array(cs.elements.clone()).to_string());
                     self.inputs.insert(format!("{st_key}:connections"),
                         cs.connections.to_string());
+                    if graph_mode {
+                        cs.graph = elements_to_graph(&cs.graph,
+                            &cs.elements, &cs.connections);
+                    }
+                    if !cs.save_action.is_empty()
+                            && (!cs.project_id.is_empty()
+                                || !cs.graph_npc.is_empty()) {
+                        // Web scheduleSave debounces (1500 ms ideas,
+                        // AUTOSAVE_MS graph).
+                        let ms = if graph_mode {
+                            cs.graph_autosave_ms } else { 1500 };
+                        cs.dirty = true;
+                        cs.save_due = Some(Instant::now()
+                            + std::time::Duration::from_millis(ms));
+                        ui.ctx().request_repaint_after(
+                            std::time::Duration::from_millis(ms));
+                    }
+                }
+                if cs.dirty && cs.save_due
+                        .map(|due| Instant::now() >= due).unwrap_or(false) {
+                    cs.dirty = false;
+                    cs.save_due = None;
+                    let action = cs.save_action.clone();
+                    let body = if cs.graph_npc.is_empty() {
+                        canvas_save_body(&cs.project_id,
+                            &cs.elements, &cs.connections)
+                    } else {
+                        graph_save_body(&cs.graph_npc, &cs.graph_conv,
+                                        &cs.graph)
+                    };
+                    self.run_action(&ext.id, &action, Some(body),
+                                    &action, false, None);
                 }
                 if std::env::var("CF_DEBUG_RECTS").is_ok() {
                     eprintln!("canvas {} {} {} {} {} {} nodes={} zoom={:.2} pan=({:.0},{:.0})",
@@ -11288,7 +12582,18 @@ impl App {
                                 .or_else(|| image_grid_array(v))
                         }
                     });
-                let cols = val.as_ref().and_then(image_grid_columns)
+                // `columns_from`: a stepper field drives the column
+                // count immediately, like the web re-render; the
+                // data value (per_row) is the seed before it paints.
+                let cols_from = sty_val(&w.style,
+                        &["columns_from", "columnsFrom"])
+                    .and_then(|x| x.as_str())
+                    .and_then(|inp| self.inputs
+                        .get(&format!("{}/{inp}", ext.id)))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|c| *c > 0);
+                let cols = cols_from
+                    .or_else(|| val.as_ref().and_then(image_grid_columns))
                     .unwrap_or_else(|| st.columns.unwrap_or(6))
                     .clamp(1, 12);
                 let gap = st.gap.unwrap_or(5.0);
@@ -11575,6 +12880,10 @@ impl App {
                                 .map(|a| a.iter().map(scalar_text)
                                      .collect::<Vec<_>>().join("+"))
                                 .unwrap_or_default();
+                            let profile = cell_labels.as_ref()
+                                .map(|v| v.get("value").unwrap_or(v))
+                                .and_then(|r| r.get("active"))
+                                .map(scalar_text).unwrap_or_default();
                             let ctxv = serde_json::json!({
                                 "index": i, "key": cell_key, "image": img_url,
                                 "label": cell_label(cell_labels.as_ref(),
@@ -11587,7 +12896,15 @@ impl App {
                                 "color": cell_obj.get("color")
                                     .map(scalar_text).unwrap_or_default(),
                                 "has_icon": cell_obj.get("icon").is_some()
-                                    || cell_obj.get("builtin").is_some() });
+                                    || cell_obj.get("builtin").is_some(),
+                                // Whole cell object + its list field,
+                                // so a selected-item editor can mutate
+                                // and autosave it (MSD actions).
+                                "profile": profile,
+                                "actions": cell_obj.get("actions")
+                                    .cloned().unwrap_or_else(
+                                        || serde_json::json!([])),
+                                "slot": cell_obj });
                             let mut obj = serde_json::Map::new();
                             if let Some(m) = w.data.as_object() {
                                 for (k, v) in m { obj.insert(k.clone(), v.clone()); }
@@ -11595,6 +12912,25 @@ impl App {
                             if let Some(m) = w.item_payload.as_object() {
                                 for (k, tmpl) in m {
                                     let val = match tmpl {
+                                        // `{slot:selected_key.index}`:
+                                        // a field of another slot (the
+                                        // selected key a gallery pick
+                                        // applies to).
+                                        serde_json::Value::String(s)
+                                            if s.starts_with("{slot:") => {
+                                            let inner = s.trim_start_matches(
+                                                "{slot:").trim_end_matches('}');
+                                            match inner.split_once('.') {
+                                                Some((slot, path)) => self
+                                                    .slots.get(&format!(
+                                                        "{}/{slot}", ext.id))
+                                                    .and_then(|v| resolve_path(
+                                                        v, path).cloned())
+                                                    .unwrap_or(
+                                                        serde_json::Value::Null),
+                                                None => serde_json::Value::Null,
+                                            }
+                                        }
                                         serde_json::Value::String(s) =>
                                             apply_item_value_template(s, &ctxv),
                                         other => other.clone(),
@@ -12205,6 +13541,15 @@ impl App {
             }
             "heading" | "title" | "paragraph" | "subtitle" | "muted" | "caption" => {
                 let mut text = w.label.clone();
+                // Local-state label (canvas zoom %): the state the
+                // toolbar buttons publish wins over the static copy.
+                if let Some(key) = sty_val(&w.style, &["label_state"])
+                    .and_then(|x| x.as_str()) {
+                    if let Some(v) = self.inputs.get(
+                            &format!("{}/state/{key}", ext.id)) {
+                        text = v.clone();
+                    }
+                }
                 // Selected-cell heading: style.slot_format over the
                 // selected_key slot index, alt format on one column.
                 if let Some(fmt) = sty_val(&w.style, &["slot_format"])
@@ -12248,7 +13593,12 @@ impl App {
                         if !s.is_empty() { text = s; }
                     }
                 } else if !w.action.is_empty() {
-                    if w.method == "POST" && !w.data.is_null() {
+                    // Query-bound text re-POSTs with sibling inputs in
+                    // paint_widget; a GET poll here would race it and
+                    // overwrite the queried value (Report tab).
+                    if !w.query_inputs.is_empty() {
+                        self.ensure_query(ext, w);
+                    } else if w.method == "POST" && !w.data.is_null() {
                         self.ensure_value_post(ext, &w.action, w.data.clone(),
                                                w.poll_interval_ms);
                     } else {
@@ -12261,7 +13611,12 @@ impl App {
                             sv.response.clone()
                         } else { sv.value.clone() };
                         if let Some(v) = &base {
-                            if !w.value_path.is_empty() || !w.format.is_empty() {
+                            if let Some(error) = v.get("error")
+                                .and_then(|e| e.as_str()) {
+                                // Backend `{error: ...}` body: the web
+                                // paints r.error as the body text.
+                                text = error.to_string();
+                            } else if !w.value_path.is_empty() || !w.format.is_empty() {
                                 if let Some(s) = leaf_value_text_ctx(
                                     w, v, Some((&self.inputs, &ext.id))) {
                                     if !s.is_empty() { text = s; }
@@ -12272,6 +13627,9 @@ impl App {
                                             .map(|x| scalar_text(x)).unwrap_or_else(|| scalar_text(v)) };
                                 if !s.is_empty() { text = s; }
                             }
+                        } else if let Some(error) = &sv.error {
+                            // Web paints `bodyEl.textContent = r.error`.
+                            text = error.clone();
                         }
                     }
                 }
@@ -12291,10 +13649,7 @@ impl App {
                               text);
                 }
                 let fs = st.font_size.unwrap_or(if heading { 16.0 } else { 12.0 });
-                let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
-                if st.bold {
-                    font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
-                }
+                let font = styled_font(&st, fs, false);
                 let col = dim(self.color_when(&ext.id, w,
                     st.color.unwrap_or_else(|| text_default_color(kind))),
                     st.opacity);
@@ -12410,6 +13765,34 @@ impl App {
                 let resp = text_area_styled(
                     ui, body, &mut text, &w.placeholder,
                     &format!("lay-textarea-{}-{}", ext.id, w.id), Some(st));
+                // CSS resize grip: Chrome paints it bottom-right and
+                // dragging it grows the box (vertical/both). The
+                // dragged height feeds layout_column next frame.
+                if matches!(st.resize.as_deref(),
+                            Some("vertical") | Some("both")
+                            | Some("horizontal")) {
+                    let grip = paint_resize_grip(p, body);
+                    let gr = ui.interact(
+                        grip, egui::Id::new(format!(
+                            "ta-grip-{}-{}", ext.id, w.id)),
+                        egui::Sense::drag());
+                    if gr.hovered() || gr.dragged() {
+                        ui.ctx().set_cursor_icon(
+                            if st.resize.as_deref() == Some("vertical") {
+                                egui::CursorIcon::ResizeVertical
+                            } else {
+                                egui::CursorIcon::ResizeNwSe
+                            });
+                    }
+                    if gr.dragged() {
+                        let min_h = st.min_h
+                            .map(|m| m.resolve(body.height()))
+                            .unwrap_or(24.0);
+                        let h = (body.height() + gr.drag_delta().y)
+                            .max(min_h);
+                        self.textarea_sizes.insert(key.clone(), h);
+                    }
+                }
                 if w.autofocus { self.autofocus(&key, &resp); }
                 if resp.changed() || self.inputs.contains_key(&key) {
                     self.inputs.insert(key, text);
@@ -12534,10 +13917,16 @@ impl App {
                     let field = if w.input_name.is_empty() || w.input_name == "value" {
                         if w.id.is_empty() { "value".to_string() } else { w.id.clone() }
                     } else { w.input_name.clone() };
-                    let mut obj = serde_json::Map::new();
-                    obj.insert(field, serde_json::Value::String(text.trim().to_string()));
-                    self.trigger_widget_action(&ext.id, w, &w.action,
-                                               Some(serde_json::Value::Object(obj)));
+                    // With an input_map the payload builder owns the
+                    // body (field names + JSON types); the {id: text}
+                    // override sent the widget id as the field name.
+                    let body = if w.input_map.is_empty() {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert(field, serde_json::Value::String(
+                            text.trim().to_string()));
+                        Some(serde_json::Value::Object(obj))
+                    } else { None };
+                    self.trigger_widget_action(&ext.id, w, &w.action, body);
                 }
                 return;
             }
@@ -13871,9 +15260,32 @@ impl App {
         let icon_size = sty_val(&widget.style, &["tile_icon_size", "tileIconSize"])
             .and_then(parse_f32_value)
             .unwrap_or(if row_mode { 14.0 } else if cover_h > 0.0 { 28.0 } else { 20.0 });
-        let icon_color = sty_val(&widget.style, &["tile_icon_color", "tileIconColor"])
-            .and_then(|x| x.as_str()).and_then(parse_css_color)
-            .unwrap_or(if row_mode { alpha(TEXT_MUTED, 153) } else { alpha(TEXT_MUTED, 180) });
+        // A declared cover-glyph opacity (`.sz-cover svg.feather
+        // {opacity:.7}`) dims the inherited primary colour, not the
+        // muted-grey default: that default painted the glyph greyer
+        // and dimmer than web.
+        let icon_opacity = sty_val(&widget.style,
+            &["tile_icon_opacity", "tileIconOpacity"])
+            .and_then(parse_f32_value);
+        let icon_color = {
+            let base = sty_val(&widget.style,
+                &["tile_icon_color", "tileIconColor"])
+                .and_then(|x| x.as_str()).and_then(parse_css_color);
+            match (base, icon_opacity) {
+                // CSS opacity is group opacity: the whole glyph
+                // composites once. Per-stroke alpha stacks where
+                // path and note-head circles overlap and saturates
+                // brighter than web, so blend opaquely toward the
+                // cover background instead (cover_bg is parsed
+                // below; its premultiplied rgb over the dark card).
+                (Some(c), Some(o)) => blend_toward_cover(c, o, &widget.style),
+                (Some(c), None) => c,
+                (None, Some(o)) => blend_toward_cover(TEXT_PRIMARY, o,
+                                                      &widget.style),
+                (None, None) => if row_mode { alpha(TEXT_MUTED, 153) }
+                                else { alpha(TEXT_MUTED, 180) },
+            }
+        };
         let title_size = sty_val(&widget.style, &["tile_title_size", "tileTitleSize"])
             .and_then(parse_f32_value).unwrap_or(if row_mode { 12.0 } else { 12.0 });
         let title_color = sty_val(&widget.style, &["tile_title_color", "tileTitleColor"])
@@ -14173,9 +15585,18 @@ impl App {
             let title_bold = sty_val(&widget.style,
                     &["tile_title_bold", "tileTitleBold"])
                 .and_then(|x| x.as_bool()).unwrap_or(false);
+            let title_weight = sty_val(&widget.style,
+                    &["tile_title_weight", "tileTitleWeight"])
+                .and_then(parse_f32_value).map(|w| w as u16);
             let tfont = if title_bold {
                 egui::FontId::new(title_size,
                     egui::FontFamily::Name("bold".into()))
+            } else if title_weight.map(|w| w >= 600).unwrap_or(false) {
+                egui::FontId::new(title_size,
+                    egui::FontFamily::Name("semibold".into()))
+            } else if title_weight.map(|w| w >= 500).unwrap_or(false) {
+                egui::FontId::new(title_size,
+                    egui::FontFamily::Name("medium".into()))
             } else { sans(title_size) };
             let sfont = sans(sub_size);
             if row_mode {
@@ -14697,7 +16118,7 @@ impl App {
                 let accent = sty_val(&widget.style, &["accent_color"])
                     .and_then(|v| v.as_str())
                     .and_then(parse_css_color)
-                    .unwrap_or(egui::Color32::from_rgb(0x0b, 0x57, 0xd0));
+                    .unwrap_or(UA_ACCENT);
                 // No label means the text lives in a sibling widget (the
                 // web <label> pattern); never paint the action name.
                 let label = &widget.label;
@@ -14725,8 +16146,7 @@ impl App {
                         else { egui::Color32::from_rgb(0x76, 0x76, 0x76) }),
                         egui::StrokeKind::Inside);
                     if on {
-                        feather::draw(p, "check", br.center(), 9.0,
-                                      egui::Color32::WHITE);
+                        draw_checkbox_tick(p, br);
                     }
                 }
                 let tx = inner.min.x + control_w
@@ -14816,6 +16236,30 @@ impl App {
                 }).unwrap_or(0);
                 let mut idx = self.inputs.get(&key).and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(default_idx) % options.len();
+                // Config-dialog select seeded from the watched action
+                // (`cfg.quality === '320' ? ' selected' : ''`), until
+                // the user picks (index key then exists).
+                if !self.inputs.contains_key(&key)
+                    && !widget.watch_action.is_empty() {
+                    self.ensure_value(ext, &widget.watch_action,
+                                      widget.poll_interval_ms.or(Some(0)));
+                    if let Some(v) = self.value_of(&ext.id,
+                                                   &widget.watch_action)
+                        .and_then(|s| s.value.clone()) {
+                        let base = v.get("value").cloned().unwrap_or(v);
+                        let target = if widget.value_path.is_empty() {
+                            base
+                        } else {
+                            resolve_path(&base, &widget.value_path)
+                                .cloned().unwrap_or(serde_json::Value::Null)
+                        };
+                        let txt = scalar_text(&target);
+                        if let Some(pos) = options.iter().position(
+                            |(l, val)| scalar_text(val) == txt || l == &txt) {
+                            idx = pos;
+                        }
+                    }
+                }
                 if !widget.from_slot.is_empty() {
                     if let Some(v) = self.slots.get(
                             &format!("{}/{}", ext_id, widget.from_slot)) {
@@ -14863,16 +16307,18 @@ impl App {
                        font, st.color.unwrap_or(TEXT_PRIMARY));
                 draw_select_arrow(p, r, st.color.unwrap_or(TEXT_PRIMARY));
                 if resp.clicked() {
-                    idx = (idx + 1) % options.len();
-                    self.inputs.insert(key, idx.to_string());
-                    self.inputs.insert(format!("{ext_id}/{}", widget.id),
-                                       scalar_text(&options[idx].1));
-                    if widget.data_key.is_empty() && !widget.action.is_empty() {
-                        let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
-                        let body = serde_json::json!({ field: options[idx].1.clone() });
-                        self.run_action(ext_id, &widget.action, Some(body),
-                                        &options[idx].0, false, None);
-                    }
+                    // Web <select>: open the option list, do not cycle.
+                    self.select_popup = Some(SelectPopup {
+                        rect: r, options: options.clone(), current: idx,
+                        scroll: 0.0, opened_frame: self.frames,
+                        ext_id: ext_id.to_string(),
+                        input_key: format!("{ext_id}/{}", widget.id),
+                        index_key: Some(key.clone()),
+                        action: widget.action.clone(),
+                        input_name: widget.input_name.clone(),
+                        fire_action: widget.data_key.is_empty(),
+                        form: None,
+                    });
                 }
                 y + sel_h
             }
@@ -14904,8 +16350,19 @@ impl App {
                         })
                         .and_then(|v| scalar_f32(&v))
                 };
+                // Per-item slider (`value="{{app.volume}}"`, no watch
+                // action): the repeat item in scope is its value
+                // source, like the row's label templates.
+                let item_value = if watched.is_none()
+                    && !widget.value_path.is_empty() {
+                    self.item_stack.last()
+                        .and_then(|ctx| resolve_path(
+                            &ctx.value, &widget.value_path).cloned())
+                        .and_then(|v| scalar_f32(&v))
+                } else { None };
                 let mut val = self.inputs.get(&key).and_then(|s| s.parse::<f32>().ok())
                     .or(watched)
+                    .or(item_value)
                     .unwrap_or(default_v).clamp(min, max);
                 // A skin slider lives in its wrap's height (seekwrap
                 // 16px): painting the default 26px row centred the
@@ -14945,7 +16402,7 @@ impl App {
                     .and_then(|v| v.as_str())
                     .and_then(parse_css_color)
                     .or(st.color)
-                    .unwrap_or(egui::Color32::from_rgb(0x0b, 0x57, 0xd0));
+                    .unwrap_or(UA_ACCENT);
                 let track_bg = sty_val(&widget.style, &["track_bg", "trackBg"])
                     .and_then(|v| v.as_str())
                     .and_then(parse_css_color)
@@ -14980,13 +16437,25 @@ impl App {
                     egui::vec2((thumb_x - rail.min.x).max(0.0), rail.height())),
                     track_r, range_blue);
                 let thumb = egui::pos2(thumb_x, rail.center().y);
-                p.circle_filled(thumb, thumb_r, range_blue);
-                let thumb_border = sty_val(&widget.style, &["thumb_border"])
-                    .and_then(|v| v.as_str())
+                let thumb_border_decl = sty_val(&widget.style,
+                    &["thumb_border"]).and_then(|v| v.as_str());
+                let thumb_border = thumb_border_decl
                     .and_then(parse_css_color_loose)
                     .unwrap_or(egui::Color32::WHITE);
-                p.circle_stroke(thumb, thumb_r,
-                                egui::Stroke::new(1.0, thumb_border));
+                // A declared skin thumb is border-box: its CSS width
+                // includes the border (12px thumb, 1px border -> 10px
+                // of fill). Filling the full radius and stroking on
+                // top painted a 13px thumb against the web's 12px.
+                let border_w = thumb_border_decl
+                    .and_then(|s| s.split_whitespace().next()
+                        .and_then(|w| w.trim_end_matches("px")
+                            .parse::<f32>().ok()))
+                    .unwrap_or(0.0).clamp(0.0, thumb_r);
+                p.circle_filled(thumb, (thumb_r - border_w).max(1.0),
+                                range_blue);
+                p.circle_stroke(thumb, thumb_r - border_w / 2.0,
+                                egui::Stroke::new(border_w.max(1.0),
+                                                  thumb_border));
                 if show_value {
                     let vtxt = if step.fract() == 0.0 { format!("{val:.0}") } else { format!("{val:.1}") };
                     p.text(egui::pos2(r.max.x, r.center().y), egui::Align2::RIGHT_CENTER,
@@ -14994,7 +16463,10 @@ impl App {
                 }
                 if changed && (resp.drag_stopped() || resp.clicked()) {
                     let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
-                    let body = serde_json::json!({ field: val });
+                    let item = self.item_stack.last()
+                        .map(|ctx| ctx.value.clone());
+                    let body = slider_action_body(
+                        &widget.data, item.as_ref(), field, val);
                     self.run_action(ext_id, &widget.action, Some(body), "slider", false, None);
                 }
                 y + slider_h
@@ -15484,6 +16956,7 @@ impl App {
                                         show_result: false,
                                         input_key: Some(format!(
                                             "itemimg:{cache_key}")),
+                                        chain: None,
                                     });
                                 }
                             }
@@ -15968,10 +17441,7 @@ impl App {
                     if !txt.is_empty() {
                         let st = BoxStyle::parse(&widget.style);
                         let fs = st.font_size.unwrap_or(12.0);
-                        let mut font = if st.mono.unwrap_or(false) { mono(fs) } else { sans(fs) };
-                if st.bold {
-                    font = egui::FontId::new(fs, egui::FontFamily::Name("bold".into()));
-                }
+                        let font = styled_font(&st, fs, false);
                         let col = st.color.unwrap_or(TEXT_SECONDARY);
                         let step = st.line_height.unwrap_or(fs * 1.5);
                         let max_lines = ((inner.max.y - y) / step).floor().max(1.0) as usize;
@@ -16171,15 +17641,22 @@ impl App {
                         egui::vec2(inner.width(), 26.0));
                     if widget_button(ui, btn, &format!("{label} \u{25be}"),
                                      &format!("gen-form-{ext_id}-{}-{}",
-                                              widget.id, field.id)) {
-                        // Cycle options (native select without a popup).
+                                              widget.id, field.id))
+                        && !field.options.is_empty() {
+                        // Web <select>: open the option list.
                         let idx = field.options.iter()
-                            .position(|(_, v)| v == &current)
-                            .map(|i| (i + 1) % field.options.len().max(1))
-                            .unwrap_or(0);
-                        if let Some((_, v)) = field.options.get(idx) {
-                            values[&field.id] = v.clone();
-                        }
+                            .position(|(_, v)| v == &current).unwrap_or(0);
+                        self.select_popup = Some(SelectPopup {
+                            rect: btn, options: field.options.clone(),
+                            current: idx, scroll: 0.0,
+                            opened_frame: self.frames,
+                            ext_id: ext_id.to_string(),
+                            input_key: String::new(), index_key: None,
+                            action: String::new(),
+                            input_name: String::new(),
+                            fire_action: false,
+                            form: Some((key.clone(), field.id.clone())),
+                        });
                     }
                     y += 30.0;
                 }
@@ -16494,6 +17971,164 @@ impl App {
         if exit {
             self.edit_mode = false;
             self.drag = None;
+        }
+    }
+
+    /// `<select>` popup (web behaviour): click opens the option list,
+    /// click an option / Enter picks it, Escape or a press outside
+    /// closes without changing the value. Arrow keys move the
+    /// highlight like the native dropdown.
+    fn select_popup_window(&mut self, ctx: &egui::Context) {
+        let Some(pop) = &self.select_popup else { return };
+        let (anchor, n, current) = (pop.rect, pop.options.len(), pop.current);
+        if n == 0 { self.select_popup = None; return; }
+        let screen = ctx.screen_rect();
+        // Longest label drives the width, like the UA dropdown.
+        let longest = {
+            let p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground, egui::Id::new("select-popup-measure")));
+            pop.options.iter()
+                .map(|(l, _)| text_width(&p, l, sans(13.0), 0.0))
+                .fold(0.0f32, f32::max)
+        };
+        let rect = select_popup_rect(anchor, screen, n, longest);
+        let row_h = 28.0;
+        let content_h = n as f32 * row_h + 8.0;
+        let max_scroll = (content_h - rect.height()).max(0.0);
+
+        let mut close = false;
+        let mut pick: Option<usize> = None;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+        // The opening click lands on the select, outside the popup:
+        // only presses from the next frame on can close it.
+        if self.frames > pop.opened_frame && ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos()
+                    .map(|p| !rect.contains(p) && !anchor.contains(p))
+                    .unwrap_or(false)
+        }) { close = true; }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            if let Some(pop) = &mut self.select_popup {
+                pop.current = (pop.current + 1).min(n - 1);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            if let Some(pop) = &mut self.select_popup {
+                pop.current = pop.current.saturating_sub(1);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            pick = Some(self.select_popup.as_ref().unwrap().current);
+        }
+        let current = self.select_popup.as_ref().unwrap().current;
+        let _ = current;
+        // Keep the highlighted row visible.
+        if let Some(pop) = &mut self.select_popup {
+            let top = pop.current as f32 * row_h;
+            if top < pop.scroll { pop.scroll = top; }
+            if top + row_h > pop.scroll + rect.height() - 8.0 {
+                pop.scroll = top + row_h - (rect.height() - 8.0);
+            }
+            pop.scroll = pop.scroll.clamp(0.0, max_scroll);
+        }
+        let scroll = self.select_popup.as_ref().unwrap().scroll;
+        let options = self.select_popup.as_ref().unwrap().options.clone();
+        let highlight = self.select_popup.as_ref().unwrap().current;
+
+        egui::Area::new(egui::Id::new("select-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                let p = ui.painter().with_clip_rect(rect.expand(10.0));
+                for i in 1..=3 {
+                    p.rect_filled(rect.expand(i as f32 * 3.0), 4.0,
+                                  alpha(egui::Color32::BLACK, 60));
+                }
+                p.rect_filled(rect, 4.0, BG_TERTIARY);
+                p.rect_stroke(rect, 4.0,
+                              egui::Stroke::new(1.0_f32, BORDER_COLOR),
+                              egui::StrokeKind::Inside);
+                let clip = p.with_clip_rect(rect.shrink(1.0));
+                let mut y = rect.min.y + 4.0 - scroll;
+                for (i, (label, _)) in options.iter().enumerate() {
+                    let row = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x, y),
+                        egui::vec2(rect.width(), row_h));
+                    if row.max.y >= rect.min.y && row.min.y <= rect.max.y {
+                        let resp = ui.interact(
+                            row.intersect(rect),
+                            egui::Id::new(format!("select-popup-{i}")),
+                            egui::Sense::click());
+                        if resp.hovered() {
+                            clip.rect_filled(row, 0.0, alpha(ACCENT_CYAN, 28));
+                        } else if i == highlight {
+                            clip.rect_filled(row, 0.0, alpha(ACCENT_CYAN, 16));
+                        }
+                        if i == highlight {
+                            clip.text(
+                                egui::pos2(rect.min.x + 8.0, row.center().y),
+                                egui::Align2::LEFT_CENTER, "\u{2713}",
+                                sans(12.0), ACCENT_CYAN);
+                        }
+                        clip.text(
+                            egui::pos2(rect.min.x + 24.0, row.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            fit_text(&clip, label, &sans(13.0),
+                                     (rect.width() - 32.0).max(10.0)),
+                            sans(13.0),
+                            if i == highlight { TEXT_PRIMARY }
+                            else { TEXT_SECONDARY });
+                        if resp.clicked() { pick = Some(i); }
+                    }
+                    y += row_h;
+                }
+                ui.allocate_rect(rect, egui::Sense::hover());
+            });
+        // Wheel over the popup scrolls the list, not the card behind.
+        if max_scroll > 0.0 {
+            let wheel = ctx.input(|i| {
+                if i.pointer.hover_pos().map(|p| rect.contains(p))
+                    .unwrap_or(false) {
+                    i.smooth_scroll_delta.y
+                } else { 0.0 }
+            });
+            if wheel != 0.0 {
+                if let Some(pop) = &mut self.select_popup {
+                    pop.scroll = (pop.scroll - wheel).clamp(0.0, max_scroll);
+                }
+            }
+        }
+        if let Some(i) = pick {
+            self.apply_select_pick(i);
+        } else if close {
+            self.select_popup = None;
+        }
+    }
+
+    fn apply_select_pick(&mut self, idx: usize) {
+        let Some(pop) = self.select_popup.take() else { return };
+        let Some((label, value)) = pop.options.get(idx).cloned() else {
+            return;
+        };
+        if let Some((form_key, field)) = &pop.form {
+            let values = self.form_values.entry(form_key.clone())
+                .or_insert_with(|| serde_json::Value::Object(
+                    serde_json::Map::new()));
+            if let Some(obj) = values.as_object_mut() {
+                obj.insert(field.clone(), value);
+            }
+            return;
+        }
+        if let Some(index_key) = &pop.index_key {
+            self.inputs.insert(index_key.clone(), idx.to_string());
+        }
+        self.inputs.insert(pop.input_key.clone(), scalar_text(&value));
+        if pop.fire_action && !pop.action.is_empty() {
+            let field = if pop.input_name.is_empty() { "value" }
+                else { &pop.input_name };
+            let body = serde_json::json!({ field: value });
+            self.run_action(&pop.ext_id, &pop.action, Some(body),
+                            &label, false, None);
         }
     }
 
@@ -17392,8 +19027,12 @@ impl App {
             (dlg.width.max(260.0), dlg.height.max(160.0), 12.0, 28.0, 2.0)
         };
         let mut close = false;
+        // Backdrop one Order below the dialog window (Foreground):
+        // sharing Foreground let egui promote the backdrop above the
+        // window when it was clicked to close, so reopening painted
+        // the black scrim over the dialog itself (RoftCore, 2026-12-24).
         egui::Area::new(egui::Id::new("dlg-backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
@@ -17641,6 +19280,84 @@ mod tests {
             kind: kind.to_string(), action: action.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shell_palette_vars_resolve_to_palette_css_values() {
+        // --text-muted (#c3c3c3) is not --text-secondary (#7a8ba8),
+        // and --border-light (#2a2a5e) is not --border-color.
+        assert_eq!(parse_css_color("var(--text-muted)"), Some(TEXT_MUTED));
+        assert_eq!(parse_css_color("var(--text-secondary)"),
+                   Some(TEXT_SECONDARY));
+        assert_eq!(parse_css_color("var(--border-light)"),
+                   Some(BORDER_LIGHT));
+        assert_eq!(parse_css_color("var(--border-color)"),
+                   Some(BORDER_COLOR));
+    }
+
+    #[test]
+    fn placeholder_grey_is_the_neutral_ua_colour() {
+        // Chrome UA ::placeholder is #757575 whatever the input's
+        // text colour; TEXT_SECONDARY tinted every hint blue.
+        assert_eq!(PLACEHOLDER_GREY.r(), PLACEHOLDER_GREY.g());
+        assert_eq!(PLACEHOLDER_GREY.g(), PLACEHOLDER_GREY.b());
+        assert_eq!(PLACEHOLDER_GREY.r(), 0x75);
+    }
+
+    #[test]
+    fn empty_repeat_consumes_no_column_gap() {
+        // Morning rows: weather, agenda, empty repos repeat,
+        // downloads. The 0px repeat is synthetic, so the pitch
+        // agenda->downloads is one gap, not two (49 -> 44 native).
+        let kinds = ["column", "column", "repeat", "row"];
+        let heights = [39.0, 39.0, 0.0, 39.0];
+        let grows = [0.0, 0.0, 0.0, 0.0];
+        assert_eq!(column_kept_indices(&kinds, &heights, &grows),
+                   vec![0, 1, 3]);
+        // A repeat with items, a growing repeat and a plain 0px
+        // box (a real flex item in web) all stay in the flow.
+        let heights = [39.0, 39.0, 82.0, 0.0];
+        assert_eq!(column_kept_indices(&kinds, &heights, &grows),
+                   vec![0, 1, 2, 3]);
+        let grows = [0.0, 0.0, 1.0, 0.0];
+        let heights = [39.0, 39.0, 0.0, 39.0];
+        assert_eq!(column_kept_indices(&kinds, &heights, &grows),
+                   vec![0, 1, 2, 3]);
+        let kinds = ["column", "column", "column", "row"];
+        let grows = [0.0, 0.0, 0.0, 0.0];
+        assert_eq!(column_kept_indices(&kinds, &heights, &grows),
+                   vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn checkbox_tick_is_the_thick_ua_tick() {
+        // Chrome UA accent-color: auto is #0075ff and its tick
+        // spans most of the 13px box (24 bright px web vs 3 for
+        // the feather check it replaced, rerank14).
+        assert_eq!((UA_ACCENT.r(), UA_ACCENT.g(), UA_ACCENT.b()),
+                   (0, 117, 255));
+        let r = egui::Rect::from_min_size(
+            egui::pos2(35.0, 134.0), egui::vec2(13.0, 13.0));
+        let pts = checkbox_tick_points(r);
+        assert!(pts[0].x < pts[1].x && pts[1].x < pts[2].x);
+        assert!(pts[2].y < pts[0].y && pts[0].y < pts[1].y);
+        assert!(pts[2].x - pts[0].x > 7.0);
+        assert!(pts[1].y - pts[2].y > 7.0);
+    }
+
+    #[test]
+    fn resize_grip_is_chromes_dotted_diagonals() {
+        // Web inks 6+2 neutral 1px dots in a 6x6 corner box;
+        // solid strokes inked 2px wide over 10px, blue-grey.
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0), egui::pos2(777.0, 279.0));
+        let dots = resize_grip_dots(rect);
+        assert_eq!(dots.len(), 8);
+        assert_eq!(dots[0], egui::pos2(768.0, 275.0));
+        assert_eq!(dots[5], egui::pos2(773.0, 270.0));
+        assert_eq!(dots[6], egui::pos2(772.0, 275.0));
+        assert_eq!(dots[7], egui::pos2(773.0, 274.0));
+        assert!(RESIZE_GRIP_GREY.b() - RESIZE_GRIP_GREY.r() <= 5);
     }
 
     #[test]
@@ -17998,6 +19715,16 @@ mod tests {
         assert_eq!(button_opacity(&full, false), 1.0);
         assert_eq!(button_font(&full, 13.0).family,
                    egui::FontFamily::Name("bold".into()));
+        // CSS 600 is semibold, 500 medium, 700 bold: the numeric
+        // weight picks its own face instead of collapsing to bold.
+        for (weight, family) in [(500, "medium"), (600, "semibold"),
+                                 (700, "bold")] {
+            let st = BoxStyle::parse(&serde_json::json!({
+                "font_weight": weight, "mono": false}));
+            assert_eq!(button_font(&st, 13.0).family,
+                       egui::FontFamily::Name(family.into()));
+            assert_eq!(st.bold, weight >= 700);
+        }
         let dimmed = BoxStyle::parse(&serde_json::json!({
             "disabled_opacity": 0.55}));
         assert!((button_opacity(&dimmed, true) - 0.55).abs() < 0.001);
@@ -18155,6 +19882,129 @@ mod tests {
         assert_eq!(text_default_color("heading"), TEXT_PRIMARY);
         assert_eq!(text_default_color("muted"), TEXT_SECONDARY);
         assert_eq!(text_default_color("caption"), TEXT_SECONDARY);
+    }
+
+    #[test]
+    fn zoom_step_multiplies_clamps_and_labels() {
+        // abyss editor: factor 1.2, clamp 0.35..2.4, label %.
+        let (z, label) = zoom_step(1.0, 1.2, 0.35, 2.4);
+        assert!((z - 1.2).abs() < 0.001 && label == "120%");
+        let (z, label) = zoom_step(z, 1.0 / 1.2, 0.35, 2.4);
+        assert!((z - 1.0).abs() < 0.001 && label == "100%");
+        let (z, label) = zoom_step(2.4, 1.2, 0.35, 2.4);
+        assert!(z == 2.4 && label == "240%");
+        let (z, label) = zoom_step(0.35, 0.8, 0.35, 2.4);
+        assert!(z == 0.35 && label == "35%");
+    }
+
+    #[test]
+    fn step_value_and_slot_list_op_match_web() {
+        // Gallery stepper: 3 +1 -> 4, clamped 1..12.
+        assert_eq!(step_value("3", 1.0, 1.0, 12.0), "4");
+        assert_eq!(step_value("3", -1.0, 1.0, 12.0), "2");
+        assert_eq!(step_value("12", 1.0, 1.0, 12.0), "12");
+        assert_eq!(step_value("1", -1.0, 1.0, 12.0), "1");
+        assert_eq!(step_value("", 1.0, 1.0, 12.0), "2");
+        // MSD actions: add pushes launch, del splices, up/down
+        // swap, out-of-range is a no-op like the web guards.
+        let list = vec![serde_json::json!({"type": "hotkey"})];
+        let added = slot_list_op(&list, "add", 0, "launch");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[1]["type"], "launch");
+        let swapped = slot_list_op(&added, "down", 0, "");
+        assert_eq!(swapped[0]["type"], "launch");
+        assert_eq!(slot_list_op(&swapped, "up", 0, ""), swapped);
+        assert_eq!(slot_list_op(&swapped, "del", 0, "").len(), 1);
+        assert_eq!(slot_list_op(&list, "del", 5, ""), list);
+    }
+
+    #[test]
+    fn canvas_node_ids_and_save_body_match_web() {
+        // len+1 would collide after deleting n2 of [n1, n3].
+        let els = vec![serde_json::json!({"id": "n1"}),
+                       serde_json::json!({"id": "n3"}),
+                       serde_json::json!({"id": "note-x"})];
+        assert_eq!(next_node_id(&els), "n4");
+        assert_eq!(next_node_id(&[]), "n1");
+        let body = canvas_save_body("p1", &els,
+                                    &serde_json::json!([{"source": "n1"}]));
+        assert_eq!(body["id"], "p1");
+        assert_eq!(body["canvas"]["elements"].as_array().unwrap().len(), 3);
+        assert_eq!(body["canvas"]["connections"][0]["source"], "n1");
+    }
+
+    #[test]
+    fn graph_roundtrip_preserves_nodes_links_entry() {
+        let graph = serde_json::json!({
+            "entry": "n1",
+            "nodes": {
+                "n1": {"type": "trigger", "at": [40, 120],
+                       "on": "talk", "once": false},
+                "n2": {"type": "line", "at": [420, 120],
+                       "speaker": "ana", "text": "hola"}},
+            "links": [{"from": "n1", "to": "n2", "port": 0}]});
+        let types = serde_json::json!({
+            "trigger": {"label": "Disparador", "icon": "▶"},
+            "line": {"label": "Diálogo", "icon": "❝"}});
+        let (mut els, conns) = graph_to_elements(&graph, &types);
+        assert_eq!(els.len(), 2);
+        assert_eq!(els[0]["width"], 250);
+        assert_eq!(conns[0]["source"], "n1");
+        els[1]["x"] = serde_json::json!(500.4);
+        let back = elements_to_graph(&graph, &els, &conns);
+        assert_eq!(back["entry"], "n1");
+        assert_eq!(back["nodes"]["n2"]["at"], serde_json::json!([500, 120]));
+        assert_eq!(back["nodes"]["n2"]["text"], "hola");
+        assert!(back["nodes"]["n2"].get("title").is_none());
+        assert_eq!(back["links"][0]["from"], "n1");
+        let state = serde_json::json!({
+            "npcs": {"ana": {"conversations": {"saludo": {}}}},
+            "graphs": {"ana": {"saludo": graph}}});
+        let (npc, conv, _) = graph_pick(&state).unwrap();
+        assert_eq!((npc.as_str(), conv.as_str()), ("ana", "saludo"));
+        assert_eq!(graph_save_body("ana", "saludo", &back)["npc"], "ana");
+    }
+
+    #[test]
+    fn details_marker_matches_ua_triangle() {
+        // Chrome at a 13px summary font: closed marker ink 7x8px,
+        // open swaps axes. The old 9px glyph inked 5x6px.
+        let (w, h) = details_marker_size(13.0, false);
+        assert!((w - 7.02).abs() < 0.01 && (h - 8.06).abs() < 0.01);
+        let (w, h) = details_marker_size(13.0, true);
+        assert!((w - 8.06).abs() < 0.01 && (h - 7.02).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_arrow_is_open_chevron() {
+        // Web ink 9x6px, right edge 5px from the border of a 114px
+        // select; skeleton 7 wide + 2px stroke, tip below centre.
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(36.0, 107.0), egui::vec2(114.0, 34.0));
+        let pts = select_arrow_points(rect);
+        assert!((pts[2].x + 1.0 - (rect.max.x - 5.0)).abs() < 0.01);
+        assert!((pts[2].x - pts[0].x - 7.0).abs() < 0.01);
+        assert!(pts[1].y > pts[0].y && pts[0].y == pts[2].y);
+        assert!((pts[1].x - (pts[0].x + pts[2].x) / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_popup_opens_below_and_flips_up_at_screen_edge() {
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        let anchor = egui::Rect::from_min_size(
+            egui::pos2(36.0, 107.0), egui::vec2(114.0, 34.0));
+        let pop = select_popup_rect(anchor, screen, 5, 80.0);
+        assert_eq!(pop.min, egui::pos2(36.0, 143.0));
+        assert!(pop.width() >= anchor.width());
+        assert!((pop.height() - (5.0 * 28.0 + 8.0)).abs() < 0.01);
+        // Near the bottom edge the list opens upward, on screen.
+        let low = egui::Rect::from_min_size(
+            egui::pos2(1400.0, 940.0), egui::vec2(114.0, 34.0));
+        let pop = select_popup_rect(low, screen, 20, 300.0);
+        assert!(pop.max.y <= low.min.y);
+        assert!(pop.max.x <= screen.max.x - 4.0);
+        assert!(pop.min.y >= screen.min.y + 4.0);
     }
 
     #[test]
@@ -18410,6 +20260,14 @@ mod tests {
         assert_eq!(footer_pin_index(&ids, true, false, false, 0.0), None);
         let ids = vec!["head".to_string(), "body".to_string()];
         assert_eq!(footer_pin_index(&ids, true, false, false, 80.0), None);
+        // Px margins ride on the child and add to the column gap;
+        // CSS resize parses for the textarea grip.
+        let st = BoxStyle::parse(&serde_json::json!({
+            "margin_top": 4, "resize": "vertical"}));
+        assert_eq!(st.margin_t, Margin::Px(4.0));
+        assert_eq!(st.resize.as_deref(), Some("vertical"));
+        let st = BoxStyle::parse(&serde_json::json!({"resize": "bogus"}));
+        assert_eq!(st.resize, None);
     }
 
     #[test]
@@ -18675,6 +20533,14 @@ mod tests {
             &serde_json::json!({"path": "{downloads.folder}"}),
             None, Some(&brief)),
             serde_json::json!({"path": "/dl"}));
+        // `{paused:not}` reads the data action's value even with a
+        // repeat item in scope that has no `paused` field.
+        let item = serde_json::json!({"id": "qa1"});
+        let status = serde_json::json!({"paused": true});
+        assert_eq!(expand_data_templates(
+            &serde_json::json!({"paused": "{paused:not}"}),
+            Some(&item), Some(&status)),
+            serde_json::json!({"paused": false}));
     }
 
     #[test]
@@ -18708,6 +20574,14 @@ mod tests {
         assert_eq!(apply_item_value_template("x-{name}", &it), serde_json::json!("x-x"));
         assert_eq!(apply_item_value_template("{value}", &serde_json::json!("/ext-static/x.jpg")),
                    serde_json::json!("/ext-static/x.jpg"));
+        // per-item slider body carries the item id beside the value
+        let app = serde_json::json!({"id": "sink-input-1", "volume": 40});
+        assert_eq!(slider_action_body(
+            &serde_json::json!({"id": "{id}"}), Some(&app), "volume", 65.0),
+            serde_json::json!({"id": "sink-input-1", "volume": 65.0}));
+        assert_eq!(slider_action_body(
+            &serde_json::json!({}), None, "volume", 65.0),
+            serde_json::json!({"volume": 65.0}));
         // nested input paths build objects for rule/action payloads
         let mut obj = serde_json::Map::new();
         insert_nested(&mut obj, "trigger.type", serde_json::json!("file_new"));
@@ -18804,6 +20678,51 @@ mod tests {
         assert_eq!(apply_item_template("{all_pass?yes:no}", &ok), "yes");
         assert_eq!(apply_item_template("{status=='PASS'?\u{2713}:\u{2717}}", &ok),
                    "\u{2717}");
+        // Inlined describe helper: escaped colon in the then arm,
+        // nested conditional in the else arm keeps its own escape.
+        let rule = serde_json::json!({"trigger": {"type": "time",
+                "time": "09:00"},
+            "action": {"type": "notify", "text": "hola"}});
+        assert_eq!(apply_item_template(
+            "{trigger.type=='time'?a las {trigger.time}:otro} -> \
+             {action.type=='notify'?avisar\\: {action.text}:\
+             {action.type=='open_url'?abrir\\: {action.url}:abrir}}",
+            &rule),
+            "a las 09:00 -> avisar: hola");
+        let rule2 = serde_json::json!({"trigger": {"type": "x"},
+            "action": {"type": "open_url", "url": "https://e"}});
+        assert_eq!(apply_item_template(
+            "{action.type=='notify'?avisar\\: {action.text}:\
+             {action.type=='open_url'?abrir\\: {action.url}:abrir}}",
+            &rule2),
+            "abrir: https://e");
+    }
+
+    #[test]
+    fn chained_action_body_and_toast_templates() {
+        // captura OCR: save result id feeds ocr_capture, its text
+        // toasts sliced like the web `.slice(0, 80)`.
+        let w = WidgetDef {
+            then_action: "ocr_capture".into(),
+            then_data: serde_json::json!({"id": "{id}", "copy": true}),
+            then_toast: Some(
+                "{text?OCR copiado\\: {text:slice80}:OCR sin texto}"
+                    .into()),
+            ..Default::default()
+        };
+        let chain = widget_chain(&w).expect("chain");
+        assert_eq!(chain_body(&chain,
+                              &serde_json::json!({"id": "cap-1"})),
+                   Some(serde_json::json!({"id": "cap-1",
+                                           "copy": true})));
+        let toast = chain.toast.as_deref().unwrap();
+        assert_eq!(apply_item_template(
+            toast, &serde_json::json!({"text": "hola\nmundo"})),
+            "OCR copiado: hola\nmundo");
+        assert_eq!(apply_item_template(
+            toast, &serde_json::json!({"text": ""})),
+            "OCR sin texto");
+        assert!(widget_chain(&WidgetDef::default()).is_none());
     }
 
     #[test]
@@ -18898,6 +20817,19 @@ mod tests {
         assert_eq!(text_line_box(11.0, Some(11.0)), 13.75);
         assert_eq!(text_line_box(11.0, Some(16.5)), 16.5);
         assert_eq!(text_line_box(12.0, None), 18.0);
+    }
+
+    #[test]
+    fn card_content_box_includes_the_widget_border() {
+        // .widget: border 1px + padding 10px. MSD card 772px wide ->
+        // 750px body, six square cells of (750-25)/6 = 120.83px web.
+        let r = egui::Rect::from_min_size(egui::pos2(24.0, 48.0),
+                                          egui::vec2(772.0, 800.0));
+        let body = card_content_rect(r, false);
+        assert_eq!((body.min.x, body.min.y, body.max.x, body.max.y),
+                   (35.0, 78.5, 785.0, 837.0));
+        assert_eq!(body.width(), 750.0);
+        assert_eq!(card_content_rect(r, true).min.y, 59.0);
     }
 
     #[test]
@@ -19027,7 +20959,21 @@ fn main() -> eframe::Result {
                         "ctrl" | "control" => mods.ctrl = true,
                         "alt" => mods.alt = true,
                         "shift" => mods.shift = true,
-                        other => key = egui::Key::from_name(other),
+                        // from_name is case-sensitive ("ArrowDown");
+                        // the CLI lowercases, so map the common names.
+                        other => key = match other {
+                            "arrowdown" | "down" => Some(egui::Key::ArrowDown),
+                            "arrowup" | "up" => Some(egui::Key::ArrowUp),
+                            "arrowleft" | "left" => Some(egui::Key::ArrowLeft),
+                            "arrowright" | "right" => Some(egui::Key::ArrowRight),
+                            "enter" | "return" => Some(egui::Key::Enter),
+                            "escape" | "esc" => Some(egui::Key::Escape),
+                            "tab" => Some(egui::Key::Tab),
+                            "space" => Some(egui::Key::Space),
+                            "backspace" => Some(egui::Key::Backspace),
+                            "delete" => Some(egui::Key::Delete),
+                            _ => egui::Key::from_name(other),
+                        },
                     }
                 }
                 if let Some(key) = key {
@@ -19080,7 +21026,8 @@ fn main() -> eframe::Result {
                                simulate_drag, drag_when, wait_widget, sim_steps);
         if let Some((e, a)) = escalate_arg.clone() {
             app.escalation = Some(EscalationReq {
-                ext_id: e, action: a.clone(), body: None, label: a });
+                ext_id: e, action: a.clone(), body: None, label: a,
+                chain: None });
         }
         let anchor = egui::pos2(1560.0, 40.0);
         match view_arg.as_deref() {
