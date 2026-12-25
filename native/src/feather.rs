@@ -115,13 +115,27 @@ pub fn draw_svg(p: &egui::Painter, markup: &str, c: egui::Pos2, size: f32,
     draw_svg_wh(p, markup, c, size, size, color);
 }
 
+/// Stroke width for a glyph scaled by `s` (size/24): feather's
+/// stroke-width 2, less egui's feathering excess, floored so tiny
+/// glyphs stay visible.
+fn feather_stroke_width(s: f32) -> f32 {
+    (2.0 * s - 0.12).max(0.55)
+}
+
 pub fn draw_svg_wh(p: &egui::Painter, markup: &str, c: egui::Pos2,
                    w: f32, h: f32, color: egui::Color32) {
     let (sx, sy) = (w / 24.0, h / 24.0);
     let s = sx.min(sy);
     let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * sx, (y - 12.0) * sy);
-    // feather stroke-width 2 in viewBox units, round caps and joins
-    let st = egui::Stroke::new(2.0 * s, color);
+    // feather stroke-width 2 in viewBox units, round caps and joins,
+    // minus the AA excess egui's 1px feathering adds around every
+    // stroke: at a 15px glyph the geometric 1.25px stroke measured
+    // 14-25% more ink than Chrome's coverage-accurate SVG stroke
+    // (spotzero topbar music/maximize-2), so icons read brighter at
+    // the same colour and size. The compensation is a fixed pixel
+    // amount, not a ratio: feathering does not scale with the glyph.
+    let stroke_w = feather_stroke_width(s);
+    let st = egui::Stroke::new(stroke_w, color);
     let stroke_line = |pts: &[(f32, f32)]| {
         // ONE stroked path per polyline, never a segment + filled
         // circle per point: flattened arcs are dense (24 steps over a
@@ -133,7 +147,7 @@ pub fn draw_svg_wh(p: &egui::Painter, markup: &str, c: egui::Pos2,
             pts.iter().map(|q| pt(q.0, q.1)).collect();
         if points.len() < 2 {
             if let Some(c) = points.first() {
-                p.circle_filled(*c, s, color);
+                p.circle_filled(*c, stroke_w / 2.0, color);
             }
             return;
         }
@@ -146,8 +160,8 @@ pub fn draw_svg_wh(p: &egui::Painter, markup: &str, c: egui::Pos2,
         } else {
             let (a, b) = (points[0], points[points.len() - 1]);
             p.add(egui::Shape::line(points, st));
-            p.circle_filled(a, s, color);
-            p.circle_filled(b, s, color);
+            p.circle_filled(a, stroke_w / 2.0, color);
+            p.circle_filled(b, stroke_w / 2.0, color);
         }
     };
     for tag in markup.split('<').skip(1) {
@@ -445,6 +459,16 @@ mod tests {
             }
             assert!(drawable, "{name} draws nothing");
         }
+    }
+
+    #[test]
+    fn stroke_width_compensates_egui_feathering() {
+        // 15px glyph: 1.25px geometric stroke paints ~1.03px wide,
+        // the AA fringe makes up the rest like Chrome's coverage.
+        assert!((feather_stroke_width(15.0 / 24.0) - 1.13).abs() < 0.01);
+        // Large glyphs keep most of their stroke; tiny ones floor.
+        assert!(feather_stroke_width(28.0 / 24.0) > 2.0);
+        assert_eq!(feather_stroke_width(6.0 / 24.0), 0.55);
     }
 
     #[test]

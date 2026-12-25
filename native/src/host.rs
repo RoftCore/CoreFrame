@@ -225,6 +225,16 @@ pub struct WidgetDef {
     pub release_action: String,
     pub press_data: Value,
     pub release_data: Value,
+    /// Chained second action (web `api(first).then(r =>
+    /// api(second, {id: r.value.id}))`): runs on first success with
+    /// `then_data` templates resolved against the first result
+    /// value; `then_toast` renders the second result (present but
+    /// empty = the web toasts nothing, absent = default result
+    /// toast). Either error toasts verbatim, like the web
+    /// `showToast(r.error)`.
+    pub then_action: String,
+    pub then_data: Value,
+    pub then_toast: Option<String>,
     /// Inline painted runs inside a button label (`Open palette
     /// <kbd>Alt+Space</kbd>`): (text, style) per run, chip boxes
     /// painted from the run style. Empty = plain `label`.
@@ -1074,6 +1084,10 @@ fn parse_widget(w: &Value) -> WidgetDef {
         },
         press_data: w.get("press_data").cloned().unwrap_or(Value::Null),
         release_data: w.get("release_data").cloned().unwrap_or(Value::Null),
+        then_action: str_of(w, "then_action"),
+        then_data: w.get("then_data").cloned().unwrap_or(Value::Null),
+        then_toast: w.get("then_toast").and_then(|t| t.as_str())
+            .map(|t| t.to_string()),
         label_segments: w.get("label_segments")
             .and_then(|s| s.as_array())
             .map(|list| list.iter().filter_map(|seg| {
@@ -1501,6 +1515,25 @@ mod tests {
         assert_eq!(btn.label_segments.len(), 3);
         assert_eq!(btn.label_segments[1].0, "Alt+Space");
         assert_eq!(btn.label_segments[1].1["font_size"], 10);
+    }
+
+    #[test]
+    fn parses_chained_then_action() {
+        let ext = parse_extensions(&json!({
+            "demo":{"name":"Demo","widgets":[
+                {"id":"ocr","type":"button","action":"save_capture",
+                 "then_action":"ocr_capture",
+                 "then_data":{"id":"{id}","copy":true},
+                 "then_toast":""},
+                {"id":"save","type":"button","action":"save_capture"}
+            ]}}));
+        let ocr = &ext[0].widgets[0];
+        assert_eq!(ocr.then_action, "ocr_capture");
+        assert_eq!(ocr.then_data["copy"], json!(true));
+        // Present-but-empty toast (web toasts nothing) stays
+        // distinct from an absent one (default result toast).
+        assert_eq!(ocr.then_toast.as_deref(), Some(""));
+        assert_eq!(ext[0].widgets[1].then_toast, None);
     }
 
     #[test]
