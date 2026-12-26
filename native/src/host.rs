@@ -1150,10 +1150,12 @@ pub fn parse_extensions(v: &Value) -> Vec<Extension> {
             }).cloned();
             // A `__native_meta.native_widgets` array is the native-only layout
             // tree: the shared `widgets` list stays web-compatible while native
-            // renders its own declarative tree.
+            // renders its own declarative tree. An empty array is a packaging
+            // stub, not a layout: fall back to the shared tree.
             let native_list = meta.as_ref()
                 .and_then(|m| m.get("native_widgets"))
-                .and_then(|x| x.as_array()).cloned();
+                .and_then(|x| x.as_array())
+                .filter(|a| !a.is_empty()).cloned();
             let mut widgets: Vec<WidgetDef> = match native_list {
                 Some(ref list) => list.iter().map(parse_widget).collect(),
                 None => raw_widgets.iter()
@@ -1421,6 +1423,21 @@ mod tests {
         let z = by_id("ext_z");
         assert_eq!(z.widgets[0].children.len(), 1);
         assert_eq!(z.widgets[0].children[0].id, "only");
+    }
+
+    #[test]
+    fn empty_native_widgets_falls_back_to_shared_tree() {
+        let v = json!({
+            "ext_s": {"name": "Ext S", "widgets": [
+                {"id": "__native_meta", "type": "__native_meta",
+                 "native_widgets": []},
+                {"id": "root", "type": "column", "children": [
+                    {"id": "only", "type": "row"}]}
+            ]}});
+        let ex = parse_extensions(&v);
+        assert_eq!(ex[0].widgets.len(), 1);
+        assert_eq!(ex[0].widgets[0].kind, "column");
+        assert_eq!(ex[0].widgets[0].children[0].id, "only");
     }
 
     #[test]

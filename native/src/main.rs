@@ -14205,11 +14205,36 @@ impl App {
             "badge" => {
                 // Layout badge: a pill with its label as written (the
                 // generic status badge would uppercase it as a sublabel
-                // and paint a loading payload under it).
+                // and paint a loading payload under it). A badge bound
+                // to an action shows that action's status payload
+                // instead; repeat-item label templates still win.
                 let fs = st.font_size.unwrap_or(10.0);
-                let text = self.item_stack.last()
-                    .map(|ctx| apply_item_template(&w.label, &ctx.value))
-                    .unwrap_or_else(|| w.label.clone());
+                let templated = self.item_stack.last()
+                    .and_then(|ctx| if w.label.contains('{') {
+                        Some(apply_item_template(&w.label, &ctx.value))
+                    } else { None });
+                let (status, text) = match templated {
+                    Some(t) => (String::new(), t),
+                    None if !w.action.is_empty() => {
+                        self.ensure_value(ext, &w.action.clone(),
+                                          w.poll_interval_ms);
+                        let (stored, inflight) = {
+                            let e = self.value_of(&ext.id, &w.action);
+                            (e.and_then(|s| s.value.clone()),
+                             e.map(|s| s.inflight).unwrap_or(false))
+                        };
+                        let resolved = stored.as_ref().and_then(|v| {
+                            if w.value_path.is_empty() { Some(v.clone()) }
+                            else { resolve_path(v, &w.value_path).cloned() }
+                        });
+                        let (status, text) =
+                            badge_payload(resolved.as_ref(), inflight);
+                        if text.is_empty() && !w.label.is_empty() {
+                            (status, w.label.clone())
+                        } else { (status, text) }
+                    }
+                    None => (String::new(), w.label.clone()),
+                };
                 let pill = egui::Rect::from_min_size(body.min,
                     egui::vec2(body.width().min(
                         text_width(p, &text, sans(fs), 0.0) + 16.0),
@@ -14217,9 +14242,15 @@ impl App {
                 if let Some(bg) = st.bg {
                     p.rect_filled(pill, st.radius.unwrap_or(8.0), bg);
                 }
+                let fg = st.color.unwrap_or(match status.as_str() {
+                    "ok" => ACCENT_GREEN,
+                    "error" => ACCENT_RED,
+                    "" => TEXT_SECONDARY,
+                    _ => ACCENT_YELLOW,
+                });
                 p.text(pill.center(), egui::Align2::CENTER_CENTER,
                        fit_text(p, &text, &sans(fs), pill.width() - 8.0),
-                       sans(fs), st.color.unwrap_or(TEXT_SECONDARY));
+                       sans(fs), fg);
                 return;
             }
             _ => {}
