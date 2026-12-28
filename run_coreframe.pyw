@@ -1144,52 +1144,71 @@ def _run_blitz_ui(binary):
     global ACTIVE_ENGINE
     ACTIVE_ENGINE = 'blitz'
     url = f'http://{HOST}:{PORT}/?mode={SAVED_MODE}'
-    _trace(f'blitz: launching {binary} mode={SAVED_MODE}')
-    _close_boot_splash()
-    proc = blitz_view.spawn(binary, url)
-    if proc is None:
-        _trace('blitz: cf-blitz failed to launch')
-        return False
-    win = blitz_view.wait_window(proc, timeout=20)
-    if win is None:
-        _trace('blitz: cf-blitz produced no window')
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        return False
-    icon = os.path.join(STATIC_DIR, 'favicon.ico')
-    if os.path.isfile(icon):
-        try:
-            win.set_icon(icon)
-        except Exception:
-            pass
-    win.set_mode(SAVED_MODE)
     import coreframe.app as _app_mod
-    _app_mod._focus_callback = win.focus
-    _app_mod._minimize_callback = win.minimize
-    _app_mod._mode_callback = win.set_mode
-    _app_mod._engine_get_callback = _engine_snapshot
-    _app_mod._engine_set_callback = _engine_save
-
-    def _quit():
-        win.close()
-        try:
-            proc.wait(timeout=3)
-        except Exception:
+    while True:
+        _trace(f'blitz: launching {binary} mode={SAVED_MODE}')
+        _close_boot_splash()
+        proc = blitz_view.spawn(binary, url)
+        if proc is None:
+            _trace('blitz: cf-blitz failed to launch')
+            return False
+        win = blitz_view.wait_window(proc, timeout=20)
+        if win is None:
+            _trace('blitz: cf-blitz produced no window')
             try:
                 proc.terminate()
             except Exception:
                 pass
-        _servo_exit(0)
+            return False
+        icon = os.path.join(STATIC_DIR, 'favicon.ico')
+        if os.path.isfile(icon):
+            try:
+                win.set_icon(icon)
+            except Exception:
+                pass
+        win.set_mode(SAVED_MODE)
+        _app_mod._focus_callback = win.focus
+        _app_mod._minimize_callback = win.minimize
+        _app_mod._mode_callback = win.set_mode
+        _app_mod._engine_get_callback = _engine_snapshot
+        _app_mod._engine_set_callback = _engine_save
+        reload_requested = {'value': False}
 
-    _app_mod._shutdown_callback = _quit
-    try:
-        rc = proc.wait()
-    except Exception as e:
-        _trace(f'blitz viewer wait error: {e}')
-        rc = -1
-    _trace(f'blitz: viewer exited rc={rc}')
+        def _reload():
+            reload_requested['value'] = True
+            try:
+                win.close()
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        _app_mod._blitz_reload_callback = _reload
+
+        def _quit():
+            win.close()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            _servo_exit(0)
+
+        _app_mod._shutdown_callback = _quit
+        try:
+            rc = proc.wait()
+        except Exception as e:
+            _trace(f'blitz viewer wait error: {e}')
+            rc = -1
+        _trace(f'blitz: viewer exited rc={rc}')
+        if reload_requested['value']:
+            _trace('blitz: reload requested; starting a fresh viewer')
+            time.sleep(0.3)
+            continue
+        break
     _servo_exit(0)
     return True
 

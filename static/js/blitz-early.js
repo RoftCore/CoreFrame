@@ -431,6 +431,13 @@
       return bridgeFetch(input, init);
     };
   }
+  try {
+    if (window.location && typeof window.location.reload !== 'function') {
+      window.location.reload = function () {
+        fetch('/api/blitz/reload', { method: 'POST' }).catch(function () {});
+      };
+    }
+  } catch (e) {}
 
   // Blitz does not execute script elements appended after parsing. Fetch and
   // evaluate them here so extensions can load their own vendor scripts.

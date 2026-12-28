@@ -95,3 +95,15 @@ def register_blitz_routes(app, socketio):
     def api_blitz_realtime():
         from coreframe.websocket import latest_update
         return jsonify(dict(latest_update))
+
+    @app.route('/api/blitz/reload', methods=['POST'])
+    def api_blitz_reload():
+        module = importlib.import_module('coreframe.app')
+        callback = getattr(module, '_blitz_reload_callback', None)
+        if not callback:
+            return jsonify({'error': 'Reload not available'}), 503
+        try:
+            callback()
+        except Exception as exc:
+            return jsonify({'error': str(exc)}), 500
+        return jsonify({'ok': True})

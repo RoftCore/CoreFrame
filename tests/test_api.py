@@ -191,3 +191,22 @@ def test_blitz_bridge_rejects_paths_outside_the_api(client):
 def test_blitz_realtime_returns_latest_updates(client):
     data = client.get('/api/blitz/realtime').get_json()
     assert isinstance(data, dict)
+
+
+def test_blitz_reload_route_invokes_callback(client, app_module):
+    old = getattr(app_module, '_blitz_reload_callback', None)
+    seen = []
+    app_module._blitz_reload_callback = lambda: seen.append(1)
+    try:
+        response = client.post('/api/blitz/reload')
+        assert response.status_code == 200
+        assert response.get_json()['ok'] is True
+        assert seen == [1]
+    finally:
+        if old is None:
+            try:
+                del app_module._blitz_reload_callback
+            except AttributeError:
+                pass
+        else:
+            app_module._blitz_reload_callback = old

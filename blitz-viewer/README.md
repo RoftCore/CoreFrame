@@ -31,14 +31,16 @@ the SPA. It provides:
 - the `/api/blitz/call` fetch bridge (instead of the limited native fetch);
 - a socket.io replacement that polls `/api/blitz/realtime`;
 - `localStorage`/`sessionStorage`, `AbortController`, `XMLHttpRequest`;
-- `DOMParser`, `Image`, and a no-op 2D canvas context;
-- `IntersectionObserver`/`MutationObserver` polling fallbacks.
+- `DOMParser`, `Image`, `matchMedia`, navigator fields, and a no-op 2D canvas
+  context;
+- `IntersectionObserver`/`ResizeObserver`/`MutationObserver` polling fallbacks;
+- dynamic `<script>` evaluation and `location.reload()` relaunches the viewer.
 
 `static/js/blitz-socket.js` provides the polling socket. Dynamic extension
 scripts are fetched by `static/js/app/03-assets.js` and evaluated in the page.
 
-Known gaps: real WebSockets, canvas drawing, file input/FileReader, and browser
-navigation/reload are not implemented yet. The SPA and extensions should not
-assume a Chromium feature without a fallback.
+Known gaps: real WebSockets, canvas drawing, file input/FileReader, and in-page
+navigation. The SPA and extensions should not assume a Chromium feature without
+a fallback.
 
 [Blitz]: https://github.com/DioxusLabs/blitz
