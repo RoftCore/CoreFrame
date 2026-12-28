@@ -4866,6 +4866,7 @@ fn data_array(value: &serde_json::Value, data_key: &str,
     let style_key = sty_val(style, &["data_key", "items_key", "key"])
         .and_then(|x| x.as_str()).unwrap_or("");
     let key = if !data_key.is_empty() { data_key } else { style_key };
+    let mut key_resolved = false;
     if !key.is_empty() {
         if let Some(rest) = key.strip_prefix("$active.") {
             if let Some(obj) = value.as_object() {
@@ -4911,6 +4912,7 @@ fn data_array(value: &serde_json::Value, data_key: &str,
                 .and_then(|rest| resolve_path(value, rest))
         });
         if let Some(sub) = resolved {
+            key_resolved = true;
             if let Some(arr) = sub.as_array() {
                 return Some(arr.clone());
             }
@@ -4930,11 +4932,19 @@ fn data_array(value: &serde_json::Value, data_key: &str,
             }
         }
     }
-    if key.is_empty() {
+    if key.is_empty() || !key_resolved {
         if let Some(obj) = value.as_object() {
-            for v in obj.values() {
-                if let Some(arr) = v.as_array() {
-                    return Some(arr.clone());
+            // A stale `groups` key must not hide the only real array field.
+            let mut arrays = obj.values().filter_map(|v| v.as_array());
+            if key.is_empty() {
+                for v in obj.values() {
+                    if let Some(arr) = v.as_array() {
+                        return Some(arr.clone());
+                    }
+                }
+            } else if let Some(first) = arrays.next() {
+                if arrays.next().is_none() {
+                    return Some(first.clone());
                 }
             }
         }
@@ -20591,6 +20601,13 @@ mod tests {
         assert_eq!(models[0]["key"], "es");
         assert_eq!(models[0]["label"], "Español");
         assert_eq!(data_array(&v, "items", &serde_json::json!({})).unwrap().len(), 2);
+        let flat = serde_json::json!({
+            "counts": {"Explorer": 2}, "entries": [{"name": "a"}, {"name": "b"}],
+            "total": 2
+        });
+        assert_eq!(data_array(&flat, "groups", &serde_json::json!({})).unwrap().len(), 2);
+        let two_arrays = serde_json::json!({"a": [1], "b": [2]});
+        assert!(data_array(&two_arrays, "groups", &serde_json::json!({})).is_none());
         assert_eq!(apply_item_template("{key:pretty}", &cats[0]), "Comprimidos");
         assert_eq!(apply_item_template("{value:bool}", &serde_json::json!({"value": true})), "On");
         assert_eq!(apply_item_template("{value:bool}", &serde_json::json!({"value": false})), "Off");
@@ -21109,8 +21126,6 @@ fn main() -> eframe::Result {
         Ok(Box::new(app))
     }))
 }
-
-
 
 
 
