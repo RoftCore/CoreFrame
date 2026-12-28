@@ -144,6 +144,246 @@
   }
   if (typeof window.devicePixelRatio === 'undefined') window.devicePixelRatio = 1;
 
+  function BlitzFile(parts, name, options) {
+    this.name = String(name || '');
+    this.type = (options && options.type) || '';
+    this.lastModified = (options && options.lastModified) || Date.now();
+    this.__cfBlitzData = '';
+    this.size = 0;
+    if (Array.isArray(parts)) {
+      var text = '';
+      for (var i = 0; i < parts.length; i++) {
+        if (typeof parts[i] === 'string') text += parts[i];
+      }
+      try {
+        var encoded = unescape(encodeURIComponent(text));
+        this.size = encoded.length;
+        this.__cfBlitzData = btoa(encoded);
+      } catch (e) {}
+    }
+  }
+  if (typeof window.File === 'undefined') window.File = BlitzFile;
+
+  function fileFromHost(info) {
+    var file = new BlitzFile([], info.name, info);
+    file.size = info.size || 0;
+    file.type = info.type || 'application/octet-stream';
+    file.lastModified = info.lastModified || Date.now();
+    file.__cfBlitzData = info.data || '';
+    return file;
+  }
+
+  function FileReader() {
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onloadend = null;
+    this.onabort = null;
+    this.__listeners = {};
+  }
+  FileReader.prototype.addEventListener = function (type, handler) {
+    if (typeof handler !== 'function') return;
+    (this.__listeners[type] = this.__listeners[type] || []).push(handler);
+  };
+  FileReader.prototype.removeEventListener = function (type, handler) {
+    var list = this.__listeners[type] || [];
+    var i = list.indexOf(handler);
+    if (i !== -1) list.splice(i, 1);
+  };
+  FileReader.prototype._fire = function (type) {
+    var event = { type: type, target: this, currentTarget: this };
+    var handler = this['on' + type];
+    if (typeof handler === 'function') {
+      try { handler.call(this, event); } catch (e) { console.error('[BLITZ] FileReader handler failed', e); }
+    }
+    var list = this.__listeners[type] || [];
+    for (var i = 0; i < list.length; i++) {
+      try { list[i].call(this, event); } catch (e) { console.error('[BLITZ] FileReader listener failed', e); }
+    }
+  };
+  FileReader.prototype._done = function (result) {
+    this.result = result;
+    this.readyState = 2;
+    this._fire('load');
+    this._fire('loadend');
+  };
+  FileReader.prototype._fail = function () {
+    this.error = { name: 'NotReadableError', message: 'The file could not be read' };
+    this.readyState = 2;
+    this._fire('error');
+    this._fire('loadend');
+  };
+  FileReader.prototype.readAsDataURL = function (file) {
+    var self = this;
+    this.readyState = 1;
+    this.result = null;
+    setTimeout(function () {
+      if (!file || typeof file.__cfBlitzData !== 'string') { self._fail(); return; }
+      self._done('data:' + (file.type || 'application/octet-stream') +
+        ';base64,' + file.__cfBlitzData);
+    }, 0);
+  };
+  FileReader.prototype._bytes = function (file) {
+    var binary = atob(file.__cfBlitzData || '');
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  FileReader.prototype.readAsArrayBuffer = function (file) {
+    var self = this;
+    this.readyState = 1;
+    this.result = null;
+    setTimeout(function () {
+      try {
+        if (!file || typeof file.__cfBlitzData !== 'string') throw new Error('missing data');
+        self._done(self._bytes(file).buffer);
+      } catch (e) { self._fail(); }
+    }, 0);
+  };
+  FileReader.prototype.readAsText = function (file) {
+    var self = this;
+    this.readyState = 1;
+    this.result = null;
+    setTimeout(function () {
+      try {
+        if (!file || typeof file.__cfBlitzData !== 'string') throw new Error('missing data');
+        var bytes = self._bytes(file);
+        var text;
+        try { text = new TextDecoder('utf-8').decode(bytes); }
+        catch (e) { text = decodeURIComponent(escape(atob(file.__cfBlitzData || ''))); }
+        self._done(text);
+      } catch (e) { self._fail(); }
+    }, 0);
+  };
+  FileReader.prototype.readAsBinaryString = function (file) {
+    var self = this;
+    this.readyState = 1;
+    this.result = null;
+    setTimeout(function () {
+      try {
+        if (!file || typeof file.__cfBlitzData !== 'string') throw new Error('missing data');
+        self._done(atob(file.__cfBlitzData));
+      } catch (e) { self._fail(); }
+    }, 0);
+  };
+  FileReader.prototype.abort = function () {
+    this.readyState = 2;
+    this._fire('abort');
+    this._fire('loadend');
+  };
+  FileReader.prototype.EMPTY = 0;
+  FileReader.prototype.LOADING = 1;
+  FileReader.prototype.DONE = 2;
+  FileReader.EMPTY = 0;
+  FileReader.LOADING = 1;
+  FileReader.DONE = 2;
+  if (typeof window.FileReader === 'undefined') window.FileReader = FileReader;
+  if (typeof window.URL !== 'undefined' && typeof URL.createObjectURL !== 'function') {
+    URL.createObjectURL = function (file) {
+      if (file && typeof file.__cfBlitzData === 'string') {
+        return 'data:' + (file.type || 'application/octet-stream') +
+          ';base64,' + file.__cfBlitzData;
+      }
+      return '';
+    };
+    URL.revokeObjectURL = noop;
+  }
+
+  // Synthetic events: Blitz dispatches native events itself but does not expose
+  // Element.dispatchEvent, so record listeners and replay them for extensions.
+  try {
+    var eventNodeProto = Object.getPrototypeOf(document.createElement('div'));
+    while (eventNodeProto && !Object.getOwnPropertyDescriptor(eventNodeProto, 'addEventListener')) {
+      eventNodeProto = Object.getPrototypeOf(eventNodeProto);
+    }
+    if (eventNodeProto) {
+      var nativeAdd = eventNodeProto.addEventListener;
+      var nativeRemove = eventNodeProto.removeEventListener;
+      if (typeof nativeAdd === 'function') {
+        eventNodeProto.addEventListener = function (type, handler, options) {
+          if (typeof handler === 'function') {
+            var map = this.__cfBlitzListeners || (this.__cfBlitzListeners = {});
+            var list = map[type] || (map[type] = []);
+            if (list.indexOf(handler) === -1) list.push(handler);
+          }
+          return nativeAdd.call(this, type, handler, options);
+        };
+      }
+      if (typeof nativeRemove === 'function') {
+        eventNodeProto.removeEventListener = function (type, handler) {
+          var map = this.__cfBlitzListeners;
+          var list = map && map[type];
+          var i = list ? list.indexOf(handler) : -1;
+          if (i !== -1) list.splice(i, 1);
+          return nativeRemove.call(this, type, handler);
+        };
+      }
+      if (typeof eventNodeProto.dispatchEvent !== 'function') {
+        eventNodeProto.dispatchEvent = function (event) {
+          if (!event || !event.type) return true;
+          var type = event.type;
+          try { event.target = this; event.currentTarget = this; } catch (e) {}
+          var handler = this['on' + type];
+          if (typeof handler === 'function') {
+            try { handler.call(this, event); } catch (e) { console.error('[BLITZ] event handler failed', e); }
+          }
+          var list = (this.__cfBlitzListeners && this.__cfBlitzListeners[type]) || [];
+          for (var i = 0; i < list.length; i++) {
+            try { list[i].call(this, event); } catch (e) { console.error('[BLITZ] event listener failed', e); }
+          }
+          return !event.defaultPrevented;
+        };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    window.CustomEvent = function CustomEvent(type, init) {
+      this.type = String(type);
+      this.detail = init && init.detail !== undefined ? init.detail : null;
+      this.bubbles = !!(init && init.bubbles);
+      this.cancelable = !!(init && init.cancelable);
+      this.defaultPrevented = false;
+      this.preventDefault = function () { if (this.cancelable) this.defaultPrevented = true; };
+      this.stopPropagation = function () {};
+    };
+    var nativeWinAdd = window.addEventListener;
+    var nativeWinRemove = window.removeEventListener;
+    window.addEventListener = function (type, handler, options) {
+      if (typeof handler === 'function') {
+        var map = window.__cfBlitzListeners || (window.__cfBlitzListeners = {});
+        var list = map[type] || (map[type] = []);
+        if (list.indexOf(handler) === -1) list.push(handler);
+      }
+      if (typeof nativeWinAdd === 'function') return nativeWinAdd.call(window, type, handler, options);
+    };
+    if (typeof nativeWinRemove === 'function') {
+      window.removeEventListener = function (type, handler) {
+        var map = window.__cfBlitzListeners;
+        var list = map && map[type];
+        var i = list ? list.indexOf(handler) : -1;
+        if (i !== -1) list.splice(i, 1);
+        return nativeWinRemove.call(window, type, handler);
+      };
+    }
+    window.dispatchEvent = function (event) {
+      if (!event || !event.type) return true;
+      var type = event.type;
+      try { event.target = window; event.currentTarget = window; } catch (e) {}
+      var handler = window['on' + type];
+      if (typeof handler === 'function') {
+        try { handler.call(window, event); } catch (e) { console.error('[BLITZ] window event handler failed', e); }
+      }
+      var list = (window.__cfBlitzListeners && window.__cfBlitzListeners[type]) || [];
+      for (var i = 0; i < list.length; i++) {
+        try { list[i].call(window, event); } catch (e) { console.error('[BLITZ] window event listener failed', e); }
+      }
+      return !event.defaultPrevented;
+    };
+  } catch (e) {}
+
   // Blitz renders the DOM but has no 2D canvas backend yet. A no-op context
   // keeps canvas-based extensions initializing; drawing itself stays blank.
   // The small transparent PNG also keeps toDataURL() consumers from throwing.
@@ -490,6 +730,67 @@
         return result;
       };
     }
+  } catch (e) {}
+
+  // File inputs use the host's native picker and expose synthetic File objects.
+  try {
+    function isFileInput(element) {
+      if (!element || String(element.tagName || '').toUpperCase() !== 'INPUT') return false;
+      var type = element.type || (element.getAttribute && element.getAttribute('type')) || '';
+      return String(type).toLowerCase() === 'file';
+    }
+    function openFileInput(input) {
+      if (!input || input.__cfBlitzBusy) return;
+      input.__cfBlitzBusy = true;
+      var multiple = !!(input.multiple ||
+        (input.hasAttribute && input.hasAttribute('multiple')));
+      var accept = input.accept || (input.getAttribute && input.getAttribute('accept')) || '';
+      fetch('/api/blitz/file_dialog', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ multiple: multiple, accept: accept })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function (data) {
+        var files = (data && data.files ? data.files : []).map(fileFromHost);
+        if (!files.length) return;
+        files.item = function (index) { return this[index] || null; };
+        try {
+          Object.defineProperty(input, 'files', { value: files, configurable: true });
+        } catch (e) {
+          try { input.files = files; } catch (e2) {}
+        }
+        try { input.value = files.map(function (file) { return file.name; }).join(', '); } catch (e) {}
+        var event;
+        try { event = new Event('change', { bubbles: true }); }
+        catch (e) { event = { type: 'change', target: input }; }
+        try { input.dispatchEvent(event); } catch (e) {}
+      }).catch(function (err) {
+        console.warn('[BLITZ] file dialog failed', err);
+      }).then(function () {
+        input.__cfBlitzBusy = false;
+      });
+    }
+    var fileInputProto = Object.getPrototypeOf(document.createElement('input'));
+    var clickProto = fileInputProto;
+    while (clickProto && !Object.getOwnPropertyDescriptor(clickProto, 'click')) {
+      clickProto = Object.getPrototypeOf(clickProto);
+    }
+    if (!clickProto) clickProto = fileInputProto;
+    if (clickProto) {
+      var nativeClick = clickProto.click;
+      clickProto.click = function () {
+        if (isFileInput(this)) { openFileInput(this); return; }
+        if (typeof nativeClick === 'function') return nativeClick.apply(this, arguments);
+      };
+    }
+    document.addEventListener('click', function (event) {
+      var target = event && event.target;
+      if (!isFileInput(target)) return;
+      if (event.cancelable && typeof event.preventDefault === 'function') event.preventDefault();
+      openFileInput(target);
+    }, true);
   } catch (e) {}
 
   window.__cfBlitzLoadScript = function (extId, src, isModule) {

@@ -210,3 +210,15 @@ def test_blitz_reload_route_invokes_callback(client, app_module):
                 pass
         else:
             app_module._blitz_reload_callback = old
+
+
+def test_blitz_file_dialog_returns_host_file(client, tmp_path, monkeypatch):
+    import base64
+    sample = tmp_path / 'sample.txt'
+    sample.write_bytes(b'hello blitz')
+    monkeypatch.setenv('COREFRAME_BLITZ_TEST_FILES', str(sample))
+    response = client.post('/api/blitz/file_dialog', json={'multiple': True})
+    assert response.status_code == 200
+    files = response.get_json()['files']
+    assert files[0]['name'] == 'sample.txt'
+    assert base64.b64decode(files[0]['data']) == b'hello blitz'

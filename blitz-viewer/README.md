@@ -34,13 +34,14 @@ the SPA. It provides:
 - `DOMParser`, `Image`, `matchMedia`, navigator fields, and a no-op 2D canvas
   context;
 - `IntersectionObserver`/`ResizeObserver`/`MutationObserver` polling fallbacks;
-- dynamic `<script>` evaluation and `location.reload()` relaunches the viewer.
+- dynamic `<script>` evaluation, synthetic DOM/window events, and a
+  `location.reload()` that relaunches the viewer;
+- native file input plus synthetic `File`/`FileReader`/`URL.createObjectURL`.
 
 `static/js/blitz-socket.js` provides the polling socket. Dynamic extension
 scripts are fetched by `static/js/app/03-assets.js` and evaluated in the page.
 
-Known gaps: real WebSockets, canvas drawing, file input/FileReader, and in-page
-navigation. The SPA and extensions should not assume a Chromium feature without
-a fallback.
+Known gaps: real WebSockets, canvas drawing and in-page navigation. The SPA and
+extensions should not assume a Chromium feature without a fallback.
 
 [Blitz]: https://github.com/DioxusLabs/blitz

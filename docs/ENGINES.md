@@ -34,12 +34,13 @@ extension processes; the viewer only points at `http://127.0.0.1:<port>/?mode=..
 - `coreframe/host/blitz_view.py` launches it and reuses `servo_view.ViewerWindow`
   for focus/minimize/window modes. A missing binary falls back to WebView2.
 - Compatibility: `static/js/blitz-early.js` (fetch bridge, storage, observers,
-  DOMParser, navigator fields, no-op canvas context), `blitz-socket.js`
-  (polling realtime), and dynamic `<script>` evaluation for extension vendor
-  bundles. `03-assets.js` uses the same loader. `location.reload()` asks the
-  host to relaunch the viewer.
-- Limits today: no real WebSocket, file input/`FileReader`, canvas painting, or
-  in-page navigation. Extension-specific visual QA still applies.
+  DOMParser, navigator fields, synthetic events, no-op canvas context),
+  `blitz-socket.js` (polling realtime), and dynamic `<script>` evaluation for
+  extension vendor bundles. `03-assets.js` uses the same loader. File inputs
+  use the host picker with synthetic `File`/`FileReader` objects, and
+  `location.reload()` asks the host to relaunch the viewer.
+- Limits today: no real WebSocket, canvas painting, or in-page navigation.
+  Extension-specific visual QA still applies.
 
 ## Servo
 

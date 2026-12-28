@@ -107,3 +107,11 @@ def register_blitz_routes(app, socketio):
         except Exception as exc:
             return jsonify({'error': str(exc)}), 500
         return jsonify({'ok': True})
+
+    @app.route('/api/blitz/file_dialog', methods=['POST'])
+    def api_blitz_file_dialog():
+        from coreframe.host import blitz_files
+        data = request.get_json(silent=True) or {}
+        files = blitz_files.pick_files(
+            bool(data.get('multiple')), str(data.get('accept') or ''))
+        return jsonify({'files': files})
