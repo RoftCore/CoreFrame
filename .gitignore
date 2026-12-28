@@ -26,6 +26,7 @@ dist-tmp/
 
 # Rust build trees
 native/target/
+blitz-viewer/target/
 
 # Pip package (removed from repo)
 pyproject.toml

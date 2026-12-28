@@ -52,7 +52,8 @@ def test_engine_route_offers_and_selects_native_shell(client, app_module):
         return {
             'engine': 'webview2', 'mode': 'native', 'active': 'webview2',
             'active_mode': 'webview2', 'native': {'available': True},
-            'servo': {'available': False}, 'restart_required': True,
+            'blitz': {'available': True}, 'servo': {'available': False},
+            'restart_required': True,
         }
 
     def fake_set(engine):
@@ -69,6 +70,10 @@ def test_engine_route_offers_and_selects_native_shell(client, app_module):
         assert selected.status_code == 200
         assert seen == ['native']
         assert selected.get_json()['mode'] == 'native'
+
+        blitz = client.post('/api/engine', json={'engine': 'blitz'})
+        assert blitz.status_code == 200
+        assert seen == ['native', 'blitz']
 
         def refuse(_engine):
             raise RuntimeError('cf-native binary not found')
@@ -140,3 +145,49 @@ def test_widget_state_roundtrip(client):
 def test_unknown_extension_action_is_404(client):
     response = client.get('/api/extension/not_installed/get_value')
     assert response.status_code == 404
+
+
+def test_blitz_bridge_requires_its_query_token(app_module):
+    anonymous = app_module.app.test_client()
+    response = anonymous.get('/api/blitz/call', query_string={
+        'path': '/api/health', 'method': 'GET'})
+    assert response.status_code == 403
+
+
+def test_blitz_bridge_replays_get_and_post(client):
+    import json
+    from coreframe.auth import get_token
+    token = get_token()
+    headers = json.dumps({'Content-Type': 'application/json'})
+
+    health = client.get('/api/blitz/call', query_string={
+        'token': token, 'path': '/api/health', 'method': 'GET',
+        'headers': headers, 'body': ''})
+    assert health.status_code == 200
+    wrapped = health.get_json()
+    assert wrapped['status'] == 200
+    assert 'version' in json.loads(wrapped['body'])
+
+    body = json.dumps({'id': 'blitz-test', 'ttl': 30, 'reason': 'probe'})
+    lease = client.get('/api/blitz/call', query_string={
+        'token': token, 'path': '/api/window/keepalive', 'method': 'POST',
+        'headers': headers, 'body': body})
+    assert lease.status_code == 200
+    inner = lease.get_json()
+    assert inner['status'] == 200
+    assert json.loads(inner['body'])['ok'] is True
+
+
+def test_blitz_bridge_rejects_paths_outside_the_api(client):
+    from coreframe.auth import get_token
+    token = get_token()
+    for path in ('/ext-static/x/y.js', 'https://evil.example/api/x',
+                 '/api/blitz/call', '/api/../api/health'):
+        response = client.get('/api/blitz/call', query_string={
+            'token': token, 'path': path, 'method': 'GET'})
+        assert response.status_code == 400, path
+
+
+def test_blitz_realtime_returns_latest_updates(client):
+    data = client.get('/api/blitz/realtime').get_json()
+    assert isinstance(data, dict)

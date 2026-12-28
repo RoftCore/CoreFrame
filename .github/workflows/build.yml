@@ -301,3 +301,29 @@ jobs:
             native/target/release/cf-native.exe
             native/target/release/cf-native
           if-no-files-found: ignore
+
+  # Optional Blitz presentation shell (Rust engine + Boa scripting). It reads
+  # the dashboard through the normal HTTP API and is never bundled yet.
+  blitz-viewer:
+    name: Blitz viewer (experimental)
+    continue-on-error: true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Blitz target
+        uses: actions/cache@v4
+        with:
+          path: blitz-viewer/target
+          key: ${{ runner.os }}-cf-blitz-${{ hashFiles('blitz-viewer/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cf-blitz-
+      - name: Build Blitz viewer
+        run: cargo build --release --manifest-path blitz-viewer/Cargo.toml
+      - name: Upload Blitz viewer
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-blitz-Windows
+          path: blitz-viewer/target/release/cf-blitz.exe
+          if-no-files-found: error

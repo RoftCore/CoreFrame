@@ -1,12 +1,13 @@
 # Renderer engines
 
-CoreFrame draws its dashboard with one of three presentation layers, chosen per launch:
+CoreFrame draws its dashboard with one of four presentation layers, chosen per launch:
 
 | Engine | Window | Notes |
 | --- | --- | --- |
 | `webview2` (default) | pywebview + Microsoft Edge WebView2 | Windows 10 with the WebView2 runtime, Windows 11. |
 | `servo` (optional) | an external `servoshell.exe` | Never bundled. The user installs it. |
 | `native` (optional) | an external `cf-native.exe` | Rust/egui native UI, no web engine and no extension JS. Set via Settings > Engine (`"shell": "native"`), never bundled. See `native/README.md`. |
+| `blitz` (experimental) | an external `cf-blitz.exe` | Blitz HTML/CSS renderer with Boa JavaScript. Runs the real CoreFrame SPA; source in `blitz-viewer/`, never bundled yet. |
 
 The choice lives in `coreframe.json` as `"engine"` and is read before any window
 library is imported: with Servo, the host never imports pywebview and no WebView2
@@ -19,6 +20,25 @@ only accepts the native choice when `cf-native` is installed, and reports
 `{mode, active_mode, shell_saved, native:{available}}` from `/api/engine`. The native
 shell's own Settings card is informational for engines: to return, launch with
 `--web-shell` or remove `"shell"` from `coreframe.json`.
+
+## Blitz
+
+`engine=blitz` starts `cf-blitz`, a small Rust window embedding Blitz and its
+Boa scripting runtime. The Python host still serves the SPA and supervises the
+extension processes; the viewer only points at `http://127.0.0.1:<port>/?mode=...`.
+
+- Source and pinned Blitz revision: `blitz-viewer/`.
+- Build: `cargo build --release --manifest-path blitz-viewer/Cargo.toml`.
+- Discovery: `COREFRAME_BLITZ_PATH`, next to the host/`_internal`, `DATA_DIR/blitz/`,
+  or `blitz-viewer/target/release` in a source checkout.
+- `coreframe/host/blitz_view.py` launches it and reuses `servo_view.ViewerWindow`
+  for focus/minimize/window modes. A missing binary falls back to WebView2.
+- Compatibility: `static/js/blitz-early.js` (fetch bridge, storage, observers,
+  DOMParser, no-op canvas context) and `blitz-socket.js` (polling realtime).
+  `03-assets.js` loads extension scripts through eval instead of dynamic
+  `<script>` elements.
+- Limits today: no real WebSocket, file input/`FileReader`, canvas painting, or
+  in-page navigation/reload. Extension-specific visual QA still applies.
 
 ## Servo
 

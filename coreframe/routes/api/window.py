@@ -68,7 +68,7 @@ def register_window_routes(app, socketio):
         if request.method == 'POST':
             data = request.get_json(silent=True) or {}
             engine = data.get('engine')
-            if engine not in ('webview2', 'servo', 'native'):
+            if engine not in ('webview2', 'servo', 'blitz', 'native'):
                 return jsonify({'error': 'Invalid engine'}), 400
             cb = getattr(_host, '_engine_set_callback', None)
             if not cb:
@@ -81,7 +81,8 @@ def register_window_routes(app, socketio):
         info = get_cb() if get_cb else {
             'engine': 'webview2', 'mode': 'webview2', 'active': 'webview2',
             'active_mode': 'webview2', 'servo': {'available': False},
-            'native': {'available': False}, 'restart_required': False,
+            'blitz': {'available': False}, 'native': {'available': False},
+            'restart_required': False,
         }
         return jsonify(info)
 

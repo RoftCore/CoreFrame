@@ -26,10 +26,9 @@ def read_mode_early(config_path):
 def default_engine():
     """Primary renderer when no engine is saved: WebView2/pywebview.
 
-    Servo (cfview) stays available as an explicit `engine=servo` choice; it
-    runs as its own child process and Servo 0.9.0 still cannot type in Lexical
-    contenteditable editors such as DSH web without the patched experimental
-    viewer, so it is not the default.
+    Servo (cfview) and Blitz (cf-blitz) stay available as explicit
+    `engine=servo` / `engine=blitz` choices; both run as child processes and
+    still need visual QA, so neither is the default.
     """
     return 'webview2'
 
@@ -42,7 +41,7 @@ def read_engine_early(config_path):
             value = json.load(f).get('engine')
     except Exception:
         value = None
-    if value not in ('servo', 'webview2'):
+    if value not in ('servo', 'blitz', 'webview2'):
         return default_engine()
     return value
 

@@ -148,6 +148,7 @@ python run_coreframe.pyw
 | `CoreFrame.spec` | PyInstaller config (onedir host tree) |
 | `launcher/CoreFrameStub.cs` | Single-exe launcher: deploys the host once, then just spawns it |
 | `requirements.txt` | Python dependencies |
+| `blitz-viewer/` | Experimental Blitz + Boa renderer (`cf-blitz`); CI artifact, not bundled |
 
 ### Where your data lives
 

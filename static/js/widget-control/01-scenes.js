@@ -536,6 +536,7 @@
     var def = info['default'] || 'webview2';
     var cur = info.mode || info.engine || def;
     var native = info.native || {};
+    var blitz = info.blitz || {};
     var hasViewer = !!servo.viewer;
     var servoLabel;
     if (hasViewer) {
@@ -548,12 +549,14 @@
     if (def === 'servo') servoLabel += ' (default)';
     var webLabel = 'WebView2' + (def === 'webview2' ? ' (default)' : '');
     var nativeLabel = 'Native shell (cf-native)' + (native.available ? '' : ' \u2014 no instalado');
+    var blitzLabel = 'Blitz (Rust)' + (blitz.available ? '' : ' \u2014 no instalado');
     var out = '<div class="ctx-menu-item" data-action="back" style="color:var(--text-muted);font-size:10px"><i data-feather="arrow-left" width="16" height="16"></i>  Back</div>' +
       '<div class="ctx-menu-separator"></div>' +
       '<div class="ctx-menu-item" data-action="engine-webview2">' + (cur === 'webview2' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="monitor" width="16" height="16"></i>  ' + webLabel + '</div>';
     if (hasViewer || servo.available) {
       out += '<div class="ctx-menu-item" data-action="engine-servo">' + (cur === 'servo' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="cpu" width="16" height="16"></i>  ' + servoLabel + '</div>';
     }
+    out += '<div class="ctx-menu-item" data-action="engine-blitz">' + (cur === 'blitz' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="layers" width="16" height="16"></i>  ' + blitzLabel + '</div>';
     out += '<div class="ctx-menu-item" data-action="engine-native">' + (cur === 'native' ? '<i data-feather="check" width="16" height="16"></i>  ' : '') + '<i data-feather="zap" width="16" height="16"></i>  ' + nativeLabel + '</div>';
     if (info.restart_required) {
       out += '<div class="ctx-menu-footer">Restart CoreFrame to apply</div>';

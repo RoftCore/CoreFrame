@@ -162,7 +162,9 @@ def register_auth_routes(app):
 
     @app.before_request
     def check_token():
-        if request.path.startswith('/api/') and request.path not in ('/api/token', '/api/health', '/api/debug', '/api/debug.js'):
+        open_paths = ('/api/token', '/api/health', '/api/debug', '/api/debug.js',
+                      '/api/blitz/call')
+        if request.path.startswith('/api/') and request.path not in open_paths:
             token = request.headers.get('X-CoreFrame-Token', '')
             if token != _LOCAL_TOKEN:
                 return jsonify({'error': 'Unauthorized'}), 403

@@ -40,6 +40,15 @@ function cfLoadExtAssetsNow(extId, ext) {
   for (var i = 0; i < (ext.js_modules || []).length; i++) {
     (function (mod) {
       var src = '/ext-static/' + extId + '/' + mod + '?v=' + assetV;
+      if (window.__CF_BLITZ) {
+        window.__cfBlitzScripts = window.__cfBlitzScripts || {};
+        if (window.__cfBlitzScripts[src]) return;
+        window.__cfBlitzScripts[src] = true;
+        if (typeof window.__cfBlitzLoadScript === 'function') {
+          window.__cfBlitzLoadScript(extId, src, ext.script_scope === 'module');
+        }
+        return;
+      }
       if (document.querySelector('script[src="' + src + '"]')) return;
       var script = document.createElement('script');
       // async=false restores declaration order: dynamic classic scripts default to async=true.
@@ -59,6 +68,12 @@ function cfLoadExtAssetsNow(extId, ext) {
   for (var j = 0; j < (ext.css_modules || []).length; j++) {
     (function (cssMod) {
       var href = '/ext-static/' + extId + '/' + cssMod + '?v=' + assetV;
+      if (window.__CF_BLITZ) {
+        if (typeof window.__cfBlitzLoadStyle === 'function') {
+          window.__cfBlitzLoadStyle(extId, href);
+        }
+        return;
+      }
       if (document.querySelector('link[href="' + href + '"]')) return;
       var link = document.createElement('link');
       link.rel = 'stylesheet';

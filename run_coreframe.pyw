@@ -736,8 +736,11 @@ SAVED_MODE = _read_mode_early()
 # The engine is chosen before any window library is imported: with Servo the
 # host never imports pywebview, so no WebView2 process can appear.
 ENGINE = _read_engine_early()
+if WEB_FLAG:
+    ENGINE = 'webview2'
 USE_SERVO = bool(IS_WIN and ENGINE == 'servo')
-ACTIVE_ENGINE = 'servo' if USE_SERVO else 'webview2'
+USE_BLITZ = bool(IS_WIN and ENGINE == 'blitz')
+ACTIVE_ENGINE = 'servo' if USE_SERVO else ('blitz' if USE_BLITZ else 'webview2')
 # Native Rust shell is opt-in: --native-shell, COREFRAME_SHELL=native, or
 # coreframe.json {"shell": "native"}; --web-shell always forces the web shell.
 NATIVE_SHELL = False
@@ -838,7 +841,7 @@ _splash_text('Starting UI...')
 # Windows 10 does not ship the WebView2 runtime. Without it pywebview dies with a
 # .NET exception that says nothing to the person holding the exe, so the boot asks
 # the registry first and shows one sentence plus the download link.
-if IS_WIN and not USE_SERVO and not NATIVE_SHELL and not _boot.webview2_version():
+if IS_WIN and not USE_SERVO and not USE_BLITZ and not NATIVE_SHELL and not _boot.webview2_version():
     _trace('WebView2 runtime missing: refusing to start')
     _destroy_splash()
     _show_error(
@@ -937,6 +940,8 @@ def _engine_snapshot():
         cfg = {}
     if cfg.get('engine') == 'servo':
         saved = 'servo'
+    elif cfg.get('engine') == 'blitz':
+        saved = 'blitz'
     elif cfg.get('engine') == 'webview2':
         saved = 'webview2'
     else:
@@ -945,6 +950,12 @@ def _engine_snapshot():
     try:
         from coreframe.host import native_shell as _native
         native_available = bool(_native.find_native())
+    except Exception:
+        pass
+    blitz_available = False
+    try:
+        from coreframe.host import blitz_view as _blitz
+        blitz_available = bool(IS_WIN and _blitz.find_blitz(extra_roots=(DATA_DIR,)))
     except Exception:
         pass
     saved_shell = 'native' if cfg.get('shell') == 'native' else 'web'
@@ -964,8 +975,10 @@ def _engine_snapshot():
     info['active_mode'] = active_mode
     info['shell_saved'] = saved_shell
     info['native'] = {'available': native_available}
+    info['blitz'] = {'available': blitz_available}
     info['restart_required'] = (saved_mode != active_mode
-                                and not (saved_mode == 'native' and not native_available))
+                                and not (saved_mode == 'native' and not native_available)
+                                and not (saved_mode == 'blitz' and not blitz_available))
     return info
 
 
@@ -983,6 +996,19 @@ def _engine_save(engine):
         save_config(cfg)
         _trace('shell selected: native (restart required)')
         return 'native'
+    if engine == 'blitz':
+        try:
+            from coreframe.host import blitz_view as _blitz
+            available = bool(IS_WIN and _blitz.find_blitz(extra_roots=(DATA_DIR,)))
+        except Exception:
+            available = False
+        if not available:
+            raise RuntimeError('cf-blitz binary not found')
+        cfg.pop('shell', None)
+        cfg['engine'] = 'blitz'
+        save_config(cfg)
+        _trace('engine selected: blitz (restart required)')
+        return 'blitz'
     if engine not in ('webview2', 'servo'):
         raise ValueError('Invalid engine')
     cfg.pop('shell', None)
@@ -1108,6 +1134,79 @@ def _run_servo_ui(servo_path):
     _servo_exit(0)
 
 
+def _run_blitz_ui(binary):
+    """Open the dashboard in the Blitz presentation shell; blocks.
+
+    Returns False only when the binary could not start or produced no window;
+    otherwise it cleans up and exits the process when the viewer closes.
+    """
+    from coreframe.host import blitz_view
+    global ACTIVE_ENGINE
+    ACTIVE_ENGINE = 'blitz'
+    url = f'http://{HOST}:{PORT}/?mode={SAVED_MODE}'
+    _trace(f'blitz: launching {binary} mode={SAVED_MODE}')
+    _close_boot_splash()
+    proc = blitz_view.spawn(binary, url)
+    if proc is None:
+        _trace('blitz: cf-blitz failed to launch')
+        return False
+    win = blitz_view.wait_window(proc, timeout=20)
+    if win is None:
+        _trace('blitz: cf-blitz produced no window')
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return False
+    icon = os.path.join(STATIC_DIR, 'favicon.ico')
+    if os.path.isfile(icon):
+        try:
+            win.set_icon(icon)
+        except Exception:
+            pass
+    win.set_mode(SAVED_MODE)
+    import coreframe.app as _app_mod
+    _app_mod._focus_callback = win.focus
+    _app_mod._minimize_callback = win.minimize
+    _app_mod._mode_callback = win.set_mode
+    _app_mod._engine_get_callback = _engine_snapshot
+    _app_mod._engine_set_callback = _engine_save
+
+    def _quit():
+        win.close()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        _servo_exit(0)
+
+    _app_mod._shutdown_callback = _quit
+    try:
+        rc = proc.wait()
+    except Exception as e:
+        _trace(f'blitz viewer wait error: {e}')
+        rc = -1
+    _trace(f'blitz: viewer exited rc={rc}')
+    _servo_exit(0)
+    return True
+
+
+if USE_BLITZ:
+    from coreframe.host import blitz_view as _blitz_view
+    _blitz_binary = _blitz_view.find_blitz(extra_roots=(DATA_DIR,))
+    if _blitz_binary:
+        _run_blitz_ui(_blitz_binary)
+        _trace('blitz: viewer could not start; falling back to WebView2')
+    else:
+        _trace('engine=blitz selected but cf-blitz was not found: falling back to WebView2')
+    ENGINE = 'webview2'
+    USE_BLITZ = False
+    ACTIVE_ENGINE = 'webview2'
+
+
 if USE_SERVO:
     # Ladder: CoreFrame's own Servo viewer (cfview) -> legacy servoshell shell
     # -> WebView2. cfview is the path that removes the WebView2 dependency.
@@ -1131,7 +1230,7 @@ if USE_SERVO:
     USE_SERVO = False
     ACTIVE_ENGINE = 'webview2'
 
-if not USE_SERVO:
+if not USE_SERVO and not USE_BLITZ:
     import webview.util
     import webview
     _trace('webview imported')

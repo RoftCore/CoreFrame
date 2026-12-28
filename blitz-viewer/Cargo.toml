@@ -1,0 +1,20 @@
+[package]
+name = "cf-blitz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cf-blitz"
+path = "src/main.rs"
+
+[dependencies]
+blitz-vibey-script = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["tracing"] }
+blitz-traits = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false }
+blitz-dom = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["woff", "parallel-construct", "floats", "text-transform-icu"] }
+blitz-html = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false }
+blitz-net = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["http2", "cookies"] }
+dioxus-native = { git = "https://github.com/DioxusLabs/blitz.git", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["winit", "system-fonts", "net", "svg", "prelude", "hot-reload", "skia"] }
+linebender_resource_handle = "0.1"
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
