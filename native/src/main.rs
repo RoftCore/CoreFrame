@@ -1315,6 +1315,18 @@ impl App {
                                     entry.value = Some(value.clone());
                                     entry.response = Some(v.clone());
                                     handled = true;
+                                } else if let Some(path) =
+                                    key.strip_prefix("copy:")
+                                {
+                                    let text = copy_result_text(&value, path);
+                                    if text.is_empty() {
+                                        self.toast("Nothing to copy".into());
+                                    } else {
+                                        ctx.copy_text(text);
+                                        self.toast(
+                                            "Copied to clipboard".into());
+                                    }
+                                    handled = true;
                                 } else if key == "openurl" {
                                     let url = value.as_str()
                                         .map(|s| s.to_string())
@@ -2137,6 +2149,8 @@ impl App {
             } else {
                 format!("fill:{}/{}|{}", ext_id, w.fill_input, w.fill_value_path)
             })
+        } else if w.copy_result {
+            Some(format!("copy:{}", w.copy_path))
         } else if w.open_url_result {
             Some("openurl".to_string())
         } else {
@@ -3185,6 +3199,17 @@ fn format_action_value(v: &serde_json::Value) -> String {
         other => serde_json::to_string_pretty(other)
             .unwrap_or_else(|_| other.to_string()),
     }
+}
+
+/// Clipboard text for a `copy_result` button: an optional dotted path
+/// into the action value, or the whole value.
+fn copy_result_text(v: &serde_json::Value, path: &str) -> String {
+    let src = if path.is_empty() {
+        v.clone()
+    } else {
+        resolve_path(v, path).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    format_action_value(&src)
 }
 
 /// A percentage out of whatever an action returned: a bare number/string
@@ -21109,6 +21134,22 @@ mod tests {
         assert_eq!(chart_value_text(
             &serde_json::json!({"percent": 42.5}), "percent"), "42.5%");
         assert_eq!(chart_value_text(&serde_json::json!(7), ""), "7");
+    }
+
+    #[test]
+    fn copy_result_reads_path_or_scalar() {
+        let value = serde_json::json!({
+            "transcript": "hola\\nmundo",
+            "lang": "es",
+            "nested": {"text": "abc"}
+        });
+        assert_eq!(copy_result_text(&value, "transcript"),
+                   "hola\\nmundo");
+        assert_eq!(copy_result_text(&value, "lang"), "es");
+        assert_eq!(copy_result_text(&value, "nested.text"), "abc");
+        assert_eq!(copy_result_text(&serde_json::json!("plain"), ""),
+                   "plain");
+        assert_eq!(copy_result_text(&value, "missing"), "");
     }
 }
 

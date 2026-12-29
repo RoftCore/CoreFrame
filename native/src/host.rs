@@ -212,6 +212,10 @@ pub struct WidgetDef {
     pub confirm_text: String,
     /// Run the button action and open its string result as an http(s) URL.
     pub open_url_result: bool,
+    /// Run the button action and copy its result to the OS clipboard.
+    pub copy_result: bool,
+    /// Optional field path inside the action result for `copy_result`.
+    pub copy_path: String,
     /// Action body keys filled from the `from_slot` value (`{body_key: path}`).
     pub slot_payload: Vec<(String, String)>,
     /// Local-only action (`reset` clears slots/inputs, no backend call).
@@ -1078,6 +1082,9 @@ fn parse_widget(w: &Value) -> WidgetDef {
         confirm_text: str_of(w, "confirm_text"),
         open_url_result: w.get("open_url_result")
             .and_then(|x| x.as_bool()).unwrap_or(false),
+        copy_result: w.get("copy_result")
+            .and_then(|x| x.as_bool()).unwrap_or(false),
+        copy_path: str_of(w, "copy_path"),
         slot_payload: w.get("slot_payload").and_then(|m| m.as_object())
             .map(|obj| obj.iter().map(|(k, v)| (
                 k.clone(), v.as_str().unwrap_or("").to_string()
