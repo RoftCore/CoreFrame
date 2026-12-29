@@ -8614,6 +8614,11 @@ impl eframe::App for App {
         self.autofocus_painted_prev = std::mem::take(&mut self.autofocus_painted);
         let ss = ctx.screen_rect().size();
         self.screen_size = (ss.x, ss.y);
+        if std::env::var("CF_DEBUG_CELLS").is_ok() && self.frames == 30 {
+            eprintln!("screen={:?} points ppp={} available={:?}",
+                      ctx.screen_rect().size(), ctx.pixels_per_point(),
+                      ctx.available_rect());
+        }
         self.pump(ctx);
         if self.chart_hist_dirty_since
             .map(|t| t.elapsed() >= Duration::from_secs(15))

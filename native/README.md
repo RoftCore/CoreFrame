@@ -46,6 +46,9 @@ and widget handlers run exactly like with a real mouse:
 
 - `--click x,y` (repeatable): synthetic click at a client point. A click can be
   gated on a widget being painted: `--click x,y@ext:id`.
+  Coordinates are egui points, not screenshot pixels: divide a screenshot
+  pixel by `pixels_per_point` (e.g. 1.5 on a 150% display). `CF_DEBUG_CELLS=1`
+  prints `screen`, `ppp` and `available` at frame 30.
 - `--drag x1,y1,x2,y2` (repeatable): press, move in steps, release.
   `--drag-when ext:id` holds the drag until that widget has painted its
   interactive content (useful for canvases that only appear once data loads).
@@ -58,7 +61,7 @@ and widget handlers run exactly like with a real mouse:
 - `--dialog ext:id`, `--float ext`, `--escalate ext:action`, `--toolmenu`.
 - Debug env vars: `CF_DEBUG_RECTS=1` prints laid-out leaf rects (and editor
   views), `CF_DEBUG_CELLS=1` prints image-grid cells plus injected click/drag
-  events, `CF_DEBUG_EDIT=1` traces the image editor.
+  events and the viewport scale, `CF_DEBUG_EDIT=1` traces the image editor.
 
 ## Opt-in through the launcher
 
