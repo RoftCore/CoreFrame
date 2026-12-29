@@ -1855,6 +1855,10 @@ impl App {
             self.toggle_floating(ext_id);
             if w.action.is_empty() { return; }
         }
+        if let Some(slot) = w.local_action.strip_prefix("clear_slot:") {
+            self.slots.remove(&format!("{ext_id}/{}", slot.trim()));
+            if w.action.is_empty() { return; }
+        }
         if w.local_action == "remove_slot_item" {
             // Result-card ×: drop this item from the local slot
             // (web removeCard splices results and re-renders).
