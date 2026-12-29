@@ -2175,20 +2175,8 @@ impl App {
                 // Fields typed by the user join the slot's own values;
                 // `json_inputs` fields are parsed as JSON (arrays/objects).
                 for (k, wid) in &w.input_map {
-                    let text = self.inputs.get(&format!("{ext_id}/{wid}"))
-                        .cloned().unwrap_or_default();
-                    // Checkbox state lives under `check/<id>` ("1"/"0");
-                    // send a real bool, not "" or the truthy "0".
-                    let check = self.inputs
-                        .get(&format!("{ext_id}/check/{wid}"));
-                    let val = if let Some(on) = check {
-                        serde_json::Value::Bool(on == "1")
-                    } else if w.json_inputs.contains(k) {
-                        serde_json::from_str(&text)
-                            .unwrap_or(serde_json::Value::String(text))
-                    } else {
-                        serde_json::Value::String(text)
-                    };
+                    let val = input_map_value(
+                        &self.inputs, ext_id, wid, w.json_inputs.contains(k));
                     insert_nested(&mut obj, k, val);
                 }
                 Some(serde_json::Value::Object(obj))
@@ -5479,21 +5467,8 @@ fn build_widget_action_payload(ext_id: &str, w: &WidgetDef,
     if body.is_none() && !w.input_map.is_empty() {
         let mut obj = serde_json::Map::new();
         for (field, wid) in &w.input_map {
-            let key = format!("{}/{}", ext_id, wid);
-            let text = inputs.get(&key).cloned().unwrap_or_default();
-            // Checkbox state lives under `check/<id>` ("1"/"0");
-            // send a real bool, not "" or the truthy "0".
-            let check = inputs.get(&format!("{ext_id}/check/{wid}"));
-            // `json_inputs` fields keep their JSON type (numbers, arrays),
-            // matching the slot_payload path.
-            let val = if let Some(on) = check {
-                serde_json::Value::Bool(on == "1")
-            } else if w.json_inputs.contains(field) {
-                serde_json::from_str(&text)
-                    .unwrap_or(serde_json::Value::String(text))
-            } else {
-                serde_json::Value::String(text)
-            };
+            let val = input_map_value(
+                inputs, ext_id, wid, w.json_inputs.contains(field));
             insert_nested(&mut obj, field, val);
         }
         body = Some(serde_json::Value::Object(obj));
@@ -5537,6 +5512,64 @@ fn insert_nested(obj: &mut serde_json::Map<String, serde_json::Value>,
         let rest = parts[1..].join(".");
         insert_nested(m, &rest, value);
     }
+}
+
+/// Resolve one `inputs` entry, including generic `|url_param:<name>`
+/// extraction from a pasted URL and checkbox booleans.
+fn input_map_value(inputs: &HashMap<String, String>, ext_id: &str,
+                   wid: &str, as_json: bool) -> serde_json::Value {
+    let (id, transform) = wid.split_once('|').unwrap_or((wid, ""));
+    let mut text = inputs.get(&format!("{ext_id}/{id}"))
+        .cloned().unwrap_or_default();
+    if let Some(name) = transform.strip_prefix("url_param:") {
+        text = url_param(&text, name);
+    } else if transform == "trim" {
+        text = text.trim().to_string();
+    }
+    if let Some(on) = inputs.get(&format!("{ext_id}/check/{id}")) {
+        return serde_json::Value::Bool(on == "1");
+    }
+    if as_json {
+        serde_json::from_str(&text)
+            .unwrap_or(serde_json::Value::String(text))
+    } else {
+        serde_json::Value::String(text)
+    }
+}
+
+/// Query parameter from a pasted URL; a bare value is passed through.
+fn url_param(text: &str, name: &str) -> String {
+    let raw = text.trim();
+    if let Some(query) = raw.split_once('?').map(|(_, q)| q) {
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                if key == name {
+                    return percent_decode(value);
+                }
+            }
+        }
+        return String::new();
+    }
+    raw.to_string()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(
+                    &value[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Toggle an item in a multi-select list (whole-value equality).
@@ -20802,6 +20835,22 @@ mod tests {
         let toggle_only = WidgetDef { toggle_state: "x".into(), ..Default::default() };
         assert_eq!(build_widget_action_payload("notes", &toggle_only, &inputs, None),
                    None);
+    }
+
+    #[test]
+    fn input_map_url_param_extracts_code() {
+        let mut inputs = HashMap::new();
+        inputs.insert("spotify/sp-paste-url".into(),
+                      "http://127.0.0.1:5365/?code=abc%2D123&state=x".into());
+        let login = WidgetDef {
+            action: "exchange_code".into(), method: "POST".into(),
+            input_map: vec![("code".into(),
+                             "sp-paste-url|url_param:code".into())],
+            ..Default::default()
+        };
+        assert_eq!(build_widget_action_payload("spotify", &login, &inputs, None),
+                   Some(("exchange_code".into(),
+                         Some(serde_json::json!({"code": "abc-123"})))));
     }
 
     #[test]
