@@ -1315,6 +1315,23 @@ impl App {
                                     entry.value = Some(value.clone());
                                     entry.response = Some(v.clone());
                                     handled = true;
+                                } else if key == "openurl" {
+                                    let url = value.as_str()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| value.get("url")
+                                            .and_then(|u| u.as_str())
+                                            .map(|s| s.to_string()));
+                                    match url {
+                                        Some(url) => {
+                                            if !open_external_url(&url) {
+                                                self.toast(
+                                                    "Could not open URL".into());
+                                            }
+                                        }
+                                        None => self.toast(
+                                            "No URL returned".into()),
+                                    }
+                                    handled = true;
                                 }
                             }
                             // A chained first result stays silent:
@@ -2120,6 +2137,8 @@ impl App {
             } else {
                 format!("fill:{}/{}|{}", ext_id, w.fill_input, w.fill_value_path)
             })
+        } else if w.open_url_result {
+            Some("openurl".to_string())
         } else {
             None
         };
@@ -5570,6 +5589,25 @@ fn percent_decode(value: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn open_external_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    if std::env::var("CF_DEBUG_OPEN_URL").is_ok() {
+        eprintln!("open_url {url}");
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    result.is_ok()
 }
 
 /// Toggle an item in a multi-select list (whole-value equality).
@@ -20851,6 +20889,12 @@ mod tests {
         assert_eq!(build_widget_action_payload("spotify", &login, &inputs, None),
                    Some(("exchange_code".into(),
                          Some(serde_json::json!({"code": "abc-123"})))));
+    }
+
+    #[test]
+    fn open_url_rejects_non_http_schemes() {
+        assert!(!open_external_url("file:///etc/passwd"));
+        assert!(!open_external_url("javascript:alert(1)"));
     }
 
     #[test]

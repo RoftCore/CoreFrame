@@ -207,6 +207,8 @@ pub struct WidgetDef {
     /// Ask before running an item/delete action: confirmation prompt text
     /// (empty = run immediately).
     pub confirm_text: String,
+    /// Run the button action and open its string result as an http(s) URL.
+    pub open_url_result: bool,
     /// Action body keys filled from the `from_slot` value (`{body_key: path}`).
     pub slot_payload: Vec<(String, String)>,
     /// Local-only action (`reset` clears slots/inputs, no backend call).
@@ -1070,6 +1072,8 @@ fn parse_widget(w: &Value) -> WidgetDef {
         write_action: str_of(w, "write_action"),
         export_action: str_of(w, "export_action"),
         confirm_text: str_of(w, "confirm_text"),
+        open_url_result: w.get("open_url_result")
+            .and_then(|x| x.as_bool()).unwrap_or(false),
         slot_payload: w.get("slot_payload").and_then(|m| m.as_object())
             .map(|obj| obj.iter().map(|(k, v)| (
                 k.clone(), v.as_str().unwrap_or("").to_string()
