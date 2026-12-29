@@ -1637,7 +1637,8 @@ impl App {
         let needs_value = [&vis, &hide].iter().any(|c| {
             c.as_ref().and_then(|o| o.as_object()).map(|obj| {
                 obj.keys().any(|k| !k.starts_with("$state:") && !k.starts_with("$item:")
-                               && !k.starts_with("$data:") && !k.starts_with("$slot:"))
+                               && !k.starts_with("$data:") && !k.starts_with("$slot:")
+                               && !k.starts_with("$input:"))
             }).unwrap_or(false)
         });
         // `$data:<action>.<path>`: fetch the action and keep the resolved value.
@@ -1703,6 +1704,16 @@ impl App {
                     let actual = self.slots.get(&format!("{}/{}", ext.id, slot))
                         .map(|value| condition_data_value(value, path))
                         .unwrap_or(serde_json::Value::Null);
+                    if !condition_match(expected, &actual) {
+                        return false;
+                    }
+                    continue;
+                }
+                if let Some(input_id) = key.strip_prefix("$input:") {
+                    let actual = serde_json::json!(self.inputs
+                        .get(&format!("{}/{}", ext.id, input_id))
+                        .cloned()
+                        .unwrap_or_default());
                     if !condition_match(expected, &actual) {
                         return false;
                     }
