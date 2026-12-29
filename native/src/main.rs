@@ -16743,6 +16743,7 @@ impl App {
                 let mut rows = val.as_ref()
                     .and_then(|v| data_array(v, &widget.data_key, &widget.style))
                     .unwrap_or_default();
+                let total_rows = rows.len();
                 // Search field above the table (`filter_input`): the
                 // web re-renders filtered on every keystroke.
                 let filter_query = if widget.filter_input.is_empty() {
@@ -16827,16 +16828,29 @@ impl App {
                     .unwrap_or(egui::Color32::TRANSPARENT);
                 let cell_pad = sty_val(&widget.style, &["cell_padding", "cellPadding"])
                     .and_then(parse_f32_value).unwrap_or(3.0);
+                let stats_template = sty_val(&widget.style,
+                    &["stats_template", "statsTemplate"])
+                    .and_then(|x| x.as_str()).unwrap_or("");
+                let stats_h = if stats_template.is_empty() { 0.0 } else { row_h + 3.0 };
                 // header_height 0: a static header row already paints
                 // above this table; do not paint a second one.
-                let mut y = inner.min.y;
+                let mut y = inner.min.y + stats_h;
+                if !stats_template.is_empty() {
+                    let text = stats_template
+                        .replace("{matched}", &rows.len().to_string())
+                        .replace("{total}", &total_rows.to_string());
+                    p.text(egui::pos2(inner.min.x, inner.min.y + 1.0),
+                           egui::Align2::LEFT_TOP, &text, mono(10.0),
+                           TEXT_SECONDARY);
+                }
                 if header_h > 0.0 {
                     if header_bg.a() > 0 {
                         p.rect_filled(egui::Rect::from_min_size(
-                            inner.min, egui::vec2(inner.width(), header_h)),
+                            egui::pos2(inner.min.x, y),
+                            egui::vec2(inner.width(), header_h)),
                             0.0, header_bg);
                     }
-                    let hy = inner.min.y + ((header_h - row_h) * 0.5).max(0.0);
+                    let hy = y + ((header_h - row_h) * 0.5).max(0.0);
                     let mut offset = inner.min.x;
                     for (index, col) in spec.iter().enumerate() {
                         let label = col.get("label").and_then(|x| x.as_str())
@@ -16848,7 +16862,7 @@ impl App {
                                text, mono(10.0), TEXT_SECONDARY);
                         offset += cell_w;
                     }
-                    y = inner.min.y + header_h;
+                    y += header_h;
                     p.line_segment([egui::pos2(inner.min.x, y - 2.0),
                                     egui::pos2(inner.max.x, y - 2.0)],
                                    egui::Stroke::new(1.0,
