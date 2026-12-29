@@ -5190,6 +5190,14 @@ fn json_truthy(v: &serde_json::Value) -> bool {
     }
 }
 
+fn checkbox_default(style: &serde_json::Value, default_value: &str) -> bool {
+    if !default_value.is_empty() {
+        return json_truthy(&serde_json::Value::String(default_value.to_string()));
+    }
+    sty_val(style, &["checked", "default", "value"])
+        .map(json_truthy).unwrap_or(false)
+}
+
 /// Human byte size: 66839653 -> "63.7 MB" (web fmtBytes uses 1024 steps).
 fn fmt_bytes(n: f32) -> String {
     let n = n.max(0.0);
@@ -16116,8 +16124,7 @@ impl App {
             "checkbox" | "toggle" | "switch" => {
                 let st = BoxStyle::parse(&widget.style);
                 let key = format!("{}/check/{}", ext_id, widget.id);
-                let default_on = sty_val(&widget.style, &["checked", "default", "value"])
-                    .and_then(|x| x.as_bool()).unwrap_or(false);
+                let default_on = checkbox_default(&widget.style, &widget.default_value);
                 // Seed from the init-refresh binding (`box.checked =
                 // cfg.duplicates`) until the user toggles it.
                 if !self.inputs.contains_key(&key)
@@ -20585,6 +20592,14 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_default_accepts_converter_strings() {
+        assert!(checkbox_default(&serde_json::json!({}), "1"));
+        assert!(!checkbox_default(&serde_json::json!({}), "0"));
+        assert!(checkbox_default(&serde_json::json!({"checked": true}), ""));
+        assert!(!checkbox_default(&serde_json::json!({}), ""));
+    }
+
+    #[test]
     fn data_array_maps_objects_and_templates_keep_types() {
         let v = serde_json::json!({
             "downloads": {"by_category": {"Comprimidos": 2, "Otros": 1}},
@@ -21126,8 +21141,5 @@ fn main() -> eframe::Result {
         Ok(Box::new(app))
     }))
 }
-
-
-
 
 
