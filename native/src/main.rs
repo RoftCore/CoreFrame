@@ -16877,8 +16877,17 @@ impl App {
                                 egui::pos2(inner.min.x, y),
                                 egui::vec2(inner.width(), group_h));
                             p.rect_filled(gr, 0.0, group_bg);
+                            let label = if sty_val(&widget.style,
+                                    &["group_count", "groupCount"])
+                                .and_then(|v| v.as_bool()).unwrap_or(false) {
+                                let count = rows[row_index..].iter()
+                                    .take_while(|it| resolve_path(it, group_field)
+                                        .map(scalar_text).unwrap_or_default() == group)
+                                    .count();
+                                format!("{group}  {count}")
+                            } else { group.clone() };
                             p.text(egui::pos2(gr.min.x + 4.0, gr.center().y),
-                                   egui::Align2::LEFT_CENTER, &group,
+                                   egui::Align2::LEFT_CENTER, &label,
                                    egui::FontId::new(10.0,
                                        egui::FontFamily::Name("bold".into())),
                                    TEXT_PRIMARY);
