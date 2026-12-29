@@ -13665,7 +13665,8 @@ impl App {
                         } else { sv.value.clone() };
                         if let Some(v) = &base {
                             if let Some(error) = v.get("error")
-                                .and_then(|e| e.as_str()) {
+                                .and_then(|e| e.as_str())
+                                .filter(|e| !e.is_empty()) {
                                 // Backend `{error: ...}` body: the web
                                 // paints r.error as the body text.
                                 text = error.to_string();
