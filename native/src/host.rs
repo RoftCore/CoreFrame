@@ -74,6 +74,9 @@ pub struct WidgetDef {
     pub data_key: String,
     /// Options for `select` (label/value like forms).
     pub options: Vec<(String, Value)>,
+    /// Optional data source for dynamic select options (separate from
+    /// the on-change `action`).
+    pub options_action: String,
     /// Item-type schema for `array_editor`: `[{value, label, fields: [
     /// {id, kind, label, placeholder, default, options, options_from}]}]`.
     pub types: Value,
@@ -984,6 +987,7 @@ fn parse_widget(w: &Value) -> WidgetDef {
                 }
             }).collect()).unwrap_or_default(),
         types: w.get("types").cloned().unwrap_or(Value::Null),
+        options_action: str_of(w, "options_action"),
         icon: w.get("icon").and_then(|i| i.as_str())
             .unwrap_or("settings").to_string(),
         position: w.get("position").and_then(|i| i.as_str())

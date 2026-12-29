@@ -16143,7 +16143,12 @@ impl App {
                 // A dynamic select's action is its option source, not
                 // a command: fetch it like other data widgets.
                 "select" if !widget.data_key.is_empty() => {
-                    self.ensure_value(ext, &widget.action,
+                    let source = if widget.options_action.is_empty() {
+                        widget.action.as_str()
+                    } else {
+                        widget.options_action.as_str()
+                    };
+                    self.ensure_value(ext, source,
                                       widget.poll_interval_ms);
                 }
                 "select" => {}
@@ -16158,6 +16163,9 @@ impl App {
         }
         let state = if widget.kind == "form" {
             self.value_of(ext_id, &widget.config_action)
+        } else if widget.kind == "select" && !widget.data_key.is_empty()
+                && !widget.options_action.is_empty() {
+            self.value_of(ext_id, &widget.options_action)
         } else {
             self.value_of(ext_id, &widget.action)
         };
@@ -16483,7 +16491,8 @@ impl App {
                         index_key: Some(key.clone()),
                         action: widget.action.clone(),
                         input_name: widget.input_name.clone(),
-                        fire_action: widget.data_key.is_empty(),
+                        fire_action: widget.data_key.is_empty()
+                            || !widget.options_action.is_empty(),
                         form: None,
                     });
                 }
