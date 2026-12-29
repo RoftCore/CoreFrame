@@ -5227,6 +5227,15 @@ fn filter_data_rows(rows: Vec<serde_json::Value>, query: &str)
         .collect()
 }
 
+fn filter_checked_rows(rows: Vec<serde_json::Value>, checked_fields: &[String])
+                       -> Vec<serde_json::Value> {
+    if checked_fields.is_empty() { return rows; }
+    rows.into_iter().filter(|row| {
+        !checked_fields.iter().any(|field| row.get(field)
+            .map(json_truthy).unwrap_or(false))
+    }).collect()
+}
+
 /// One data_table cell through its column `format`, recovered from the
 /// web template: `{:.1}%` (toFixed), `{:bytes}` (formatBytes),
 /// `{:bytes_rate}` (formatDisk: `-` at 0, else `12 KB/s`),
@@ -16205,10 +16214,15 @@ impl App {
                 let _ = label_w;
                 if resp.clicked() {
                     on = !on;
-                    self.inputs.insert(key, if on { "1".into() } else { "0".into() });
+                    self.inputs.insert(key.clone(), if on { "1".into() } else { "0".into() });
                     let field = if widget.input_name.is_empty() { "value" } else { &widget.input_name };
                     let body = serde_json::json!({ field: on });
-                    self.run_action(ext_id, &widget.action, Some(body), label, false, None);
+                    if !widget.action.is_empty() {
+                        self.run_action(ext_id, &widget.action, Some(body), label, false, None);
+                    }
+                }
+                if !self.inputs.contains_key(&key) {
+                    self.inputs.insert(key, if on { "1".into() } else { "0".into() });
                 }
                 y + row_h
             }
@@ -16739,6 +16753,16 @@ impl App {
                         .cloned().unwrap_or_default()
                 };
                 rows = filter_data_rows(rows, &filter_query);
+                let checked: Vec<String> = sty_val(&widget.style, &["filter_checks"])
+                    .and_then(|v| v.as_object())
+                    .map(|checks| checks.iter().filter_map(|(field, id)| {
+                        let id = id.as_str()?;
+                        if self.inputs.get(&format!("{}/check/{}", ext.id, id))
+                            .map(|v| v == "1").unwrap_or(false) {
+                            Some(field.clone())
+                        } else { None }
+                    }).collect()).unwrap_or_default();
+                rows = filter_checked_rows(rows, &checked);
                 // Sortable static headers cycle a state input; honor it
                 // here like tiles does, or the header buttons are dead.
                 // Header state wins once clicked; `sort_by` is the
@@ -20568,6 +20592,11 @@ mod tests {
         assert_eq!(filter_data_rows(rows.clone(), " fire ").len(), 1);
         assert_eq!(filter_data_rows(rows.clone(), "").len(), 2);
         assert_eq!(filter_data_rows(rows, "zzz").len(), 0);
+        let checked = vec![serde_json::json!({"name": "a", "hidden": true}),
+                           serde_json::json!({"name": "b", "hidden": false}),
+                           serde_json::json!({"name": "c"})];
+        assert_eq!(filter_checked_rows(checked.clone(), &["hidden".into()]).len(), 2);
+        assert_eq!(filter_checked_rows(checked, &[]).len(), 3);
         // Button data templates: repeat item, then data-action value.
         let item = serde_json::json!({"path": "/repo", "pid": 42});
         assert_eq!(expand_data_templates(
@@ -21141,5 +21170,3 @@ fn main() -> eframe::Result {
         Ok(Box::new(app))
     }))
 }
-
-
