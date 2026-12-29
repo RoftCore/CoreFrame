@@ -5196,6 +5196,8 @@ fn leaf_value_text_ctx(
         scalar_f32(&base).map(fmt_bytes).unwrap_or(text)
     } else if fmt == "duration" {
         scalar_f32(&base).map(fmt_duration).unwrap_or(text)
+    } else if fmt == "clock" {
+        scalar_f32(&base).map(fmt_clock).unwrap_or(text)
     } else if fmt == "bool" {
         if json_truthy(&base) { "On".into() } else { "Off".into() }
     } else if fmt == "json" {
@@ -5241,6 +5243,11 @@ fn fmt_duration(secs: f32) -> String {
     if s < 60.0 { format!("{:.0} s", s) }
     else if s < 3600.0 { format!("{:.0} min", s / 60.0) }
     else { format!("{:.1} h", s / 3600.0) }
+}
+
+fn fmt_clock(secs: f32) -> String {
+    let total = secs.max(0.0).round() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 /// Live-filter rows by a search field's text, like the web re-render
@@ -20895,6 +20902,18 @@ mod tests {
     fn open_url_rejects_non_http_schemes() {
         assert!(!open_external_url("file:///etc/passwd"));
         assert!(!open_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn clock_format_renders_minutes_and_seconds() {
+        let widget = WidgetDef {
+            format: "clock".into(),
+            ..Default::default()
+        };
+        assert_eq!(leaf_value_text(&widget, &serde_json::json!(65.0)).as_deref(),
+                   Some("01:05"));
+        assert_eq!(leaf_value_text(&widget, &serde_json::json!(0)).as_deref(),
+                   Some("00:00"));
     }
 
     #[test]
