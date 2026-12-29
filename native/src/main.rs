@@ -1859,6 +1859,12 @@ impl App {
             self.slots.remove(&format!("{ext_id}/{}", slot.trim()));
             if w.action.is_empty() { return; }
         }
+        if let Some(slot) = w.local_action.strip_prefix("store_slot:") {
+            if let Some(ctx) = self.item_stack.last() {
+                self.slots.insert(format!("{ext_id}/{}", slot.trim()),
+                                  ctx.value.clone());
+            }
+        }
         if w.local_action == "remove_slot_item" {
             // Result-card ×: drop this item from the local slot
             // (web removeCard splices results and re-renders).
