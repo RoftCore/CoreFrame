@@ -372,8 +372,6 @@ struct App {
     msg_rx: Receiver<Msg>,
     last_snapshot: Instant,
     last_local_edit: Instant,
-    status_line: String,
-    status_until: Instant,
     drag: Option<Drag>,
     edit_mode: bool,
     marketplace: Option<Vec<MarketItem>>,
@@ -885,7 +883,6 @@ impl App {
             cmd_tx: channel().0, msg_rx: channel().1,
             last_snapshot: backdate(60),
             last_local_edit: backdate(60),
-            status_line: String::new(), status_until: Instant::now(),
             drag: None, edit_mode: false, marketplace: None, marketplace_error: None,
             marketplace_loading: false, confirm_install: None,
             hotkey: hotkey::spawn(hotkey_combo.clone()),
@@ -977,10 +974,7 @@ impl App {
         format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
     }
 
-    fn toast(&mut self, text: String) {
-        self.status_line = text;
-        self.status_until = Instant::now() + Duration::from_secs(6);
-    }
+    fn toast(&mut self, _text: String) {}
 
     /// A button action in flight (worker still running, < 60 s).
     fn is_pending(&self, ext_id: &str, action: &str) -> bool {
@@ -1081,7 +1075,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // Re-check the host every 5 s: connect late, notice it going away.
-        if self.last_snapshot.elapsed() > Duration::from_secs(5) {
+        // While a restart is in flight, retry every 1 s so the reconnect
+        // lands right when the host is back instead of up to 5 s later.
+        let snap_secs = if self.restarting { 1 } else { 5 };
+        if self.last_snapshot.elapsed() > Duration::from_secs(snap_secs) {
             self.last_snapshot = Instant::now();
             let _ = self.cmd_tx.send(Cmd::Snapshot);
         }
@@ -1089,6 +1086,10 @@ impl App {
             match msg {
                 Msg::Snapshot(Ok(snap)) => {
                     let first = !self.connected;
+                    // The reload spinner stops only once the host answers
+                    // again, not when the restart POST returns (202 is
+                    // instant; the extension drain takes seconds).
+                    if first { self.restarting = false; }
                     self.connected = true;
                     self.host_checked = true;
                     self.host_version = snap.version;
@@ -2334,6 +2335,14 @@ impl App {
             .and_then(|s| s.value.as_ref())?;
         let arr = data_array(val, &ch.data_key, &ch.style)?;
         if arr.is_empty() { return None; }
+        let horizontal = sty_val(&ch.style,
+                &["horizontal", "scroll_x", "scrollX", "carousel"])
+            .and_then(|x| x.as_bool()).unwrap_or(false);
+        let tile_gap0 = sty_val(&ch.style, &["tile_gap", "tileGap", "item_gap"])
+            .and_then(parse_f32_value).unwrap_or(6.0);
+        if horizontal {
+            return Some(st.pad_t + st.pad_b + tile_h + tile_gap0.min(10.0));
+        }
         let gap = st.gap.unwrap_or(6.0);
         let inner_w = (parent_w - st.pad_l - st.pad_r).max(1.0);
         let cols = if let Some(c) = st.columns {
@@ -2716,9 +2725,23 @@ impl App {
         let font = styled_font(&st, fs, false);
         // Paint wraps inside the padding; measuring at the outer
         // width fit the pactl banner on one line and it truncated.
-        let inner_w = (width - st.pad_l - st.pad_r).max(1.0);
+        // An explicit width/max-width paragraph (hero/overview 580px)
+        // wraps at its own box, not at the parent column width.
+        let own_w = st.width.map(|w| w.resolve(width));
+        let outer_w = match own_w {
+            Some(w) => w.min(st.max_w.map(|m| m.resolve(width)).unwrap_or(w)),
+            None => match st.max_w {
+                Some(m) => width.min(m.resolve(width)),
+                None => width,
+            },
+        };
+        let inner_w = (outer_w - st.pad_l - st.pad_r).max(1.0);
         let lines = wrap_text_px(p, &text, &font, inner_w, 200).len().max(1);
-        let step = st.line_height.unwrap_or(fs * 1.5);
+        // Paint uses the real font row height as the floor (line_height
+        // is a line-height multiplier like 1.05/1.6, not px); pricing it
+        // as px made wrapped paragraphs measure one line and truncate.
+        let row_h = p.ctx().fonts(|fonts| fonts.row_height(&font));
+        let step = st.line_height.map(|h| h.max(row_h)).unwrap_or(row_h);
         Some(lines as f32 * step + st.pad_t + st.pad_b)
     }
 
@@ -2751,6 +2774,16 @@ impl App {
             }
             if let Some(mh) = self.measured_container_height(
                     p, ext, kid, inner_w, depth + 1) {
+                h = h.max(mh);
+            }
+            // Nested data tiles/repeats (sources list, provider list)
+            // were priced as one row by estimate_node_height, clipping
+            // every row after the first. Measure them like the column
+            // path already does for direct children.
+            if let Some(mh) = self.tiles_measured_height(ext, kid, inner_w) {
+                h = h.max(mh);
+            }
+            if let Some(mh) = self.repeat_measured_height(p, ext, kid, inner_w) {
                 h = h.max(mh);
             }
             heights.push(h.max(0.0));
@@ -3489,6 +3522,11 @@ struct BoxStyle {
     top: Option<Len>,
     right: Option<Len>,
     bottom: Option<Len>,
+    /// CSS `transform: translate[XY](...)` on an absolutely positioned
+    /// child. Percentages are relative to the element's own box, exactly
+    /// like the web (`translateX(-50%)` centres a popup on its anchor).
+    translate_x: Option<Len>,
+    translate_y: Option<Len>,
     tile_height: Option<f32>,
     margin_t: Margin,
     margin_r: Margin,
@@ -3633,7 +3671,8 @@ impl Default for BoxStyle {
             align: None, align_self: None, text_align: None,
             justify: None, direction: None, display: None,
             absolute: false, left: None, top: None, right: None,
-            bottom: None, tile_height: None,
+            bottom: None, translate_x: None, translate_y: None,
+            tile_height: None,
             margin_t: Margin::Px(0.0), margin_r: Margin::Px(0.0),
             margin_b: Margin::Px(0.0), margin_l: Margin::Px(0.0),
             pin_bottom: false, line_height: None,
@@ -4217,6 +4256,10 @@ impl BoxStyle {
         s.top = sty_val(v, &["top", "y"]).and_then(parse_len_value);
         s.right = sty_val(v, &["right"]).and_then(parse_len_value);
         s.bottom = sty_val(v, &["bottom"]).and_then(parse_len_value);
+        s.translate_x = sty_val(v, &["translate_x", "translateX"])
+            .and_then(parse_len_value);
+        s.translate_y = sty_val(v, &["translate_y", "translateY"])
+            .and_then(parse_len_value);
         s.tile_height = sty_val(v, &["tile_height", "tileHeight", "item_height"])
             .and_then(parse_f32_value);
         s.line_height = sty_val(v, &["line_height", "lineHeight"])
@@ -4321,6 +4364,44 @@ impl BoxStyle {
             }
         }
         // Single-side borders paint only their edge (divider line).
+        for (i, side) in self.border_sides.iter().enumerate() {
+            if let Some((c, w)) = side {
+                if *w <= 0.0 || c.a() == 0 { continue; }
+                let stroke = egui::Stroke::new(*w, *c);
+                let (a, b) = match i {
+                    0 => (egui::pos2(rect.min.x, rect.min.y + w / 2.0),
+                          egui::pos2(rect.max.x, rect.min.y + w / 2.0)),
+                    1 => (egui::pos2(rect.max.x - w / 2.0, rect.min.y),
+                          egui::pos2(rect.max.x - w / 2.0, rect.max.y)),
+                    2 => (egui::pos2(rect.min.x, rect.max.y - w / 2.0),
+                          egui::pos2(rect.max.x, rect.max.y - w / 2.0)),
+                    _ => (egui::pos2(rect.min.x + w / 2.0, rect.min.y),
+                          egui::pos2(rect.min.x + w / 2.0, rect.max.y)),
+                };
+                p.line_segment([a, b], stroke);
+            }
+        }
+    }
+
+    /// Border-only repaint for containers whose background image and
+    /// overlay scrim were painted after the base box.
+    fn paint_border_only(&self, p: &egui::Painter, rect: egui::Rect, kind: &str) {
+        let panel = matches!(kind, "section" | "card");
+        let radius = self.radius.unwrap_or(if panel { 4.0 } else { 0.0 });
+        let has_sides = self.border_sides.iter().any(|x| x.is_some());
+        let border = self.border.unwrap_or(
+            if panel && !has_sides { BORDER_COLOR }
+            else { egui::Color32::TRANSPARENT });
+        let bw = self.border_w.unwrap_or(
+            if panel && !has_sides { 1.0 } else { 0.0 });
+        if bw > 0.0 && border.a() > 0 {
+            if self.border_dashed {
+                paint_dashed_rect(p, rect, bw, radius, border);
+            } else {
+                p.rect_stroke(rect, radius, egui::Stroke::new(bw, border),
+                              egui::StrokeKind::Inside);
+            }
+        }
         for (i, side) in self.border_sides.iter().enumerate() {
             if let Some((c, w)) = side {
                 if *w <= 0.0 || c.a() == 0 { continue; }
@@ -7890,6 +7971,36 @@ fn configure_fonts(ctx: &egui::Context) {
     add_font(&mut fonts, "SymbolFallback3", &[
         "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
     ], egui::FontFamily::Proportional, 3);
+    // CJK/Unicode fallback: the web browser resolves these automatically
+    // through the OS font stack; egui only uses the declared family list,
+    // so titles in Japanese/Chinese/Korean painted as tofu boxes without
+    // explicit fallback slots. Keep them behind the Latin/symbol faces.
+    add_font(&mut fonts, "CJKJP", &[
+        r"C:\Windows\Fonts\NotoSansJP-VariableFont_wght.ttf",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ], egui::FontFamily::Proportional, 4);
+    add_font(&mut fonts, "CJKKR", &[
+        r"C:\Windows\Fonts\NotoSansKR-VariableFont_wght.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ], egui::FontFamily::Proportional, 5);
+    add_font(&mut fonts, "CJKSC", &[
+        r"C:\Windows\Fonts\NotoSansSC-VariableFont_wght.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ], egui::FontFamily::Proportional, 6);
+    add_font(&mut fonts, "CJKTC", &[
+        r"C:\Windows\Fonts\NotoSansTC-VariableFont_wght.ttf",
+        r"C:\Windows\Fonts\msjh.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ], egui::FontFamily::Proportional, 7);
     // Bold text: a real bold face, falling back to the regular family.
     let bold_family = egui::FontFamily::Name("bold".into());
     add_font(&mut fonts, "SegoeUIBold", &[
@@ -8340,6 +8451,14 @@ fn ext_icon_name(ext: &Extension) -> String {
 /// .widget-btn: padding 8px, rgba(cyan,0.06) fill, 1px rgba(cyan,0.15)
 /// border, radius-sm 2px, cyan 11px mono uppercase letter-spacing 1px;
 /// hover fill 0.15, border cyan, glow shadow.
+/// Pending-state pulse: keeps the default icon/label in place and fades
+/// it softly instead of swapping the content for dots.
+fn busy_pulse(ui: &egui::Ui) -> f32 {
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+    let t = ui.input(|i| i.time) as f32;
+    0.58 + 0.42 * (0.5 + 0.5 * (t * 6.0).sin())
+}
+
 fn widget_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
                  id: &str) -> bool {
     widget_button_resp(ui, rect, label, id).clicked()
@@ -8369,6 +8488,185 @@ fn widget_button_resp(ui: &mut egui::Ui, rect: egui::Rect, label: &str,
     draw_spaced(&clip, egui::pos2(x, rect.center().y - 7.0),
                 &label, font, ACCENT_CYAN, 1.0);
     resp
+}
+
+/// One action button on a web-style extension card (settings / hidden).
+pub struct ExtCardAction {
+    pub label: String,
+    pub action: String,
+    pub danger: bool,
+    pub revoke: bool,
+}
+
+/// Data for one `.ext-card` in the shared card grid.
+pub struct ExtCardItem {
+    pub id: String,
+    pub name: String,
+    pub meta: String,
+    pub error: Option<String>,
+    pub disabled: bool,
+    pub icon: String,
+    pub image: Option<egui::TextureHandle>,
+    pub actions: Vec<ExtCardAction>,
+}
+
+fn ext_card_button(ui: &mut egui::Ui, p: &egui::Painter,
+                   rect: egui::Rect, label: &str, danger: bool,
+                   revoke: bool, id: &str, fade: f32) -> bool {
+    let resp = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let styled = danger || revoke;
+    let accent = if danger { ACCENT_RED }
+                 else if revoke { ACCENT_YELLOW }
+                 else { ACCENT_CYAN };
+    let color = if danger { ACCENT_RED }
+                else if revoke { ACCENT_YELLOW }
+                else if hovered { ACCENT_CYAN }
+                else { TEXT_SECONDARY };
+    let border = if styled || hovered { accent } else { BORDER_COLOR };
+    if hovered && styled {
+        p.rect_filled(rect, 4.0, alpha(accent, 26).gamma_multiply(fade));
+    }
+    p.rect_stroke(rect, 4.0,
+                  egui::Stroke::new(1.0_f32, border.gamma_multiply(fade)),
+                  egui::StrokeKind::Inside);
+    let font = mono(9.0);
+    p.text(rect.center(), egui::Align2::CENTER_CENTER,
+           fit_text(p, label, &font, (rect.width() - 12.0).max(1.0)),
+           font, color.gamma_multiply(fade));
+    resp.clicked()
+}
+
+/// Shared web `.ext-grid` / `.ext-card` grid (Settings > Extensions and
+/// Hidden Widgets). Returns the clicked (card id, action) pair.
+fn ext_card_grid(ui: &mut egui::Ui, list: egui::Rect,
+                 scroll: &mut f32, scroll_id: &str,
+                 items: &[ExtCardItem]) -> Option<(String, String)> {
+    let min_w = 150.0f32;
+    let gap = 10.0f32;
+    let card_h = 138.0f32;
+    let pad_y = 4.0f32;
+    let usable_w = (list.width() - 8.0).max(min_w);
+    let cols = (((usable_w + gap) / (min_w + gap)).floor() as usize).max(1);
+    let cw = (usable_w - cols.saturating_sub(1) as f32 * gap) / cols as f32;
+    let rows = items.len().div_ceil(cols);
+    let content_h = pad_y + rows as f32 * (card_h + gap) - gap;
+    let offset = toolmenu::scroll_offset(
+        ui, list, content_h, scroll, scroll_id);
+    let clip = ui.painter().with_clip_rect(list);
+    let name_font = mono(11.0);
+    let meta_font = mono(9.0);
+    let mut clicked: Option<(String, String)> = None;
+    for (i, item) in items.iter().enumerate() {
+        let top = list.min.y + pad_y
+            + (i / cols) as f32 * (card_h + gap) - offset;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(list.min.x + (i % cols) as f32 * (cw + gap), top),
+            egui::vec2(cw, card_h));
+        if rect.max.y < list.min.y || rect.min.y > list.max.y {
+            continue;
+        }
+        let hovered = ui.input(|i| i.pointer.hover_pos())
+            .map(|pos| list.contains(pos) && rect.contains(pos))
+            .unwrap_or(false);
+        let fade = if item.disabled { 0.45 } else { 1.0 };
+        let dim = |c: egui::Color32| c.gamma_multiply(fade);
+        if hovered {
+            for t in 1..=3u8 {
+                clip.rect_filled(rect.expand(t as f32 * 2.0),
+                                 4.0 + t as f32,
+                                 alpha(ACCENT_CYAN, 5));
+            }
+        }
+        clip.rect_filled(rect, 4.0, dim(BG_PRIMARY));
+        let border = if hovered { ACCENT_CYAN }
+                     else if item.error.is_some() { alpha(ACCENT_RED, 77) }
+                     else { BORDER_COLOR };
+        clip.rect_stroke(rect, 4.0,
+                         egui::Stroke::new(1.0_f32, dim(border)),
+                         egui::StrokeKind::Inside);
+        let icon_box = egui::Rect::from_min_size(
+            egui::pos2(rect.center().x - 20.0, rect.min.y + 14.0),
+            egui::vec2(40.0, 40.0));
+        let (icon_bg, icon_border, icon_color) = if item.error.is_some() {
+            (alpha(ACCENT_RED, 26), alpha(ACCENT_RED, 51), ACCENT_RED)
+        } else {
+            (alpha(ACCENT_CYAN, 20), alpha(ACCENT_CYAN, 38), ACCENT_CYAN)
+        };
+        clip.rect_filled(icon_box, 8.0, dim(icon_bg));
+        clip.rect_stroke(icon_box, 8.0,
+                         egui::Stroke::new(1.0_f32, dim(icon_border)),
+                         egui::StrokeKind::Inside);
+        if let Some(tex) = &item.image {
+            clip.image(tex.id(), icon_box,
+                       egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0)),
+                       dim(egui::Color32::WHITE));
+        } else {
+            feather::draw(&clip, &item.icon, icon_box.center(), 20.0,
+                          dim(icon_color));
+        }
+        let name = fit_text(&clip, &item.name, &name_font, (cw - 20.0).max(1.0));
+        let name_w = text_width(&clip, &name, name_font.clone(), 0.0);
+        let name_y = rect.min.y + 60.0;
+        clip.text(egui::pos2(rect.center().x, name_y),
+                  egui::Align2::CENTER_TOP, &name, name_font.clone(),
+                  dim(TEXT_PRIMARY));
+        if item.disabled {
+            let y = name_y + 7.0;
+            clip.line_segment(
+                [egui::pos2(rect.center().x - name_w / 2.0, y),
+                 egui::pos2(rect.center().x + name_w / 2.0, y)],
+                egui::Stroke::new(1.0_f32, dim(TEXT_PRIMARY)));
+        }
+        let meta_y = rect.min.y + 80.0;
+        if let Some(err) = &item.error {
+            for (j, line) in wrap_text_px(&clip, err, &meta_font,
+                                          (cw - 20.0).max(1.0), 2)
+                .iter().enumerate() {
+                clip.text(egui::pos2(rect.center().x,
+                                     meta_y + j as f32 * 12.0),
+                          egui::Align2::CENTER_TOP, line,
+                          meta_font.clone(), dim(ACCENT_RED));
+            }
+        } else if !item.meta.is_empty() {
+            let meta = fit_text(&clip, &item.meta, &meta_font,
+                                (cw - 20.0).max(1.0));
+            clip.text(egui::pos2(rect.center().x, meta_y),
+                      egui::Align2::CENTER_TOP, meta,
+                      meta_font.clone(), dim(TEXT_MUTED));
+        }
+        if !item.actions.is_empty() {
+            let btn_h = 22.0f32;
+            let btn_gap = 4.0f32;
+            let widths: Vec<f32> = item.actions.iter()
+                .map(|a| text_width(&clip, &a.label, meta_font.clone(), 0.0)
+                         + 22.0)
+                .collect();
+            let total = widths.iter().sum::<f32>()
+                + btn_gap * item.actions.len().saturating_sub(1) as f32;
+            let mut bx = rect.center().x - total / 2.0;
+            let by = rect.min.y + 107.0;
+            for (a, w) in item.actions.iter().zip(widths.iter()) {
+                let btn = egui::Rect::from_min_size(
+                    egui::pos2(bx, by), egui::vec2(*w, btn_h));
+                bx += *w + btn_gap;
+                if !list.contains(btn.min) || !list.contains(btn.max) {
+                    continue;
+                }
+                if clicked.is_none() && ext_card_button(
+                    ui, &clip, btn, &a.label, a.danger, a.revoke,
+                    &format!("extcard-{scroll_id}-{}-{}", item.id, a.action),
+                    fade) {
+                    clicked = Some((item.id.clone(), a.action.clone()));
+                }
+            }
+        }
+    }
+    clicked
 }
 
 /// .topbar-reload / .scene-btn: 28-32px square, border, radius 4/2px.
@@ -8481,6 +8779,14 @@ fn icon_button_name(ui: &mut egui::Ui, rect: egui::Rect, icon_name: &str,
                 egui::Rect::from_min_max(egui::pos2(u0, v0),
                                          egui::pos2(u1, v1)),
                 egui::Color32::WHITE);
+    } else if active && icon_name == "refresh-cw" {
+        // Web parity (core.js btn-reload): the glyph spins at 0.6 s/turn
+        // while the host restart runs; repaint fast so it reads smooth.
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let t = ui.input(|i| i.time) as f32;
+        let angle = (t / 0.6 * std::f32::consts::TAU) % std::f32::consts::TAU;
+        feather::draw_rotated(p, icon_name, rect.center(), icon_size,
+                              color, angle);
     } else {
         feather::draw(p, icon_name, rect.center(), icon_size, color);
     }
@@ -8755,9 +9061,11 @@ impl eframe::App for App {
         let audio_status = self.audio.state().status;
         let fast_repaint = matches!(audio_status.as_str(), "playing" | "loading")
             || self.simulate_drag.is_some() || self.screenshot_path.is_some()
+            || self.restarting
             || self.sim_i < self.sim_steps.len();
         ctx.request_repaint_after(if fast_repaint {
-            Duration::from_millis(if self.screenshot_path.is_some() { 16 } else { 120 })
+            Duration::from_millis(
+                if self.screenshot_path.is_some() || self.restarting { 16 } else { 120 })
         } else {
             Duration::from_millis(1000)
         });
@@ -8880,7 +9188,6 @@ impl eframe::App for App {
         if self.edit_mode { self.edit_mode_bar(ctx); }
         if self.palette { self.palette_window(ctx); }
         self.toolmenu_window(ctx);
-        self.status_pill(ctx);
         self.confirm_install_window(ctx);
         self.context_menu(ctx);
         self.select_popup_window(ctx);
@@ -9482,41 +9789,73 @@ impl App {
         };
         let clip = p.with_clip_rect(inner);
 
-        // States with nothing to fetch: say so plainly, with the
-        // description and whatever actions still make sense.
-        let blocked: Option<(String, egui::Color32)> = match &ext {
-            None => Some((
-                if self.connected {
-                    "not installed".to_string()
-                } else {
-                    "offline: start the CoreFrame host".to_string()
-                },
-                TEXT_SECONDARY)),
-            Some(e) if e.load_error.is_some() => Some((
-                format!("load error: {}", e.load_error.clone().unwrap()),
-                ACCENT_RED)),
-            Some(e) if e.disabled => Some(("disabled".into(), TEXT_SECONDARY)),
-            Some(e) if e.pending => Some(("loading\u{2026}".into(), ACCENT_YELLOW)),
+        // Pending extensions hold their slot with the web shimmer skeleton,
+        // never a status line plus a wall of description.
+        if matches!(&ext, Some(e) if e.pending) {
+            let count = match ext.as_ref().map(|e| e.widgets.len()).unwrap_or(0) {
+                0 | 1 => 4,
+                n => n.clamp(2, 6),
+            };
+            let t = ui.input(|i| i.time) as f32;
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            p.rect_stroke(rect, 4.0,
+                          egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 36)),
+                          egui::StrokeKind::Inside);
+            paint_loading_skeleton(&clip, inner, count, t);
+            return;
+        }
+        if let Some(e) = &ext {
+            if let Some(err) = &e.load_error {
+                let icon_sz = if inner.height() >= 90.0 { 22.0 } else { 15.0 };
+                let icon_cy = (inner.min.y + inner.height() * 0.28)
+                    .clamp(inner.min.y + 10.0, (inner.max.y - 10.0).max(inner.min.y + 10.0));
+                feather::draw(&clip, "alert-triangle",
+                              egui::pos2(inner.center().x, icon_cy),
+                              icon_sz, ACCENT_RED);
+                let mut y = icon_cy + icon_sz * 0.5 + 7.0;
+                if hide_header {
+                    let name_fit = fit_text(&clip, &name, &sans(12.0),
+                                            inner.width());
+                    clip.text(egui::pos2(inner.center().x, y),
+                              egui::Align2::CENTER_TOP, name_fit,
+                              sans(12.0), TEXT_PRIMARY);
+                    y += 16.0;
+                }
+                clip.text(egui::pos2(inner.center().x, y),
+                          egui::Align2::CENTER_TOP, "Load failed",
+                          mono(10.0), ACCENT_RED);
+                y += 15.0;
+                let font = sans(10.5);
+                let max_lines = (((inner.max.y - y) / 14.0).floor() as usize)
+                    .clamp(1, 5);
+                for line in wrap_text_px(&clip, err, &font,
+                                         (inner.width() - 8.0).max(20.0),
+                                         max_lines) {
+                    clip.text(egui::pos2(inner.center().x, y),
+                              egui::Align2::CENTER_TOP, &line,
+                              font.clone(), TEXT_SECONDARY);
+                    y += 14.0;
+                }
+                return;
+            }
+        }
+        let blocked: Option<(&str, &str)> = match &ext {
+            None => Some((if self.connected {
+                "Not installed"
+            } else {
+                "Host offline"
+            }, if self.connected { "box" } else { "wifi-off" })),
+            Some(e) if e.disabled => Some(("Disabled", "slash")),
             _ => None,
         };
-        if let Some((status, color)) = blocked {
-            let mut y = inner.min.y;
-            clip.circle_filled(egui::pos2(inner.min.x + 4.0, y + 6.0),
-                               4.0, color);
-            let status_font = sans(11.0);
-            let max_lines = (((inner.max.y - y) / 15.0).floor() as usize)
-                .clamp(1, 4);
-            for line in wrap_text_px(&clip, &status, &status_font,
-                                     (inner.width() - 14.0).max(20.0),
-                                     max_lines) {
-                clip.text(egui::pos2(inner.min.x + 14.0, y),
-                          egui::Align2::LEFT_TOP, &line,
-                          status_font.clone(), TEXT_SECONDARY);
-                y += 15.0;
-            }
-            if let Some(e) = &ext {
-                self.paint_description(&clip, inner, y + 4.0, e);
-            }
+        if let Some((status, icon)) = blocked {
+            let cy = inner.center().y;
+            feather::draw(&clip, icon, egui::pos2(inner.center().x, cy - 11.0),
+                          20.0, TEXT_SECONDARY);
+            let txt = fit_text(&clip, status, &mono(10.0), inner.width());
+            clip.text(egui::pos2(inner.center().x, cy + 5.0),
+                      egui::Align2::CENTER_TOP, txt, mono(10.0),
+                      TEXT_SECONDARY);
             return;
         }
         let ext = ext.unwrap();
@@ -9674,6 +10013,7 @@ impl App {
 
     fn paint_description(&self, p: &egui::Painter, inner: egui::Rect,
                          mut y: f32, ext: &Extension) -> f32 {
+        // Kept for the custom-JS metadata fallback (description + meta).
         if ext.description.is_empty() {
             return y;
         }
@@ -9708,7 +10048,7 @@ impl App {
             return;
         }
         if widgets.len() == 1 && is_layout_widget(&widgets[0]) {
-            self.paint_layout_node(ui, p, inner, ext, &widgets[0]);
+            self.paint_layout_node(ui, p, inner, ext, &widgets[0], p.clip_rect());
             return;
         }
         let root = WidgetDef {
@@ -9717,11 +10057,60 @@ impl App {
             style: serde_json::json!({ "gap": 8.0 }),
             ..Default::default()
         };
-        self.paint_layout_node(ui, p, inner, ext, &root);
+        self.paint_layout_node(ui, p, inner, ext, &root, p.clip_rect());
+    }
+
+    /// Resolve a container background image source: a static style URL
+    /// (`bg_image`) or a data-bound action value (`bg_from_action`,
+    /// `bg_image_action` + `bg_image_path`, falling back to `action` +
+    /// `value_path`). Mirrors the data-bound `image` leaf semantics.
+    fn resolve_bg_src(&mut self, ext: &Extension, w: &WidgetDef,
+                      effective: &serde_json::Value) -> String {
+        let mut src = sty_val(effective,
+                &["bg_image", "bgImage", "background_image", "backgroundImage"])
+            .and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let from_action = sty_val(effective, &["bg_from_action", "bgFromAction"])
+            .and_then(|x| x.as_bool()).unwrap_or(false);
+        let act_override = sty_val(effective, &["bg_image_action", "bgImageAction"])
+            .and_then(|x| x.as_str()).unwrap_or("");
+        let path_override = sty_val(effective,
+                &["bg_image_path", "bgImagePath", "bg_value_path", "bgValuePath"])
+            .and_then(|x| x.as_str()).unwrap_or("");
+        if src.is_empty() && (from_action || !act_override.is_empty()) {
+            let action = if !act_override.is_empty() { act_override }
+                         else { w.action.as_str() };
+            let path = if !path_override.is_empty() { path_override }
+                       else { w.value_path.as_str() };
+            if !action.is_empty() {
+                let poll = w.poll_interval_ms.or(Some(1000));
+                self.ensure_value(ext, action, poll);
+                if let Some(sv) = self.value_of(&ext.id, action) {
+                    if let Some(v) = &sv.value {
+                        let target = if path.is_empty() { v.clone() }
+                            else {
+                                resolve_path(v, path).cloned()
+                                    .unwrap_or(serde_json::Value::Null)
+                            };
+                        let s = target.as_str().map(|x| x.to_string())
+                            .unwrap_or_else(|| scalar_text(&target));
+                        if !s.is_empty() && s != "null" { src = s; }
+                    }
+                }
+            }
+        }
+        if !src.is_empty() && !src.starts_with('/') && !src.starts_with("data:")
+                && !src.starts_with("http") {
+            let pref = sty_val(effective,
+                    &["bg_image_prefix", "bgImagePrefix", "image_prefix", "imagePrefix"])
+                .and_then(|x| x.as_str()).unwrap_or("");
+            if !pref.is_empty() { src = format!("{pref}{src}"); }
+        }
+        src
     }
 
     fn paint_layout_node(&mut self, ui: &mut egui::Ui, p: &egui::Painter,
-                         rect: egui::Rect, ext: &Extension, w: &WidgetDef) {
+                         rect: egui::Rect, ext: &Extension, w: &WidgetDef,
+                         outer: egui::Rect) {
         if rect.width() <= 0.5 || rect.height() <= 0.5 {
             return;
         }
@@ -9760,6 +10149,36 @@ impl App {
             "range" | "checkbox" | "toggle" | "switch" | "textarea" | "dot");
         if !self_boxed {
             st.paint_box(p, rect, &w.kind);
+            let bg_src = self.resolve_bg_src(ext, w, &effective);
+            if !bg_src.is_empty() {
+                let opacity = sty_val(&effective,
+                        &["bg_image_opacity", "bgImageOpacity"])
+                    .and_then(parse_f32_value).unwrap_or(1.0).clamp(0.0, 1.0);
+                let tex = if bg_src.starts_with("data:") {
+                    self.data_image(&bg_src, ui.ctx())
+                } else if bg_src.starts_with('/') {
+                    self.host_image(&bg_src)
+                } else { None };
+                if let Some(tex) = tex {
+                    let ts = tex.size_vec2();
+                    let radius = st.radius.unwrap_or(0.0);
+                    let clip_bg = p.with_clip_rect(rect);
+                    let tint = egui::Color32::from_white_alpha(
+                        (opacity * 255.0).round().clamp(0.0, 255.0) as u8);
+                    clip_bg.image(tex.id(), rect, cover_uv(ts, rect.size()), tint);
+                    for key in ["bg_overlay", "bgOverlay", "bg_overlay2", "bgOverlay2"] {
+                        if let Some(ov) = sty_val(&effective, &[key])
+                                .and_then(|x| x.as_str()) {
+                            if let Some(g) = parse_gradient(ov) {
+                                paint_gradient(p, rect, radius, &g);
+                            } else if let Some(c) = parse_css_color_loose(ov) {
+                                p.rect_filled(rect, radius, c);
+                            }
+                        }
+                    }
+                    st.paint_border_only(p, rect, &w.kind);
+                }
+            }
         }
         let content = if self_boxed { rect } else {
             egui::Rect::from_min_max(
@@ -9837,7 +10256,10 @@ impl App {
         }
         if matches!(kind, "row" | "column" | "center" | "grid" |
                           "section" | "card" | "tabs" | "details") {
-            self.paint_absolute_children(ui, &clip, content, ext, w);
+            // Popups positioned outside the container (top/bottom: 100%)
+            // keep the parent's clip, not the container's own content.
+            let outer_p = ui.painter().with_clip_rect(outer);
+            self.paint_absolute_children(ui, &outer_p, content, ext, w);
         }
         if std::env::var("CF_DEBUG_RECTS").is_ok() {
             self.path_stack.pop();
@@ -10088,6 +10510,13 @@ impl App {
             y += margin_px[i].0 + auto_extra[2 * i];
             if y > rect.max.y { break; }
             let draw_h = h.min((rect.max.y - y).max(0.0));
+            // A scrollable column must hand the child its full natural
+            // height (the painter clip shows the visible slice): clipped
+            // to the viewport remainder, a tall child such as a tiles
+            // grid re-derives its visible rows from the clipped rect
+            // every frame and the content compresses/vanishes as the
+            // offset grows.
+            let child_h = if scrollable { h } else { draw_h };
             if draw_h > 0.5 && cw > 0.5 {
                 // Horizontal px margins inset a stretched child.
                 let (mx, mw) = if align == Align::Stretch {
@@ -10095,9 +10524,9 @@ impl App {
                      (cw - cst.margin_l.px() - cst.margin_r.px()).max(0.0))
                 } else { (cx, cw) };
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(mx, y), egui::vec2(mw, draw_h));
+                    egui::pos2(mx, y), egui::vec2(mw, child_h));
                 let cr = p.with_clip_rect(r.intersect(rect));
-                self.paint_layout_node(ui, &cr, r, ext, ch);
+                self.paint_layout_node(ui, &cr, r, ext, ch, p.clip_rect());
             }
             y += h + margin_px[i].1 + auto_extra[2 * i + 1]
                 + gap + add_gap;
@@ -10133,7 +10562,7 @@ impl App {
                 egui::pos2(cx, y), egui::vec2(cw, heights[i]));
             if r.width() > 0.5 && r.height() > 0.5 {
                 let cr = p.with_clip_rect(r.intersect(rect));
-                self.paint_layout_node(ui, &cr, r, ext, ch);
+                self.paint_layout_node(ui, &cr, r, ext, ch, p.clip_rect());
             }
             y += heights[i] + gap;
         }
@@ -10174,27 +10603,41 @@ impl App {
             let (dx, dy) = absolute_static_offset(
                 &w.kind, pst.align, pst.justify,
                 base.width(), base.height(), cw, chh);
-            let x = if let Some(l) = cst.left {
+            let mut x = if let Some(l) = cst.left {
                 base.min.x + l.resolve(base.width())
             } else if let Some(r) = cst.right {
                 base.max.x - r.resolve(base.width()) - cw
             } else {
                 base.min.x + dx
             };
-            let y = if let Some(t) = cst.top {
+            let mut y = if let Some(t) = cst.top {
                 base.min.y + t.resolve(base.height())
             } else if let Some(b) = cst.bottom {
                 base.max.y - b.resolve(base.height()) - chh
             } else {
                 base.min.y + dy
             };
+            // CSS margins still offset an absolutely positioned box:
+            // `bottom:100%; margin-bottom:4px` leaves a 4px gap above
+            // its anchor. Right/bottom anchors subtract their margins.
+            if cst.right.is_some() { x -= cst.margin_r.px(); }
+            else { x += cst.margin_l.px(); }
+            if cst.bottom.is_some() { y -= cst.margin_b.px(); }
+            else { y += cst.margin_t.px(); }
             cw = cw.clamp(0.0, base.width());
             chh = chh.max(0.0);
-            let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, chh))
-                .intersect(base);
-            if r.width() > 0.5 && r.height() > 0.5 {
-                let cr = p.with_clip_rect(r);
-                self.paint_layout_node(ui, &cr, r, ext, ch);
+            // CSS transform: translate — percentages are the element's
+            // own box, so translateX(-50%) centres a popup on its anchor.
+            let x = x + cst.translate_x.map(|t| t.resolve(cw)).unwrap_or(0.0);
+            let y = y + cst.translate_y.map(|t| t.resolve(chh)).unwrap_or(0.0);
+            // overflow: visible — an absolutely positioned popup may sit
+            // above/below its anchor (bottom: 100%). Clip it only to the
+            // ancestor clip painter, never to the anchor's own rect, or
+            // the language menu painted outside the row and vanished.
+            let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, chh));
+            let visible = r.intersect(p.clip_rect());
+            if visible.width() > 0.5 && visible.height() > 0.5 {
+                self.paint_layout_node(ui, p, r, ext, ch, p.clip_rect());
             }
         }
     }
@@ -10344,11 +10787,26 @@ impl App {
             let ch_h = match align {
                 Align::Stretch if cst.height.is_none() => rect.height(),
                 _ => {
-                    let natural = if let Some(h) = cst.height {
+                    let mut natural = if let Some(h) = cst.height {
                         h.resolve(rect.height())
                     } else {
                         estimate_node_height(ch, rect.height())
                     };
+                    // Row children (two-column provider layout, cards
+                    // with a list column) size to their real content:
+                    // nested tiles/repeats count every row, not one.
+                    if cst.height.is_none() {
+                        if let Some(mh) = self.measured_container_height(
+                                p, ext, ch, cw, 0) {
+                            natural = natural.max(mh);
+                        }
+                        if let Some(mh) = self.tiles_measured_height(ext, ch, cw) {
+                            natural = natural.max(mh);
+                        }
+                        if let Some(mh) = self.repeat_measured_height(p, ext, ch, cw) {
+                            natural = natural.max(mh);
+                        }
+                    }
                     natural.clamp(0.0, rect.height())
                 }
             };
@@ -10361,7 +10819,7 @@ impl App {
                 egui::pos2(x, cy), egui::vec2(cw, ch_h));
             if r.width() > 0.5 && r.height() > 0.5 {
                 let cr = p.with_clip_rect(r.intersect(rect));
-                self.paint_layout_node(ui, &cr, r, ext, ch);
+                self.paint_layout_node(ui, &cr, r, ext, ch, p.clip_rect());
             }
             x += cw + cst.margin_r.px() + auto_extra_w[2 * i + 1]
                 + between;
@@ -10404,7 +10862,7 @@ impl App {
                 egui::vec2(cw, row_heights[row]));
             if r.width() > 0.5 && r.height() > 0.5 {
                 let cr = p.with_clip_rect(r.intersect(rect));
-                self.paint_layout_node(ui, &cr, r, ext, child);
+                self.paint_layout_node(ui, &cr, r, ext, child, p.clip_rect());
             }
         }
     }
@@ -10476,7 +10934,7 @@ impl App {
         if body.height() > 1.0 {
             if let Some(child) = children.get(active) {
                 let cr = p.with_clip_rect(body);
-                self.paint_layout_node(ui, &cr, body, ext, child);
+                self.paint_layout_node(ui, &cr, body, ext, child, p.clip_rect());
             }
         }
         let _ = st;
@@ -10542,7 +11000,7 @@ impl App {
                                               egui::vec2(body.width(), h.min(body.max.y-y)));
             if r.height() > 0.5 {
                 let cr = p.with_clip_rect(r);
-                self.paint_layout_node(ui, &cr, r, ext, ch);
+                self.paint_layout_node(ui, &cr, r, ext, ch, p.clip_rect());
             }
             y += h + gap;
             if y >= body.max.y { break; }
@@ -10732,6 +11190,13 @@ impl App {
             let h = height.max(24.0);
             let item_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x, y), egui::vec2(rect.width(), h));
+            // Same scroll contract as tiles: keep laying out below the
+            // visible slice, but do not paint or register clicks for
+            // items the clip has scrolled away.
+            if !item_rect.intersects(p.clip_rect()) {
+                y += h + gap;
+                continue;
+            }
             // Row click stores the item in a slot (history row loads
             // the capture into the editor). Registered before the
             // children so a delete button inside wins its own rect.
@@ -10872,8 +11337,7 @@ impl App {
                         format!("{base} \u{25be}")
                     } else { base }
                 };
-                let label = if busy { "…".to_string() }
-                    else if !watch_label.is_empty() {
+                let label = if !watch_label.is_empty() {
                         sort_arrow_label(watch_label)
                     }
                     else if !slot_label.is_empty() {
@@ -10910,11 +11374,14 @@ impl App {
                               resp.is_pointer_button_down_on());
                 }
                 let held = self.hold_button(&ext.id, w, &resp, &label);
-                let fg = dim(st.color.unwrap_or(ACCENT_CYAN), opacity);
+                let pulse = if busy { busy_pulse(ui) } else { 1.0 };
+                let fg = dim(st.color.unwrap_or(ACCENT_CYAN),
+                             opacity * pulse);
                 let bg = dim(st.bg.unwrap_or_else(|| alpha(ACCENT_CYAN, 15)),
                              opacity);
                 let border = dim(st.border
-                    .unwrap_or_else(|| alpha(ACCENT_CYAN, 38)), opacity);
+                    .unwrap_or_else(|| alpha(ACCENT_CYAN, 38)),
+                    opacity * pulse);
                 let radius = st.radius.unwrap_or(2.0);
                 let no_box = st.border_w == Some(0.0) && bg.a() == 0;
                 if !no_box {
@@ -11029,15 +11496,17 @@ impl App {
                 // Live disabled (slot/data gate) dims only by the
                 // declared :disabled opacity; enabled paints base.
                 let opacity = button_opacity(&st, disabled);
+                let busy = self.is_pending(&ext.id, &w.action);
+                let pulse = if busy { busy_pulse(ui) } else { 1.0 };
                 let fg = dim(st.color.unwrap_or(
                     if hovered { ACCENT_CYAN } else { TEXT_SECONDARY }),
-                    opacity);
+                    opacity * pulse);
                 let bg = dim(st.bg.unwrap_or(if hovered {
                     alpha(ACCENT_CYAN, 30)
                 } else { egui::Color32::TRANSPARENT }), opacity);
                 let border = dim(st.border.unwrap_or(if hovered {
                     ACCENT_CYAN
-                } else { alpha(ACCENT_CYAN, 38) }), opacity);
+                } else { alpha(ACCENT_CYAN, 38) }), opacity * pulse);
                 let radius = st.radius.unwrap_or(4.0);
                 if bg.a() > 0 || hovered {
                     p.rect_filled(body, radius, bg);
@@ -11070,13 +11539,9 @@ impl App {
                 // font-size when the manifest declares neither.
                 let sz = st.icon_size.unwrap_or_else(||
                         st.font_size.unwrap_or(15.0) * 0.85);
-                if self.is_pending(&ext.id, &w.action) {
-                    p.text(body.center(), egui::Align2::CENTER_CENTER, "…",
-                           sans(sz.max(11.0)), fg);
-                } else {
-                    let g = icon_glyph_fit(body, &st, sz);
-                    feather::draw_wh(p, &icon, body.center(), g, g, fg);
-                }
+                let g = icon_glyph_fit(body, &st, sz);
+                let g = if busy { g * (0.88 + 0.12 * pulse) } else { g };
+                feather::draw_wh(p, &icon, body.center(), g, g, fg);
                 let label = if w.label.is_empty() { w.action.clone() } else { w.label.clone() };
                 self.hold_button(&ext.id, w, &resp, &label);
                 if resp.clicked() && !disabled
@@ -14312,8 +14777,23 @@ impl App {
                     self.ensure_value(ext, &w.action, w.poll_interval_ms);
                     if let Some(sv) = self.value_of(&ext.id, &w.action) {
                         if let Some(v) = &sv.value {
-                            if let Some(s) = v.as_str() {
-                                if !s.is_empty() { src = s.to_string(); }
+                            let target = if w.value_path.is_empty() {
+                                v.clone()
+                            } else {
+                                resolve_path(v, &w.value_path).cloned()
+                                    .unwrap_or(serde_json::Value::Null)
+                            };
+                            let s = target.as_str().map(|x| x.to_string())
+                                .unwrap_or_else(|| scalar_text(&target));
+                            if !s.is_empty() {
+                                src = if s.starts_with('/') || s.starts_with("data:") {
+                                    s
+                                } else {
+                                    let pref = sty_val(&w.style,
+                                        &["image_prefix", "imagePrefix"])
+                                        .and_then(|x| x.as_str()).unwrap_or("");
+                                    format!("{pref}{s}")
+                                };
                             }
                         }
                     }
@@ -15492,10 +15972,22 @@ impl App {
             .unwrap_or(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10));
         let cover_radius = sty_val(&widget.style, &["cover_radius", "coverRadius"])
             .and_then(parse_f32_value).unwrap_or(6.0);
-        let cw = ((inner.width() - gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
+        let horizontal = sty_val(&widget.style,
+                &["horizontal", "scroll_x", "scrollX", "carousel"])
+            .and_then(|x| x.as_bool()).unwrap_or(false);
+        let tile_w_cfg = sty_val(&widget.style,
+                &["tile_width", "tileWidth", "card_width", "cardWidth"])
+            .and_then(parse_f32_value);
+        let cw = if horizontal {
+            tile_w_cfg.unwrap_or(138.0).clamp(40.0, 600.0)
+        } else {
+            ((inner.width() - gap * (cols as f32 - 1.0)) / cols as f32).max(0.0)
+        };
         let max_rows = (((inner.max.y - y + gap) / (tile_h + tile_gap)).floor() as usize).max(1);
-        let rows = st.rows.unwrap_or_else(|| (arr.len() + cols - 1) / cols).max(1);
-        let rows_show = rows.min(max_rows);
+        let rows = if horizontal { 1 } else {
+            st.rows.unwrap_or_else(|| (arr.len() + cols - 1) / cols).max(1)
+        };
+        let rows_show = if horizontal { 1 } else { rows.min(max_rows) };
         let clip = p.with_clip_rect(inner);
         let title_field = sty_val(&widget.style, &["title_field", "titleField"])
             .and_then(|x| x.as_str()).unwrap_or("");
@@ -15507,6 +15999,15 @@ impl App {
             .and_then(|x| x.as_str());
         let image_field = sty_val(&widget.style, &["image_field", "imageField"])
             .and_then(|x| x.as_str()).unwrap_or("");
+        let badge_left_field = sty_val(&widget.style,
+                &["badge_left_field", "badgeLeftField", "badge_field", "badgeField"])
+            .and_then(|x| x.as_str()).unwrap_or("");
+        let badge_right_field = sty_val(&widget.style,
+                &["badge_right_field", "badgeRightField", "corner_badge_field"])
+            .and_then(|x| x.as_str()).unwrap_or("");
+        let title_lines = sty_val(&widget.style,
+                &["tile_title_lines", "tileTitleLines", "title_lines"])
+            .and_then(|x| x.as_u64()).unwrap_or(1).clamp(1, 3) as usize;
         if std::env::var("CF_DEBUG_RECTS").is_ok() {
             let first = arr.first().map(|it| {
                 if !title_field.is_empty() {
@@ -15596,14 +16097,40 @@ impl App {
             }
             None => arr.iter().cloned().collect(),
         };
-        for (i, it) in display.iter().enumerate().take(cols * rows_show) {
-            let col = i % cols;
-            let row = i / cols;
+        let mut hscroll_max = 0.0f32;
+        let mut hscroll_off = 0.0f32;
+        let item_limit = if horizontal {
+            let n_vis = display.len();
+            let total_w = n_vis as f32 * cw
+                + n_vis.saturating_sub(1) as f32 * tile_gap;
+            hscroll_max = (total_w - inner.width()).max(0.0);
+            if hscroll_max > 0.0 {
+                let skey = format!("{}/hscroll/{}", ext_id, widget.id);
+                let mut off = self.scroll_off.get(&skey).copied().unwrap_or(0.0);
+                if ui.rect_contains_pointer(inner) {
+                    let dx = ui.input(|i| i.smooth_scroll_delta.x);
+                    if dx != 0.0 { off -= dx; }
+                }
+                off = off.clamp(0.0, hscroll_max);
+                self.scroll_off.insert(skey, off);
+                hscroll_off = off;
+            }
+            n_vis
+        } else { cols * rows_show };
+        for (i, it) in display.iter().enumerate().take(item_limit) {
+            let col = if horizontal { i } else { i % cols };
+            let row = if horizontal { 0 } else { i / cols };
             let r = egui::Rect::from_min_size(
-                egui::pos2(inner.min.x + col as f32 * (cw + gap),
+                egui::pos2(inner.min.x + col as f32 * (cw + gap) - hscroll_off,
                            y + row as f32 * (tile_h + tile_gap)),
                 egui::vec2(cw, tile_h));
             if r.width() <= 2.0 || r.max.y > inner.max.y + 1.0 { continue; }
+            if horizontal && (r.max.x < inner.min.x - 1.0
+                              || r.min.x > inner.max.x + 1.0) { continue; }
+            // Inside a scrollable column the grid keeps its full height
+            // and the painter clip shows a slice: tiles outside that
+            // slice are neither painted nor clickable.
+            if !r.intersects(p.clip_rect()) { continue; }
             if std::env::var("CF_DEBUG_RECTS").is_ok() {
                 eprintln!("tile {ext_id} {} {i} {} {} {} {}", widget.id,
                           r.min.x, r.min.y, r.max.x, r.max.y);
@@ -15787,6 +16314,12 @@ impl App {
                     egui::FontFamily::Name("medium".into()))
             } else { sans(title_size) };
             let sfont = sans(sub_size);
+            let badge_left = if !badge_left_field.is_empty() {
+                resolve_path(it, badge_left_field).map(scalar_text).unwrap_or_default()
+            } else { String::new() };
+            let badge_right = if !badge_right_field.is_empty() {
+                resolve_path(it, badge_right_field).map(scalar_text).unwrap_or_default()
+            } else { String::new() };
             if row_mode {
                 // Row layout: small icon left, title + subtitle stacked.
                 let mut tx = content.min.x;
@@ -15857,6 +16390,52 @@ impl App {
                     } else if let Some(ic) = feather::normalize(icon_name) {
                         feather::draw(&clip, &ic, cr.center(), icon_size, icon_color);
                     }
+                    if !badge_left.is_empty() || !badge_right.is_empty() {
+                        let bfont = egui::FontId::new(9.0,
+                            egui::FontFamily::Name("bold".into()));
+                        let bdef_bg = egui::Color32::from_rgba_unmultiplied(8, 8, 15, 215);
+                        let bdef_type = egui::Color32::from_rgb(0xbf, 0xea, 0xff);
+                        let bdef_gold = egui::Color32::from_rgb(0xff, 0xd1, 0x66);
+                        let bdef_dark = egui::Color32::from_rgb(0x07, 0x10, 0x19);
+                        if !badge_left.is_empty() {
+                            let twb = text_width(&clip, &badge_left, bfont.clone(), 0.0);
+                            let brect = egui::Rect::from_min_size(
+                                egui::pos2(cr.min.x + 6.0, cr.min.y + 6.0),
+                                egui::vec2(twb + 10.0, 16.0));
+                            let bbg = sty_val(&widget.style,
+                                    &["badge_left_bg", "badgeLeftBg"])
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color_loose).unwrap_or(bdef_bg);
+                            let bfg = sty_val(&widget.style,
+                                    &["badge_left_color", "badgeLeftColor"])
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color).unwrap_or(bdef_type);
+                            clip.rect_filled(brect, 4.0, bbg);
+                            clip.rect_stroke(brect, 4.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                                egui::StrokeKind::Inside);
+                            clip.text(brect.center(), egui::Align2::CENTER_CENTER,
+                                      &badge_left, bfont.clone(), bfg);
+                        }
+                        if !badge_right.is_empty() {
+                            let twb = text_width(&clip, &badge_right, bfont.clone(), 0.0);
+                            let bw = twb + 10.0;
+                            let brect = egui::Rect::from_min_size(
+                                egui::pos2(cr.max.x - 6.0 - bw, cr.min.y + 6.0),
+                                egui::vec2(bw, 16.0));
+                            let bbg = sty_val(&widget.style,
+                                    &["badge_right_bg", "badgeRightBg"])
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color_loose).unwrap_or(bdef_gold);
+                            let bfg = sty_val(&widget.style,
+                                    &["badge_right_color", "badgeRightColor"])
+                                .and_then(|x| x.as_str())
+                                .and_then(parse_css_color).unwrap_or(bdef_dark);
+                            clip.rect_filled(brect, 4.0, bbg);
+                            clip.text(brect.center(), egui::Align2::CENTER_CENTER,
+                                      &badge_right, bfont.clone(), bfg);
+                        }
+                    }
                     ty = cr.max.y + 4.0;
                 } else if !icon_name.is_empty() {
                     if let Some(ic) = feather::normalize(icon_name) {
@@ -15869,19 +16448,29 @@ impl App {
                     ty += icon_size + 3.0;
                 }
                 if !title.is_empty() {
-                    let ttxt = fit_text(&clip, &title, &tfont, tw);
-                    match title_align.as_str() {
-                        "center" => { clip.text(
-                            egui::pos2(content.center().x, ty),
-                            egui::Align2::CENTER_TOP, ttxt, tfont.clone(), title_color); }
-                        "right" => { clip.text(
-                            egui::pos2(content.max.x, ty),
-                            egui::Align2::RIGHT_TOP, ttxt, tfont.clone(), title_color); }
-                        _ => { clip.text(
-                            egui::pos2(tx, ty),
-                            egui::Align2::LEFT_TOP, ttxt, tfont.clone(), title_color); }
+                    let line_h = title_size * 1.3;
+                    let lines = if title_lines > 1 {
+                        wrap_text_px(&clip, &title, &tfont, tw, title_lines)
+                    } else {
+                        vec![fit_text(&clip, &title, &tfont, tw)]
+                    };
+                    for (li, line) in lines.iter().enumerate() {
+                        let lyy = ty + li as f32 * line_h;
+                        match title_align.as_str() {
+                            "center" => { clip.text(
+                                egui::pos2(content.center().x, lyy),
+                                egui::Align2::CENTER_TOP, line, tfont.clone(), title_color); }
+                            "right" => { clip.text(
+                                egui::pos2(content.max.x, lyy),
+                                egui::Align2::RIGHT_TOP, line, tfont.clone(), title_color); }
+                            _ => { clip.text(
+                                egui::pos2(tx, lyy),
+                                egui::Align2::LEFT_TOP, line, tfont.clone(), title_color); }
+                        }
                     }
-                    ty += title_size * 1.35;
+                    ty += if title_lines > 1 {
+                        title_lines as f32 * line_h
+                    } else { title_size * 1.35 };
                 }
                 if !subtitle.is_empty() && ty + sub_size <= r.max.y + 1.0 {
                     let stxt = fit_text(&clip, &subtitle, &sfont, tw);
@@ -16112,6 +16701,28 @@ impl App {
                 }
             }
         }
+        if horizontal {
+            if hscroll_max > 0.0 {
+                let bar_y = y + tile_h + 3.0;
+                let bar_h = 4.0;
+                let track = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, bar_y),
+                    egui::vec2(inner.width(), bar_h));
+                clip.rect_filled(track, 2.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                let thumb_w = ((inner.width() * inner.width())
+                    / (inner.width() + hscroll_max)).max(28.0).min(inner.width());
+                let travel = (inner.width() - thumb_w).max(0.0);
+                let frac = if hscroll_max > 0.0 { hscroll_off / hscroll_max } else { 0.0 };
+                let thumb = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x + travel * frac, bar_y),
+                    egui::vec2(thumb_w, bar_h));
+                clip.rect_filled(thumb, 2.0,
+                    egui::Color32::from_rgba_unmultiplied(0x2a, 0x2a, 0x4d, 255));
+                return y + tile_h + 10.0;
+            }
+            return y + tile_h;
+        }
         y + rows_show as f32 * tile_h
             + tile_gap * rows_show.saturating_sub(1) as f32
     }
@@ -16209,10 +16820,7 @@ impl App {
 
         match widget.kind.as_str() {
             "button" => {
-                let busy = self.is_pending(ext_id, &widget.action);
-                let label = if busy {
-                    "…".to_string()
-                } else if widget.label.is_empty() {
+                let label = if widget.label.is_empty() {
                     widget.action.clone()
                 } else if let Some(ctx) = self.item_stack.last() {
                     apply_item_template(&widget.label, &ctx.value)
@@ -18005,42 +18613,34 @@ impl App {
         let active_id = self.active_scene.clone();
         let (gw, gh) = self.ext(ext_id)
             .map(|e| (e.grid_w.max(1), e.grid_h.max(1))).unwrap_or((2, 2));
-        let mut placed = false;
+        let overlayable: HashSet<String> = self.extensions.iter()
+            .filter(|e| e.overlayable).map(|e| e.id.clone()).collect();
+        let mut placed: Option<(usize, usize)> = None;
+        let mut message = String::new();
         if let Some(sc) = self.scenes.iter_mut().find(|s| s.id == active_id) {
-            if let Some(slot) = sc.widgets.iter_mut()
-                .find(|(id, _)| id == ext_id) {
-                slot.1.hidden = false;
-                placed = true;
-            } else {
-                // First free rectangle at the manifest grid size.
-                'outer: for row in 0..sc.rows {
-                    for col in 0..sc.cols {
-                        if col + gw > sc.cols || row + gh > sc.rows {
-                            continue;
-                        }
-                        let cand = WidgetPos {
-                            col, row, w: gw, h: gh, hidden: false };
-                        let blocked = sc.widgets.iter().any(|(_, p)| {
-                            !p.hidden
-                                && cand.col < p.col + p.w
-                                && p.col < cand.col + cand.w
-                                && cand.row < p.row + p.h
-                                && p.row < cand.row + cand.h
-                        });
-                        if !blocked {
-                            sc.widgets.push((ext_id.to_string(), cand));
-                            placed = true;
-                            break 'outer;
-                        }
-                    }
+            let (rw, rh) = sc.pos_of(ext_id)
+                .map(|p| (p.w.max(1), p.h.max(1))).unwrap_or((gw, gh));
+            if let Some(spot) = layout::find_free_spot(
+                sc, rw, rh, |id| overlayable.contains(id)) {
+                if let Some(slot) = sc.widgets.iter_mut()
+                    .find(|(id, _)| id == ext_id) {
+                    slot.1 = spot;
+                } else {
+                    sc.widgets.push((ext_id.to_string(), spot));
                 }
+                placed = Some((spot.w, spot.h));
+                message = if spot.w != rw || spot.h != rh {
+                    format!("Resized to fit: {}x{}", spot.w, spot.h)
+                } else {
+                    format!("{ext_id} shown")
+                };
             }
         }
-        if placed {
+        if placed.is_some() {
             self.persist_layout();
-            self.toast(format!("{ext_id} shown"));
+            self.toast(message);
         } else {
-            self.toast(format!("no free space for {ext_id} on this scene"));
+            self.toast("No space for this widget".into());
         }
     }
 
@@ -18618,6 +19218,7 @@ impl App {
                 self.resize_card(ext_id, false),
             (_, "show-hidden") => {
                 self.tool_scroll = 0.0;
+                self.tool_query.clear();
                 self.hidden_panel = true;
             }
             (_, "marketplace") => self.open_marketplace(),
@@ -18889,7 +19490,8 @@ impl App {
         }
     }
 
-    /// Hidden widgets panel (showHiddenPanel): Show unhides/places.
+    /// Hidden widgets panel (showHiddenPanel): web result-panel layout
+    /// with search and .ext-grid cards; Show places/resizes the widget.
     fn hidden_panel_window(&mut self, ctx: &egui::Context) {
         if !self.hidden_panel {
             return;
@@ -18897,72 +19499,115 @@ impl App {
         let hidden = self.hidden_cards();
         let mut close = false;
         let mut show: Option<String> = None;
-        egui::Window::new("hidden-panel").title_bar(false).resizable(false).order(egui::Order::Foreground)
+        let inner_w = 728.0f32;
+        let inner_h = 528.0f32;
+        egui::Window::new("hidden-panel").title_bar(false).resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(460.0, 420.0))
+            .fixed_size(egui::vec2(inner_w + 32.0, inner_h + 32.0))
             .frame(egui::Frame::new().fill(BG_SECONDARY)
                 .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
                 .corner_radius(4.0).inner_margin(16.0))
             .show(ctx, |ui| {
-                ui.allocate_exact_size(egui::vec2(428.0, 388.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(inner_w, inner_h),
+                                       egui::Sense::hover());
                 let origin = ui.min_rect().min;
                 let p = ui.painter().clone();
-                draw_spaced(&p, origin, "HIDDEN WIDGETS",
-                            mono(12.0), TEXT_PRIMARY, 1.5);
-                if hidden.is_empty() {
-                    p.text(origin + egui::vec2(0.0, 40.0),
-                           egui::Align2::LEFT_TOP, "No hidden widgets",
-                           mono(12.0), TEXT_SECONDARY);
-                }
-                let list = egui::Rect::from_min_max(
-                    origin + egui::vec2(0.0, 32.0),
-                    origin + egui::vec2(428.0, 374.0));
-                let offset = toolmenu::scroll_offset(
-                    ui, list, hidden.len() as f32 * 38.0,
-                    &mut self.tool_scroll, "hidden");
-                let clip = ui.painter().with_clip_rect(list);
-                for (i, ext_id) in hidden.iter().enumerate() {
-                    let y = origin.y + 36.0 + i as f32 * 38.0 - offset;
-                    if y + 34.0 < list.min.y || y > list.max.y {
-                        continue;
-                    }
-                    let (name, version, icon) = match self.ext(ext_id) {
-                        Some(e) => (e.name.clone(), e.version.clone(),
-                                    ext_icon_name(e)),
-                        None => (ext_id.clone(), String::new(),
-                                 "box".to_string()),
-                    };
-                    feather::draw(&clip, &icon,
-                                  egui::pos2(origin.x + 12.0, y + 12.0),
-                                  18.0, ACCENT_CYAN);
-                    clip.text(egui::pos2(origin.x + 32.0, y),
-                           egui::Align2::LEFT_TOP, &name,
-                           sans(12.5), TEXT_PRIMARY);
-                    if !version.is_empty() {
-                        clip.text(egui::pos2(origin.x + 32.0, y + 16.0),
-                               egui::Align2::LEFT_TOP,
-                               format!("v{version}"), mono(10.0),
-                               TEXT_SECONDARY);
-                    }
-                    let btn = egui::Rect::from_min_size(
-                        egui::pos2(origin.x + 428.0 - 84.0, y),
-                        egui::vec2(84.0, 26.0));
-                    if widget_button(ui, btn, "Show",
-                                     &format!("show-{ext_id}")) {
-                        show = Some(ext_id.clone());
-                    }
-                }
-                if hidden.len() > 9 {
-                    p.text(origin + egui::vec2(0.0, 382.0),
-                           egui::Align2::LEFT_TOP,
-                           format!("{} hidden \u{00b7} scroll", hidden.len()),
-                           mono(10.0), TEXT_SECONDARY);
-                }
+                draw_spaced(&p, origin + egui::vec2(0.0, 8.0),
+                            "HIDDEN WIDGETS", mono(12.0),
+                            TEXT_PRIMARY, 1.5);
                 let close_btn = egui::Rect::from_min_size(
-                    origin + egui::vec2(428.0 - 96.0, 382.0),
-                    egui::vec2(96.0, 28.0));
-                if widget_button(ui, close_btn, "Close", "hidden-close") {
+                    egui::pos2(origin.x + inner_w - 28.0, origin.y + 2.0),
+                    egui::vec2(28.0, 28.0));
+                if icon_button(ui, close_btn, Icon::X, "hidden-close",
+                               false, IconStyle::Card).clicked() {
                     close = true;
+                }
+                p.line_segment(
+                    [egui::pos2(origin.x, origin.y + 44.0),
+                     egui::pos2(origin.x + inner_w, origin.y + 44.0)],
+                    egui::Stroke::new(1.0_f32, BORDER_COLOR));
+                let search = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, origin.y + 54.0),
+                    egui::vec2(inner_w, 28.0));
+                let mut q = std::mem::take(&mut self.tool_query);
+                let before = q.clone();
+                text_input(ui, search, &mut q,
+                           "Search hidden widgets...", false,
+                           "hidden-search");
+                if q != before {
+                    self.tool_scroll = 0.0;
+                }
+                self.tool_query = q;
+                p.line_segment(
+                    [egui::pos2(origin.x, origin.y + 92.0),
+                     egui::pos2(origin.x + inner_w, origin.y + 92.0)],
+                    egui::Stroke::new(1.0_f32, BORDER_COLOR));
+                let list = egui::Rect::from_min_max(
+                    egui::pos2(origin.x, origin.y + 102.0),
+                    egui::pos2(origin.x + inner_w, origin.y + inner_h));
+                let query = self.tool_query.to_lowercase();
+                let filtered: Vec<String> = hidden.into_iter()
+                    .filter(|id| {
+                        if query.is_empty() { return true; }
+                        if id.to_lowercase().contains(&query) {
+                            return true;
+                        }
+                        self.ext(id).map(|e| {
+                            e.name.to_lowercase().contains(&query)
+                        }).unwrap_or(false)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    let msg = if query.is_empty() {
+                        "No hidden widgets"
+                    } else {
+                        "No matches"
+                    };
+                    p.text(list.min + egui::vec2(0.0, 20.0),
+                           egui::Align2::LEFT_TOP, msg,
+                           mono(12.0), TEXT_SECONDARY);
+                } else {
+                    let mut items: Vec<ExtCardItem> = Vec::new();
+                    for id in &filtered {
+                        let (name, version, icon_name, icon_raw) =
+                            match self.ext(id) {
+                                Some(e) => (e.name.clone(),
+                                             e.version.clone(),
+                                             ext_icon_name(e),
+                                             e.icon.clone()),
+                                None => (id.clone(), String::new(),
+                                         "box".into(), String::new()),
+                            };
+                        let image = if icon_raw.starts_with('/') {
+                            self.host_image(&icon_raw)
+                        } else {
+                            None
+                        };
+                        items.push(ExtCardItem {
+                            id: id.clone(),
+                            name,
+                            meta: if version.is_empty() {
+                                String::new()
+                            } else {
+                                format!("v{version}")
+                            },
+                            error: None,
+                            disabled: false,
+                            icon: icon_name,
+                            image,
+                            actions: vec![ExtCardAction {
+                                label: "Show".into(),
+                                action: "show".into(),
+                                danger: false, revoke: false,
+                            }],
+                        });
+                    }
+                    if let Some((id, _)) = ext_card_grid(
+                        ui, list, &mut self.tool_scroll,
+                        "hidden", &items) {
+                        show = Some(id);
+                    }
                 }
             });
         if let Some(ext_id) = show {
@@ -19246,13 +19891,25 @@ impl App {
         let Some(ext) = self.ext(&ext_id).cloned() else { return; };
         let Some(dlg) = ext.dialogs.get(&dlg_id).cloned() else { return; };
         let screen = ctx.screen_rect();
-        // height_vh dialogs mirror the web shell modal: width is the
-        // modal outer width (panel CSS width, shrink-to-fit), height is
-        // the panel vh plus the 54px shell header, body padding 18px.
-        // Legacy dialogs keep content-box width/height (+24 frame).
-        let vh_panel = dlg.height_vh > 0.0;
+        // Frameless dialogs (generic chrome option): no host title bar,
+        // width/height are the outer box (height_vh as % of screen when
+        // set), custom bg/border/radius and optional round close X.
+        // height_vh host-header dialogs mirror the web shell modal: width
+        // is the modal outer width, height is panel vh + 54px header and
+        // 18px body padding. Legacy dialogs keep content-box width/height.
+        let frameless = dlg.frameless;
+        let vh_panel = dlg.height_vh > 0.0 && !frameless;
         let (w, h, margin, header_h, inset): (f32, f32, f32, f32, f32) =
-            if vh_panel {
+            if frameless {
+            let outer_w = dlg.width.max(260.0).min(screen.width() - 24.0);
+            let outer_h = if dlg.height_vh > 0.0 {
+                (screen.height() * dlg.height_vh / 100.0)
+                    .min(screen.height() - 24.0)
+            } else {
+                dlg.height.max(120.0).min(screen.height() - 24.0)
+            };
+            (outer_w, outer_h, 0.0, 0.0, 0.0)
+        } else if vh_panel {
             let outer_w = dlg.width.max(260.0).min(screen.width() - 32.0);
             let outer_h = (screen.height() * dlg.height_vh / 100.0 + 54.0)
                 .min(screen.height() - 32.0);
@@ -19261,6 +19918,10 @@ impl App {
             (dlg.width.max(260.0), dlg.height.max(160.0), 12.0, 28.0, 2.0)
         };
         let mut close = false;
+        let bd_alpha = dlg.backdrop_alpha
+            .unwrap_or(if frameless { 208.0 } else { 150.0 })
+            .clamp(0.0, 255.0) as u8;
+        let backdrop_close = dlg.backdrop_close || !frameless;
         // Backdrop one Order below the dialog window (Foreground):
         // sharing Foreground let egui promote the backdrop above the
         // window when it was clicked to close, so reopening painted
@@ -19271,55 +19932,101 @@ impl App {
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter().rect_filled(r, 0.0,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150));
-                if resp.clicked() { close = true; }
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, bd_alpha));
+                if resp.clicked() && backdrop_close { close = true; }
             });
         let mut dext = ext.clone();
         dext.widgets = dlg.widgets.clone();
         let title = dlg.title.clone();
+        let frame_fill = if !dlg.bg.is_empty() {
+            parse_css_color_loose(&dlg.bg).unwrap_or(BG_SECONDARY)
+        } else if frameless {
+            parse_css_color_loose("#07070f").unwrap_or(BG_SECONDARY)
+        } else { BG_SECONDARY };
+        let frame_stroke = if !dlg.border.is_empty() {
+            parse_css_color_loose(&dlg.border)
+                .map(|c| egui::Stroke::new(1.0_f32, c))
+                .unwrap_or(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
+        } else {
+            egui::Stroke::new(1.0_f32,
+                alpha(ACCENT_CYAN, if frameless { 82 } else { 90 }))
+        };
+        let frame_radius = if dlg.radius > 0.0 { dlg.radius }
+            else if frameless { 12.0 } else { 6.0 };
+        let close_x = dlg.close_x && frameless;
         egui::Window::new(format!("cf-dialog-{ext_id}-{dlg_id}"))
             .title_bar(false)
             .resizable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(w + margin * 2.0, h + margin * 2.0))
-            .frame(egui::Frame::new().fill(BG_SECONDARY)
-                .stroke(egui::Stroke::new(1.0_f32, alpha(ACCENT_CYAN, 90)))
-                .corner_radius(6.0).inner_margin(margin))
+            .frame(egui::Frame::new().fill(frame_fill)
+                .stroke(frame_stroke)
+                .corner_radius(frame_radius).inner_margin(margin))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h),
                                                       egui::Sense::hover());
                 let origin = rect.min;
                 let p = ui.painter().clone();
-                p.rect_filled(egui::Rect::from_min_size(
-                    origin, egui::vec2(w, header_h - 1.0)), 0.0, BG_TERTIARY);
-                p.text(egui::pos2(origin.x + inset.max(8.0),
-                                  origin.y + header_h / 2.0),
-                       egui::Align2::LEFT_CENTER,
-                       fit_text(&p, &title, &sans(13.0), w - 40.0),
-                       sans(13.0), TEXT_PRIMARY);
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(origin.x + w - inset.max(8.0) - 20.0,
-                               origin.y + (header_h - 20.0) / 2.0),
-                    egui::vec2(20.0, 20.0));
-                let cr = ui.interact(
-                    close_rect, ui.id().with(("dlg-close", "x")),
-                    egui::Sense::click());
-                if cr.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let content;
+                if frameless {
+                    content = egui::Rect::from_min_max(
+                        egui::pos2(origin.x + 1.0, origin.y + 1.0),
+                        egui::pos2(origin.x + w - 1.0, origin.y + h - 1.0));
+                } else {
+                    p.rect_filled(egui::Rect::from_min_size(
+                        origin, egui::vec2(w, header_h - 1.0)), 0.0, BG_TERTIARY);
+                    p.text(egui::pos2(origin.x + inset.max(8.0),
+                                      origin.y + header_h / 2.0),
+                           egui::Align2::LEFT_CENTER,
+                           fit_text(&p, &title, &sans(13.0), w - 40.0),
+                           sans(13.0), TEXT_PRIMARY);
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + w - inset.max(8.0) - 20.0,
+                                   origin.y + (header_h - 20.0) / 2.0),
+                        egui::vec2(20.0, 20.0));
+                    let cr = ui.interact(
+                        close_rect, ui.id().with(("dlg-close", "x")),
+                        egui::Sense::click());
+                    if cr.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    feather::draw(&p, "x", close_rect.center(), 13.0,
+                        if cr.hovered() { ACCENT_CYAN } else { TEXT_SECONDARY });
+                    if cr.clicked() { close = true; }
+                    content = egui::Rect::from_min_max(
+                        egui::pos2(origin.x + inset,
+                                   origin.y + header_h
+                                       + if vh_panel { inset } else { 6.0 }),
+                        egui::pos2(origin.x + w - inset, origin.y + h - inset));
                 }
-                feather::draw(&p, "x", close_rect.center(), 13.0,
-                    if cr.hovered() { ACCENT_CYAN } else { TEXT_SECONDARY });
-                if cr.clicked() { close = true; }
-                let content = egui::Rect::from_min_max(
-                    egui::pos2(origin.x + inset,
-                               origin.y + header_h
-                                   + if vh_panel { inset } else { 6.0 }),
-                    egui::pos2(origin.x + w - inset, origin.y + h - inset));
                 if content.height() > 8.0 {
                     let clip = p.with_clip_rect(content);
                     self.paint_widget_tree(ui, &clip, content, &dext,
                                            &dlg.widgets);
+                }
+                if close_x {
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + w - 10.0 - 30.0,
+                                   origin.y + 10.0),
+                        egui::vec2(30.0, 30.0));
+                    let cr = ui.interact(
+                        close_rect, ui.id().with(("dlg-close", "x")),
+                        egui::Sense::click());
+                    if cr.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    p.circle_filled(close_rect.center(), 15.0,
+                        egui::Color32::from_rgba_unmultiplied(8, 8, 15, 194));
+                    p.circle_stroke(close_rect.center(), 14.5,
+                        egui::Stroke::new(1.0_f32, if cr.hovered() {
+                            ACCENT_CYAN
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+                        }));
+                    feather::draw(&p, "x", close_rect.center(), 14.0,
+                        if cr.hovered() { ACCENT_CYAN } else { egui::Color32::WHITE });
+                    if cr.clicked() { close = true; }
                 }
             });
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -19390,39 +20097,6 @@ impl App {
         }
     }
 
-    /// Bottom-left connection/status pill (the one new chrome element;
-    /// dashboard composition is otherwise the parity layout).
-    fn status_pill(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        let text = if Instant::now() < self.status_until
-            && !self.status_line.is_empty() {
-            self.status_line.clone()
-        } else if self.connected {
-            format!("HOST {}:{} \u{00b7} v{} \u{00b7} {} extensions \u{00b7} scene {}",
-                    self.host_addr, self.host_port, self.host_version,
-                    self.extensions.len(),
-                    self.active().map(|s| s.name.clone()).unwrap_or_default())
-        } else {
-            format!("OFFLINE \u{00b7} no host at {}:{} \u{00b7} local layout",
-                    self.host_addr, self.host_port)
-        };
-        let color = if self.connected { ACCENT_GREEN } else { ACCENT_YELLOW };
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground, egui::Id::new("status-pill")));
-        let font = mono(10.0);
-        let w = text_width(&painter, &text, font.clone(), 0.5) + 28.0;
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(screen.min.x + 24.0, screen.max.y - 30.0),
-            egui::vec2(w, 20.0));
-        painter.rect_filled(rect, 10.0, alpha(BG_SECONDARY, 220));
-        painter.rect_stroke(rect, 10.0,
-                            egui::Stroke::new(1.0_f32, alpha(color, 120)),
-                            egui::StrokeKind::Inside);
-        painter.circle_filled(rect.min + egui::vec2(12.0, 10.0), 3.5, color);
-        draw_spaced(&painter, rect.min + egui::vec2(21.0, 4.0), &text,
-                    font, TEXT_SECONDARY, 0.5);
-    }
-
     fn palette_window(&mut self, ctx: &egui::Context) {
         egui::Window::new("palette").title_bar(false).resizable(false).order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
@@ -19482,6 +20156,37 @@ impl App {
     }
 }
 
+
+/// Web `.cf-placeholder` body: shimmer bars with a cyan highlight sweep.
+fn paint_loading_skeleton(p: &egui::Painter, inner: egui::Rect,
+                          count: usize, t: f32) {
+    let bars = count.clamp(1, 6);
+    let bar_h = 7.0f32;
+    let gap = 7.0f32;
+    let phase = (t / 1.5).fract();
+    let mut y = inner.min.y;
+    for i in 0..bars {
+        if y + bar_h > inner.max.y {
+            break;
+        }
+        let w = if i + 1 == bars && bars > 1 {
+            inner.width() * 0.62
+        } else {
+            inner.width()
+        };
+        let r = egui::Rect::from_min_size(
+            egui::pos2(inner.min.x, y), egui::vec2(w, bar_h));
+        p.rect_filled(r, 3.0, alpha(ACCENT_CYAN, 18));
+        let band_w = (w * 0.55).max(24.0);
+        let travel = w + band_w;
+        let x = r.min.x + travel * (1.0 - phase) - band_w;
+        let band = egui::Rect::from_min_max(
+            egui::pos2(x, r.min.y), egui::pos2(x + band_w, r.max.y));
+        let clip = p.with_clip_rect(r.intersect(inner));
+        clip.rect_filled(band, 3.0, alpha(ACCENT_CYAN, 42));
+        y += bar_h + gap;
+    }
+}
 
 /// Custom-JS placeholder card: every widget is a value widget with no
 /// action to fetch (the real UI is the extension's JS in the web shell).
@@ -20505,6 +21210,21 @@ mod tests {
     }
 
     #[test]
+    fn absolute_translate_reads_percent_of_own_box() {
+        // Converter popup pattern: left:50%; bottom:100%;
+        // translateX(-50%) with margin-bottom:4px.
+        let st = BoxStyle::parse(&serde_json::json!({
+            "position": "absolute", "left": "50%", "bottom": "100%",
+            "translate_x": "-50%", "translate_y": "10%",
+            "margin_bottom": 4
+        }));
+        assert!(st.absolute);
+        assert_eq!(st.translate_x.map(|t| t.resolve(100.0)), Some(-50.0));
+        assert_eq!(st.translate_y.map(|t| t.resolve(200.0)), Some(20.0));
+        assert_eq!(st.margin_b.px(), 4.0);
+    }
+
+    #[test]
     fn style_when_merges_matching_state() {
         let style = serde_json::json!({
             "bg": "#111111",
@@ -21166,7 +21886,7 @@ fn main() -> eframe::Result {
             \n  --palette         open with the command palette shown\
             \n  --view <name>     dashboard|marketplace|settings|palette\
             \n  --toolmenu <name> settings|window|engine|autostart|scenes|\
-            \n                    extensions|install|marketplace|providers|package\
+            \n                    extensions|hidden|install|marketplace|providers|package\
             \n  --scene <id>      start on this scene (local view; host active\
             \n                    scene is adopted on connect)\
             \n  --screenshot <p>  save a PNG after connecting, then exit\
@@ -21355,6 +22075,7 @@ fn main() -> eframe::Result {
                 toolmenu::ToolMenu::Scenes, anchor),
             Some("extensions") => app.open_toolmenu(
                 toolmenu::ToolMenu::Extensions, anchor),
+            Some("hidden") => app.hidden_panel = true,
             Some("install") => app.open_toolmenu(
                 toolmenu::ToolMenu::Install, anchor),
             Some("marketplace") => app.open_toolmenu(

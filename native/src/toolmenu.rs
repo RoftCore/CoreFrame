@@ -230,6 +230,7 @@ impl App {
     /// Restart-server refresh (btn-reload in the web shell): POST
     /// /api/restart, drop every cached card value, reconnect.
     pub fn restart_host(&mut self) {
+        if self.restarting { return; }
         if !self.connected {
             self.refresh_all();
             self.toast("host offline: retrying connection\u{2026}".into());
@@ -260,7 +261,10 @@ impl App {
         }
         match (msg.kind, msg.result) {
             ("restart", Ok(_)) => {
-                self.restarting = false;
+                // Keep `restarting` set: the POST only accepted the
+                // restart (202); pump() clears it when the snapshot
+                // succeeds again, so the button keeps spinning and the
+                // 1 s reconnect cadence stays on until then.
                 self.connected = false;
                 self.last_snapshot = crate::backdate(60);
                 self.toast("host restarting, reconnecting\u{2026}".into());
@@ -777,77 +781,65 @@ impl App {
         let list = egui::Rect::from_min_max(
             egui::pos2(list_area.min.x, list_area.min.y + 22.0),
             list_area.max);
-        let row_h = 52.0;
-        let offset = scroll_offset(ui, list, exts.len() as f32 * row_h,
-                                   &mut self.tool_scroll, "extensions");
-        let clip = ui.painter().with_clip_rect(list);
-        let mut act: Option<(String, String)> = None;
         if exts.is_empty() {
+            let clip = ui.painter().with_clip_rect(list);
             clip.text(list.center(), egui::Align2::CENTER_CENTER,
                       "No extensions found.", sans(12.0), TEXT_SECONDARY);
+            return;
         }
-        for (i, e) in exts.iter().enumerate() {
-            let y = list.min.y + i as f32 * row_h - offset;
-            let row = egui::Rect::from_min_size(
-                egui::pos2(list.min.x, y),
-                egui::vec2(list.width() - 10.0, row_h - 6.0));
-            if row.max.y < list.min.y || row.min.y > list.max.y {
-                continue;
-            }
-            paint_card(&clip, row, false);
-            feather::draw(&clip, &ext_icon_name(e),
-                          egui::pos2(row.min.x + 22.0, row.center().y),
-                          18.0,
-                          if e.disabled { TEXT_SECONDARY } else { ACCENT_CYAN });
-            clip.text(egui::pos2(row.min.x + 44.0, row.min.y + 5.0),
-                      egui::Align2::LEFT_TOP, &e.name,
-                      sans(12.5), TEXT_PRIMARY);
-            let meta = if let Some(err) = &e.load_error {
-                err.clone()
+        let mut items: Vec<ExtCardItem> = Vec::new();
+        for e in &exts {
+            let icon = ext_icon_name(e);
+            let image = if e.icon.starts_with('/') {
+                self.host_image(&e.icon)
             } else {
-                format!("v{}{}{}{}", e.version,
-                        if e.author.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" \u{00b7} {}", e.author)
-                        },
-                        if e.permission_name.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" \u{00b7} {}", e.permission_name)
-                        },
-                        if e.disabled { " \u{00b7} disabled" } else { "" })
+                None
             };
-            clip.text(egui::pos2(row.min.x + 44.0, row.min.y + 23.0),
-                      egui::Align2::LEFT_TOP,
-                      truncate(&meta, 64), mono(10.0),
-                      if e.load_error.is_some() {
-                          ACCENT_RED
-                      } else {
-                          TEXT_SECONDARY
-                      });
-            let mut bx = row.max.x;
-            let mut buttons: Vec<(&str, &str)> =
-                vec![("Delete", "delete"),
-                     (if e.disabled { "Enable" } else { "Disable" },
-                      if e.disabled { "enable" } else { "disable" })];
+            let meta = if e.load_error.is_some() {
+                String::new()
+            } else {
+                format!("v{}{}", if e.version.is_empty() {
+                    "?".to_string()
+                } else {
+                    e.version.clone()
+                }, if e.author.is_empty() {
+                    String::new()
+                } else {
+                    format!(" \u{00b7} {}", e.author)
+                })
+            };
+            let mut actions = Vec::new();
             if e.consent_granted {
-                buttons.push(("Revoke", "revoke"));
+                actions.push(ExtCardAction {
+                    label: "Revoke".into(),
+                    action: "revoke".into(),
+                    danger: false, revoke: true,
+                });
             }
-            for (label, action) in buttons {
-                let w = 72.0;
-                bx -= w + 6.0;
-                let btn = egui::Rect::from_min_size(
-                    egui::pos2(bx, row.center().y - 13.0),
-                    egui::vec2(w, 26.0));
-                if list.contains(btn.min) && list.contains(btn.max)
-                    && widget_button(ui, btn, label,
-                                 &format!("ext-{action}-{}", e.id)) {
-                    act = Some((action.to_string(), e.id.clone()));
-                }
-            }
+            actions.push(ExtCardAction {
+                label: if e.disabled { "Enable".into() } else { "Disable".into() },
+                action: if e.disabled { "enable".into() } else { "disable".into() },
+                danger: false, revoke: false,
+            });
+            actions.push(ExtCardAction {
+                label: "Delete".into(),
+                action: "delete".into(),
+                danger: true, revoke: false,
+            });
+            items.push(ExtCardItem {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                meta,
+                error: e.load_error.clone(),
+                disabled: e.disabled,
+                icon,
+                image,
+                actions,
+            });
         }
-        if let Some((action, id)) = act {
+        let click = ext_card_grid(ui, list, &mut self.tool_scroll,
+                                  "extensions", &items);
+        if let Some((id, action)) = click {
             match action.as_str() {
                 "enable" => {
                     let _ = self.cmd_tx.send(Cmd::Tool(ToolCmd::ExtEnable(id)));

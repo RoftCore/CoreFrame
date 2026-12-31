@@ -98,6 +98,19 @@ pub fn draw(p: &egui::Painter, name: &str, c: egui::Pos2, size: f32,
     }
 }
 
+/// Draw a feather icon rotated `angle` radians clockwise around its
+/// centre (the web reload button spins its glyph the same way).
+pub fn draw_rotated(p: &egui::Painter, name: &str, c: egui::Pos2, size: f32,
+                    color: egui::Color32, angle: f32) -> bool {
+    match svg(name) {
+        Some(markup) => {
+            draw_svg_rot(p, markup, c, size, size, color, angle);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Draw a feather icon squeezed into a w×h box: a flex item svg
 /// shrinks to the button content box on the web (30px button with
 /// 10px side padding paints a 10×16 glyph), never overflowing it.
@@ -124,9 +137,18 @@ fn feather_stroke_width(s: f32) -> f32 {
 
 pub fn draw_svg_wh(p: &egui::Painter, markup: &str, c: egui::Pos2,
                    w: f32, h: f32, color: egui::Color32) {
+    draw_svg_rot(p, markup, c, w, h, color, 0.0);
+}
+
+fn draw_svg_rot(p: &egui::Painter, markup: &str, c: egui::Pos2,
+                w: f32, h: f32, color: egui::Color32, angle: f32) {
     let (sx, sy) = (w / 24.0, h / 24.0);
     let s = sx.min(sy);
-    let pt = |x: f32, y: f32| c + egui::vec2((x - 12.0) * sx, (y - 12.0) * sy);
+    let (sin, cos) = angle.sin_cos();
+    let pt = |x: f32, y: f32| {
+        let (dx, dy) = ((x - 12.0) * sx, (y - 12.0) * sy);
+        c + egui::vec2(dx * cos - dy * sin, dx * sin + dy * cos)
+    };
     // feather stroke-width 2 in viewBox units, round caps and joins,
     // minus the AA excess egui's 1px feathering adds around every
     // stroke: at a 15px glyph the geometric 1.25px stroke measured

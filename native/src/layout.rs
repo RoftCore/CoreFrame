@@ -64,6 +64,37 @@ fn overlaps(a: &WidgetPos, b: &WidgetPos) -> bool {
         && a.row < b.row + b.h && b.row < a.row + a.h
 }
 
+/// First free spot for a card, shrinking it only when needed (web
+/// findFreeSpot: width first, then height, then top-left scan).
+/// Hidden widgets and overlayable extensions do not occupy cells.
+pub fn find_free_spot<F: Fn(&str) -> bool>(
+    scene: &Scene, w: usize, h: usize, overlayable: F,
+) -> Option<WidgetPos> {
+    if scene.cols == 0 || scene.rows == 0 {
+        return None;
+    }
+    let max_w = w.max(1).min(scene.cols);
+    let max_h = h.max(1).min(scene.rows);
+    for w2 in (1..=max_w).rev() {
+        for h2 in (1..=max_h).rev() {
+            for row in 0..=scene.rows - h2 {
+                for col in 0..=scene.cols - w2 {
+                    let cand = WidgetPos {
+                        col, row, w: w2, h: h2, hidden: false,
+                    };
+                    let blocked = scene.widgets.iter().any(|(id, p)| {
+                        !p.hidden && !overlayable(id) && overlaps(&cand, p)
+                    });
+                    if !blocked {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Try to move `ext_id` so its top-left lands on (col,row), clamped to the
 /// grid. Free target: move. Target occupied by exactly one card of the
 /// same size: swap. Anything else: refuse (caller snaps the card back).
@@ -284,6 +315,36 @@ mod tests {
         // be rewritten as null).
         assert_eq!(back[0].image.as_deref(),
                    Some("/api/scenes/image/scene_img_1.png"));
+    }
+
+    #[test]
+    fn free_spot_shrinks_to_fit_like_web() {
+        // 3x2 grid, right column fully occupied: 3x2 -> 2x2.
+        let mut sc = scene_with(&[("block", 2, 0, 1, 2)]);
+        sc.cols = 3; sc.rows = 2;
+        let spot = find_free_spot(&sc, 3, 2, |_| false).unwrap();
+        assert_eq!(spot, wp(0, 0, 2, 2));
+        // 4x3 grid, left 2x2 occupied: full-width stays, height shrinks.
+        let mut sc = scene_with(&[("block", 0, 0, 2, 2)]);
+        sc.cols = 4; sc.rows = 3;
+        let spot = find_free_spot(&sc, 4, 3, |_| false).unwrap();
+        assert_eq!(spot, wp(0, 2, 4, 1));
+        // Completely full grid: no spot even at 1x1.
+        let mut sc = scene_with(&[("all", 0, 0, 2, 1)]);
+        sc.cols = 2; sc.rows = 1;
+        assert!(find_free_spot(&sc, 2, 1, |_| false).is_none());
+    }
+
+    #[test]
+    fn free_spot_ignores_hidden_and_overlayable() {
+        let mut sc = scene_with(&[
+            ("hidden", 0, 0, 2, 2),
+            ("overlay", 2, 0, 2, 2),
+        ]);
+        sc.widgets[0].1.hidden = true;
+        sc.cols = 4; sc.rows = 2;
+        let spot = find_free_spot(&sc, 2, 2, |id| id == "overlay").unwrap();
+        assert_eq!(spot, wp(0, 0, 2, 2));
     }
 
     #[test]

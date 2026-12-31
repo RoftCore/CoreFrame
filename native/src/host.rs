@@ -258,6 +258,15 @@ pub struct DialogDef {
     /// Panel height as % of screen height (web `height:70vh`); when set,
     /// width/height describe the modal outer box like the web shell.
     pub height_vh: f32,
+    /// Generic frameless chrome: no host title bar; the dialog fills the
+    /// whole box with a custom bg/border/radius and optional round close X.
+    pub frameless: bool,
+    pub close_x: bool,
+    pub backdrop_close: bool,
+    pub bg: String,
+    pub border: String,
+    pub radius: f32,
+    pub backdrop_alpha: Option<f32>,
     pub widgets: Vec<WidgetDef>,
 }
 
@@ -1125,6 +1134,20 @@ fn parse_dialogs(v: Option<&Value>) -> HashMap<String, DialogDef> {
                     .unwrap_or(300.0) as f32,
                 height_vh: d.get("height_vh").and_then(|h| h.as_f64())
                     .unwrap_or(0.0) as f32,
+                frameless: d.get("frameless").and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                close_x: d.get("close_x").and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                backdrop_close: d.get("backdrop_close").and_then(|x| x.as_bool())
+                    .unwrap_or(true),
+                bg: d.get("bg").and_then(|x| x.as_str())
+                    .unwrap_or("").to_string(),
+                border: d.get("border").and_then(|x| x.as_str())
+                    .unwrap_or("").to_string(),
+                radius: d.get("radius").and_then(|x| x.as_f64())
+                    .unwrap_or(0.0) as f32,
+                backdrop_alpha: d.get("backdrop_alpha").and_then(|x| x.as_f64())
+                    .map(|v| v as f32),
                 widgets: d.get("widgets").and_then(|w| w.as_array())
                     .map(|list| list.iter().map(parse_widget).collect())
                     .unwrap_or_default(),

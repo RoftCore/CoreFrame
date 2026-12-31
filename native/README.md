@@ -58,7 +58,8 @@ and widget handlers run exactly like with a real mouse:
   before it in the argument order).
 - Steps run in the order given: `--click`, `--drag`, `--wheel` and `--type`
   can be interleaved.
-- `--dialog ext:id`, `--float ext`, `--escalate ext:action`, `--toolmenu`.
+- `--dialog ext:id`, `--float ext`, `--escalate ext:action`, `--toolmenu`
+  (`--toolmenu hidden` opens the Hidden Widgets panel directly).
 - Debug env vars: `CF_DEBUG_RECTS=1` prints laid-out leaf rects (and editor
   views), `CF_DEBUG_CELLS=1` prints image-grid cells plus injected click/drag
   events and the viewport scale, `CF_DEBUG_EDIT=1` traces the image editor.
